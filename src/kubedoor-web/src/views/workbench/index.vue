@@ -28,6 +28,15 @@
             <el-button type="warning" plain @click="handleBatchRestart">
               批量重启 ({{ selectedRows.length }})
             </el-button>
+            <el-button
+              v-if="isAdmin"
+              type="danger"
+              plain
+              :disabled="!aiAvailable || aiPermission !== 'admin'"
+              @click="openBatchRepair"
+            >
+              批量修复 ({{ selectedRows.length }})
+            </el-button>
           </el-form-item>
         </el-form>
       </div>
@@ -340,6 +349,12 @@
         :env="healthEnv"
         @repair="openRepair"
       />
+      <AgentBatchRepairDialog
+        v-if="batchRepairDialogMounted && isAdmin"
+        v-model="batchRepairDialogVisible"
+        :rows="batchRepairTargets"
+        @changed="batchRepairChanged"
+      />
 
       <!-- 采集历史数据对话框 -->
       <el-dialog
@@ -635,6 +650,9 @@ const AgentInstallDialog = defineAsyncComponent(
 const AgentHealthDialog = defineAsyncComponent(
   () => import("./AgentHealthDialog.vue")
 );
+const AgentBatchRepairDialog = defineAsyncComponent(
+  () => import("./AgentBatchRepairDialog.vue")
+);
 const installDialogMounted = ref(false);
 const installDialogVisible = ref(false);
 /** 修复哪个集群的 Agent；空 = 安装新集群 */
@@ -658,6 +676,20 @@ function openRepair(env: string) {
   repairEnv.value = env;
   installDialogMounted.value = true;
   installDialogVisible.value = true;
+}
+// 勾选后批量修复（覆盖安装）：用每个集群保存的 AI Kubeconfig 建修复任务，没有的跳过
+const batchRepairDialogMounted = ref(false);
+const batchRepairDialogVisible = ref(false);
+const batchRepairTargets = ref<AgentData[]>([]);
+function openBatchRepair() {
+  if (!selectedRows.value.length) return;
+  batchRepairTargets.value = [...selectedRows.value];
+  batchRepairDialogMounted.value = true;
+  batchRepairDialogVisible.value = true;
+}
+async function batchRepairChanged() {
+  tableRef.value?.clearSelection();
+  await getAgentData();
 }
 const aiAvailable = ref(false);
 const aiPermission = ref("");

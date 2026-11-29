@@ -1319,3 +1319,185 @@ test("修复弹框：打开就检查，检查失败也能点「修复（覆盖�
   assert.deepEqual(events.repair, ["production"]);
   assert.deepEqual(events.visible, [false]);
 });
+
+// ---------------------------------------------------------------- 批量修复
+const batchTask = (env, extra = {}) => ({
+  id: `repair-${env}`,
+  status: "draft",
+  revision: 0,
+  context: `${env}-ctx`,
+  contexts: [{ name: `${env}-ctx` }],
+  options: { ...options({ env }), notification: null },
+  ...extra
+});
+
+function mountBatchRepair(t, rows, api) {
+  const component = compile(
+    "../src/views/workbench/AgentBatchRepairDialog.vue",
+    {
+      "@/api/agent-install": { agentInstallApi: api },
+      "./install-utils": utils
+    },
+    true
+  ).default;
+  const renderer = createRenderer({
+    createElement: () => ({}),
+    createText: () => ({}),
+    createComment: () => ({}),
+    setText() {},
+    setElementText() {},
+    parentNode: () => null,
+    nextSibling: () => null,
+    insert() {},
+    remove() {},
+    patchProp() {}
+  });
+  const events = { changed: 0 };
+  const vnode = h(
+    { ...component, render: () => null },
+    {
+      modelValue: true,
+      rows,
+      onChanged: () => events.changed++
+    }
+  );
+  renderer.render(vnode, {});
+  t.after(() => renderer.render(null, {}));
+  return { vm: vnode.component.setupState, events };
+}
+
+test("批量修复：有 AI Kubeconfig 的建任务并开始，没有的跳过", async t => {
+  const calls = { repair: [], preflight: [], start: [] };
+  const api = {
+    repair: async env => {
+      calls.repair.push(env);
+      if (env === "no-kube")
+        return { task: null, message: "这个集群还没有 AI Kubeconfig。" };
+      return { task: batchTask(env), message: "" };
+    },
+    preflight: async (id, context, opts, force) => {
+      calls.preflight.push({ id, context, env: opts.env, force });
+      return batchTask(opts.env, { status: "ready", revision: 2 });
+    },
+    start: async (id, revision) => {
+      calls.start.push({ id, revision });
+      return batchTask(id.replace("repair-", ""), {
+        status: "running",
+        revision
+      });
+    }
+  };
+  const { vm, events } = mountBatchRepair(
+    t,
+    [
+      { key: "prod-a", online: true },
+      { key: "no-kube", online: true }
+    ],
+    api
+  );
+  assert.deepEqual(
+    vm.items.map(item => [item.env, item.status]),
+    [
+      ["prod-a", "pending"],
+      ["no-kube", "pending"]
+    ]
+  );
+  vm.confirmed = true;
+  await vm.start();
+  assert.deepEqual(calls.repair, ["prod-a", "no-kube"]);
+  assert.deepEqual(calls.preflight, [
+    { id: "repair-prod-a", context: "prod-a-ctx", env: "prod-a", force: true }
+  ]);
+  assert.deepEqual(calls.start, [{ id: "repair-prod-a", revision: 2 }]);
+  assert.deepEqual(
+    vm.items.map(item => [item.env, item.status]),
+    [
+      ["prod-a", "started"],
+      ["no-kube", "skipped"]
+    ]
+  );
+  assert.match(vm.items[1].message, /没有 AI Kubeconfig/);
+  assert.equal(vm.percentage, 100);
+  assert.equal(vm.progressStatus, "success");
+  assert.match(vm.summary, /已开始 1，跳过 1，失败 0/);
+  assert.equal(events.changed, 1);
+});
+
+test("批量修复：预检要强制覆盖时先失败，勾选强制覆盖后重试", async t => {
+  const calls = { repair: [], preflight: [], start: [] };
+  let allowForce = false;
+  const api = {
+    repair: async env => {
+      calls.repair.push(env);
+      return { task: batchTask(env), message: "" };
+    },
+    preflight: async (id, context, opts, force) => {
+      calls.preflight.push(force);
+      if (!force)
+        return batchTask(opts.env, {
+          status: "draft",
+          checks: [
+            {
+              name: "现有 Agent",
+              status: "error",
+              message: "脚本安装的 Agent",
+              forceable: true
+            }
+          ]
+        });
+      allowForce = true;
+      return batchTask(opts.env, { status: "ready", revision: 3 });
+    },
+    start: async (id, revision) => {
+      calls.start.push({ id, revision });
+      return batchTask(id.replace("repair-", ""), {
+        status: "running",
+        revision
+      });
+    }
+  };
+  const { vm } = mountBatchRepair(t, [{ key: "prod-b", online: true }], api);
+  vm.force = false;
+  vm.confirmed = true;
+  await vm.start();
+  assert.equal(vm.items[0].status, "failed");
+  assert.match(vm.items[0].message, /需要勾选「强制覆盖」/);
+  assert.equal(calls.start.length, 0);
+  assert.equal(vm.retryable, true);
+
+  vm.force = true;
+  await vm.start();
+  assert.equal(allowForce, true);
+  assert.deepEqual(calls.preflight, [false, true]);
+  assert.deepEqual(calls.start, [{ id: "repair-prod-b", revision: 3 }]);
+  assert.equal(vm.items[0].status, "started");
+});
+
+test("批量修复：这个集群正在安装或修复时直接显示已在进行，不重复建任务", async t => {
+  const calls = { repair: [], preflight: [], start: [] };
+  const api = {
+    repair: async env => {
+      calls.repair.push(env);
+      return {
+        task: batchTask(env, { status: "running", revision: 1 }),
+        message: "这个集群正在安装或修复，下面是当前进度"
+      };
+    },
+    preflight: async () => {
+      calls.preflight.push(true);
+      throw new Error("不应该预检");
+    },
+    start: async () => {
+      calls.start.push(true);
+      throw new Error("不应该再次开始");
+    }
+  };
+  const { vm } = mountBatchRepair(t, [{ key: "prod-c", online: true }], api);
+  vm.confirmed = true;
+  await vm.start();
+  assert.deepEqual(calls.repair, ["prod-c"]);
+  assert.deepEqual(calls.preflight, []);
+  assert.deepEqual(calls.start, []);
+  assert.equal(vm.items[0].status, "started");
+  assert.match(vm.items[0].message, /正在安装或修复/);
+});
