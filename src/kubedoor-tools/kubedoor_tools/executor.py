@@ -204,7 +204,33 @@ _SYSSTAT_OPTIONS = {
                                  "-p": "ALL|SELF|" + _PIDS, "-T": "TASK|CHILD|ALL"}, None),
 }
 # ps and lsof only read /proc and are checked separately below.
-EXTRA_DIAGNOSTIC_PROGRAMS = frozenset(_DIAGNOSTIC_OPTIONS) | frozenset(_SYSSTAT_OPTIONS) | {"ps", "lsof"}
+EXTRA_DIAGNOSTIC_PROGRAMS = frozenset(_DIAGNOSTIC_OPTIONS) | frozenset(_SYSSTAT_OPTIONS) | {"ps", "lsof", "tccli"}
+
+# 腾讯云长期密钥（SecretId / SecretKey）。由 kubedoor-ai 的 TencentCloudManager 在启动和保存配置后注入，
+# 只传给 tccli 子进程；kubedoor-agent 也 import 这个模块，但从不注入，所以在 agent 里调用 tccli 会报
+# CREDENTIALS_MISSING。不要放进 os.environ：kubectl / istioctl 等其他子进程不需要、也不应该看到它。
+TENCENTCLOUD_ENV: dict[str, str] = {}
+# 只开放数据库相关服务（以及查安全组的 vpc、测试连接用的 sts），其他 tccli 服务一律拒绝。
+_TCCLI_SERVICES = frozenset({
+    "cdb", "postgres", "cynosdb", "tdcpg", "mongodb", "sqlserver", "dcdb", "mariadb", "tdmysql",
+    "redis", "keewidb", "memcached", "ctsdb", "tcaplusdb", "vdb", "dbdc", "dts", "dbbrain", "dbs", "tdai",
+    "vpc",
+})
+_TCCLI_SERVICE = re.compile(r"[a-z][a-z0-9]{0,31}")
+_TCCLI_ACTION = re.compile(r"[A-Z][A-Za-z0-9]{1,63}")
+_TCCLI_PARAM = re.compile(r"--[A-Za-z][A-Za-z0-9_.-]{0,63}")
+# tccli 通用参数里会覆盖凭证、换接入点、读本地配置或文件的，一律不允许；凭证只走环境变量。
+# tccli 的全局参数区分大小写（--endpoint 是全局接入点，--Endpoint 是 DTS / DBS 的业务参数），
+# 所以先按原样比对，再按去掉 -/_ 并小写后的名字比对凭证类参数。
+_TCCLI_DENIED_EXACT = frozenset({
+    "secretId", "secretKey", "token", "role-arn", "role-session-name", "use-cvm-role", "endpoint",
+    "profile", "version", "https-proxy", "cli-input-json", "generate-cli-skeleton", "waiter", "request-client",
+})
+_TCCLI_DENIED_NORMALIZED = frozenset({
+    "secretid", "secretkey", "token", "rolearn", "rolesessionname", "usecvmrole", "profile", "version",
+    "httpsproxy", "cliinputjson", "generatecliskeleton", "waiter", "requestclient",
+})
+_TCCLI_SENSITIVE = re.compile(r"(?i)(secret|token|credential|accesskey|privatekey)")
 # Appended to a failed result so the assistant can explain missing privileges.
 _PRIVILEGE_HINTS = {
     "tcpdump": "tcpdump needs root with CAP_NET_RAW. kubedoor-agent runs as root, but its container may lack NET_RAW "
@@ -249,8 +275,55 @@ def _check_sysstat(program: str, argv: list[str]) -> None:
         raise ToolError("INVALID_ARGUMENT", f"{program} needs an interval and a count together, for example: {program} 1 5")
 
 
+def _tccli_argv(argv: list[str], arguments: dict) -> list[str]:
+    """Validate `tccli <service> <Action> --param value...` and return the argv to run.
+
+    tccli 的产品参数名随 Action 变化，不能套用固定 getopt 白名单；这里按结构校验：
+    两个位置参数（服务缩写、Action） + 任意个 `--参数名 值` / `--参数名=值`。
+    凭证、接入点、配置档、读本地文件等通用参数在 _TCCLI_DENIED_PARAMS 里明确拒绝。
+    """
+    if arguments.get("stdin") is not None or arguments.get("files"):
+        raise ToolError("INVALID_ARGUMENT", "tccli does not read stdin or workspace files")
+    if len(argv) < 2:
+        raise ToolError("INVALID_ARGUMENT", "tccli requires a service and an Action, e.g. cdb DescribeDBInstances")
+    service, action = argv[0], argv[1]
+    if not _TCCLI_SERVICE.fullmatch(service) or service not in _TCCLI_SERVICES:
+        raise ToolError("UNSUPPORTED_COMMAND", f"tccli service is not enabled: {service[:40]}")
+    if not _TCCLI_ACTION.fullmatch(action):
+        raise ToolError("INVALID_ARGUMENT", "tccli Action must start with an uppercase letter")
+    if not (TENCENTCLOUD_ENV.get("TENCENTCLOUD_SECRET_ID") and TENCENTCLOUD_ENV.get("TENCENTCLOUD_SECRET_KEY")):
+        raise ToolError("CREDENTIALS_MISSING", "腾讯云凭证未启用：请管理员在「系统管理 → AI助手 → 腾讯云凭证」中填写并开启")
+    expecting_value = False
+    for token in argv[2:]:
+        if expecting_value:
+            expecting_value = False
+            if "\x00" in token or len(token) > 8192:
+                raise ToolError("INVALID_ARGUMENT", "tccli parameter value is invalid")
+            if token.startswith("-") and token != "-" and not re.fullmatch(r"-[0-9]+(?:\.[0-9]+)?", token):
+                raise ToolError("INVALID_ARGUMENT", f"tccli parameter value looks like an option: {token[:40]}")
+            continue
+        if not token.startswith("--"):
+            raise ToolError("INVALID_ARGUMENT", f"tccli parameters must be --name value pairs: {token[:40]}")
+        name, equal, inline = token.partition("=")
+        if not _TCCLI_PARAM.fullmatch(name):
+            raise ToolError("INVALID_ARGUMENT", f"Invalid tccli parameter: {name[:40]}")
+        normalized = name[2:].replace("-", "").replace("_", "").lower()
+        if (name[2:] in _TCCLI_DENIED_EXACT or normalized in _TCCLI_DENIED_NORMALIZED
+                or _TCCLI_SENSITIVE.search(normalized)):
+            raise ToolError("UNSUPPORTED_COMMAND", f"tccli parameter is not enabled: {name[:40]}")
+        if equal and ("\x00" in inline or len(inline) > 8192):
+            raise ToolError("INVALID_ARGUMENT", "tccli parameter value is invalid")
+        if not equal:
+            expecting_value = True
+    if expecting_value:
+        raise ToolError("INVALID_ARGUMENT", "tccli parameter is missing its value")
+    return list(argv)
+
+
 def _extra_diagnostic_argv(program: str, argv: list[str], files: dict, arguments: dict) -> list[str]:
     """Validate an additional diagnostic program and return the argv to run."""
+    if program == "tccli":
+        return _tccli_argv(argv, arguments)
     if program == "ps":
         # procps falls back to BSD parsing when SYSV parsing fails, so any short
         # option group or value containing "e" could become BSD "e" (environment).
@@ -314,6 +387,15 @@ def _extra_diagnostic_argv(program: str, argv: list[str], files: dict, arguments
     return argv
 
 
+def validate_diagnostic(arguments: dict) -> tuple[str, list[str]]:
+    """Validate a diagnostic tool call and return (program, argv).
+
+    kubedoor-ai 在建立审批动作前用它提前校验 tccli 参数；真正执行时 executor 还会再校验一次。
+    """
+    program, argv, _files = _validate_cli("diagnostic", arguments)
+    return str(program), list(argv)
+
+
 def _validate_cli(operation: str, arguments: dict) -> tuple[str, list[str], dict]:
     program = operation if operation in {"kubectl", "istioctl"} else arguments.get("program")
     if operation == "diagnostic" and program not in DIAGNOSTIC_PROGRAMS:
@@ -345,6 +427,9 @@ def _validate_cli(operation: str, arguments: dict) -> tuple[str, list[str], dict
     # their -f/-o/-T style flags are not files, but host path checks below still apply.
     extra = operation == "diagnostic" and program in EXTRA_DIAGNOSTIC_PROGRAMS
     run_argv = _extra_diagnostic_argv(program, argv, files, arguments) if extra else argv
+    if program == "tccli":
+        # tccli 的参数是腾讯云 API 参数，不是主机路径 / URL；_tccli_argv 已经完整校验，跳过下面的文件检查
+        return str(program), run_argv, files
     if operation == "diagnostic":
         for token in argv:
             if not token.startswith("-") or token.startswith("--") or len(token) <= 2:
@@ -680,6 +765,10 @@ class KubernetesExecutor:
         env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "PATHEXT", "LANG", "LC_ALL") if key in os.environ}
         env.update({"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
         with tempfile.TemporaryDirectory(prefix="kubedoor-tool-") as directory:
+            if operation == "diagnostic" and program == "tccli":
+                # 只给 tccli 注入腾讯云密钥；HOME 指向临时目录，避免读到镜像里 ~/.tccli 的配置或凭证
+                env.update(TENCENTCLOUD_ENV)
+                env["HOME"] = directory
             for name, content in files.items():
                 Path(directory, name).write_text(content, encoding="utf-8")
             if operation == "diagnostic":

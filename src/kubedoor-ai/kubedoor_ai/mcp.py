@@ -124,4 +124,15 @@ def create_mcp(service, token):
         identity()
         return (SKILLS_ROOT / "kubedoor-logs" / "SKILL.md").read_text(encoding="utf-8")
 
+    @server.resource("skills://tencentcloud-database", description="KubeDoor 腾讯云数据库排障 Skill")
+    async def tencentcloud_skill() -> str:
+        from .domain import AIError
+        from .runtime import SKILLS_ROOT
+        identity()
+        svc = service()
+        available = svc.available_skills() if hasattr(svc, "available_skills") else None
+        if available is not None and "tencentcloud-database" not in {item["id"] for item in available}:
+            raise AIError("腾讯云凭证未启用", 404, "skill_disabled")
+        return (SKILLS_ROOT / "tencentcloud-database" / "SKILL.md").read_text(encoding="utf-8")
+
     return server

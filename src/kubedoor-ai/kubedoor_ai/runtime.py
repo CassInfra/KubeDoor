@@ -21,7 +21,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.types import Command
 
-from .domain import AIError, Identity, Provider, beijing_now, redact, redact_values
+from .domain import AIError, Identity, Provider, beijing_now, redact, redact_values, redact_tool_rows
 from .gateway import IM_ORIGINS, RunContext, tool_catalog
 from .models import apply_model_limits, make_model, without_thinking
 from .user_mcp import turn_catalogue
@@ -32,7 +32,8 @@ SKILLS = [{"id": "kubedoor-k8s", "name": "KubeDoor K8S 运维", "description": "
           {"id": "kubedoor-code", "name": "服务源码分析", "description": "查服务当前镜像和代码链接；排障时下载源码，按异常堆栈和报错搜索、阅读代码定位原因（下载源码要管理员允许）。"},
           {"id": "kubedoor-config", "name": "运行配置与数据查询", "description": "获取服务实际运行的配置（密码、密钥换成占位符）；排障时用配置里的连接信息只读查询 MySQL、Redis、Elasticsearch。"},
           {"id": "kubedoor-trace", "name": "链路追踪排查", "description": "按接口、状态码、耗时查 Jaeger 链路（配了 ClickHouse 加速时还能统计影响范围），按 Trace ID 分析根因、关键路径和 N+1，再结合日志、Pod、事件、指标定位问题。"},
-          {"id": "kubedoor-logs", "name": "历史日志查询", "description": "查容器标准输出之外的历史日志：按管理员登记的 ClickHouse / Elasticsearch 日志源（访问日志、网关日志、业务日志）按时间、服务、关键字查明细和统计，归纳报错模式，按请求 ID 跨入口、网关、服务串起一次请求，结合网络架构说明定位问题。"}]
+          {"id": "kubedoor-logs", "name": "历史日志查询", "description": "查容器标准输出之外的历史日志：按管理员登记的 ClickHouse / Elasticsearch 日志源（访问日志、网关日志、业务日志）按时间、服务、关键字查明细和统计，归纳报错模式，按请求 ID 跨入口、网关、服务串起一次请求，结合网络架构说明定位问题。"},
+          {"id": "tencentcloud-database", "name": "腾讯云数据库排障", "description": "用管理员配置的腾讯云凭证通过 tccli 排查云数据库 MySQL / PostgreSQL / TDSQL-C / SQL Server / MariaDB、分布式数据库 TDSQL、Redis / MongoDB / 向量数据库，以及 DTS 迁移、DBbrain 诊断、备份审计：连接失败、白名单 / 安全组、慢查询、性能、主从延迟 / 切换、备份回档、参数、扩缩容、迁移同步中断。"}]
 # Cache invariant (design.md 3.1): the system prompt and tool definitions are
 # identical for every session, channel and turn. Anything that changes per turn
 # (time, scope, capabilities, channel, Skills) belongs in the turn context block.
@@ -567,7 +568,7 @@ class Runtime:
             notice = FINISH_NOTICES.get(finish_reason(replies[-1])) if replies else None
             if notice:
                 content += "\n\n" + notice
-            tools = await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid)
+            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
             saved = await self.store.message(run, "assistant", content, tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
@@ -581,7 +582,7 @@ class Runtime:
             await self.store.event(rid, "done", done)
         except asyncio.CancelledError:
             await flush_stream()
-            tools = await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid)
+            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
             saved = await self.store.message(run, "assistant", "任务已停止。已经提交的修改请核验实际状态。", tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
@@ -591,7 +592,7 @@ class Runtime:
             await flush_stream()
             message = str(exc) if isinstance(exc, AIError) else f"AI 执行失败（{type(exc).__name__}），请检查模型、工具能力和连接。"
             message = redact(message, ctx.secrets)
-            tools = await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid)
+            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
             saved = await self.store.message(run, "assistant", message, tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)

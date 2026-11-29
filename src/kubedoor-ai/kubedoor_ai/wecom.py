@@ -16,7 +16,7 @@ from types import MappingProxyType
 import asyncpg
 from aibot import WSClient, WSClientOptions, generate_req_id
 
-from .domain import (BEIJING_TZ, CLUSTER_PERMISSIONS, ROLES, AIError, Identity, Provider, parse_model_limits,
+from .domain import (BEIJING_TZ, CLUSTER_PERMISSIONS, ROLES, AIError, Identity, Provider, parse_model_limits, redact_tool_arguments,
                      parse_reasoning_effort, redact)
 
 LOGGER = logging.getLogger(__name__)
@@ -881,7 +881,7 @@ class WeComIntegration:
         )
         env = run["scope"]["env"]
         preview = action.get("preview") or {}
-        detail = {"name": action["operation"], "env": env, "arguments": action.get("arguments"), "preview": preview,
+        detail = {"name": action["operation"], "env": env, "arguments": redact_tool_arguments(action["operation"], action.get("arguments")), "preview": preview,
                   "command": preview.get("command"), "diff": preview.get("diff")}
         name = OPERATION_NAMES.get(action["operation"], action["operation"])
         # 卡片只有来源行(source,在标题上方)能设颜色:集群用红色放在最上面,批准前一眼看清是哪个集群

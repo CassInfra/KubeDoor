@@ -231,7 +231,6 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
   <div class="system-log-sources">
     <div class="page-heading">
       <div>
-        <h2>历史日志</h2>
         <p>
           给 AI 助手查容器标准输出之外的历史日志：登记 ClickHouse /
           Elasticsearch 里的访问日志、网关日志、应用日志，再按集群绑定表 /

@@ -173,7 +173,7 @@ async function forget() {
 function openWecomSettings() {
   visible.value = false;
   ai.visible = false;
-  void router.push("/system/wecom-ai");
+  void router.push("/system/ai-assistant");
 }
 </script>
 

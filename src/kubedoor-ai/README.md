@@ -244,7 +244,7 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 
 ### 链路追踪（`kubedoor-trace` Skill）
 
-基于「系统管理 → 链路追踪」（master `tracing/`）：master 直连 Jaeger（api_v3，搜索要 2.23 及以上），配了 ClickHouse 加速时列服务 / 接口、搜索、统计查加速表，按 Trace ID 取链路一律走 Jaeger。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/tracing/{op}`，query 只有 `env`，body 是声明过的参数（`build_request` 原样转发）：
+基于「系统管理 → AI助手 → 链路追踪」（master `tracing/`）：master 直连 Jaeger（api_v3，搜索要 2.23 及以上），配了 ClickHouse 加速时列服务 / 接口、搜索、统计查加速表，按 Trace ID 取链路一律走 Jaeger。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/tracing/{op}`，query 只有 `env`，body 是声明过的参数（`build_request` 原样转发）：
 
 | operation | master `tracing/…` | 作用 |
 | --- | --- | --- |
@@ -262,7 +262,7 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 
 ### 历史日志（`kubedoor-logs` Skill）
 
-基于「系统管理 → 历史日志」（master `logsearch/`）：管理员登记 ClickHouse / Elasticsearch 连接、日志源（时间字段、语义字段、级别取值、关联字段、说明）、各集群的绑定（表 / 索引 + 过滤条件 + 说明）、集群说明和网络架构说明。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/logs/{op}`，query 只有 `env`，body 是声明过的参数：
+基于「系统管理 → AI助手 → 历史日志」（master `logsearch/`）：管理员登记 ClickHouse / Elasticsearch 连接、日志源（时间字段、语义字段、级别取值、关联字段、说明）、各集群的绑定（表 / 索引 + 过滤条件 + 说明）、集群说明和网络架构说明。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/logs/{op}`，query 只有 `env`，body 是声明过的参数：
 
 | operation | master op | 作用 |
 | --- | --- | --- |
@@ -277,6 +277,15 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 - 参数校验在 `catalogue._validate_log`（每个声明的参数都有校验分支），`namespace` / `pod` / `deployment` 这类误用直接报错并提示 `k8s_` 前缀；`Gateway.invoke` 同样不给日志操作填页面选中的命名空间。
 - 工具描述是静态文本：有哪些日志源、字段、集群绑定都不进系统提示，由 `log_sources` 的结果给出。
 - 配置页的「AI 生成说明」走 `POST /api/ai/log-sources/describe`（`kubedoor_ai/log_describe.py`，只有系统管理员）：用企微专用模型（`Service.provider({"source": "wecom"})`）、关闭思考，把扫描结果（样本已由 master 打码）压缩后生成草稿，只保留引用了扫描里存在的组、字段、集群的项；输出全部用列表 + name / description，不用字段名做键（出口 `redact` 会把 token、password 这类键的值打码）。
+
+### 腾讯云数据库排障（`tencentcloud-database` Skill）
+
+基于「系统管理 → AI助手 → 腾讯云凭证」：管理员填写 SecretId / SecretKey 并开启后，这个 Skill 才出现在可选列表里（`Service.available_skills`），`tccli` 已在 kubedoor-ai 镜像里预装。凭证用 `AI_ENCRYPTION_KEY` AES-256-GCM 加密存 `kubedoor_ai_tencentcloud`，运行时只注入 tccli 子进程的环境变量（`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`，以及默认地域 `TENCENTCLOUD_REGION`，默认 `ap-guangzhou`），不进模型上下文、工具参数和日志。
+
+- 调用方式固定为 `diagnostic` + `program="tccli"` + `source="direct"`，参数在 `kubedoor-tools` 的 `_tccli_argv` 校验：只放行数据库相关服务（`cdb` / `postgres` / `cynosdb` / `tdcpg` / `mongodb` / `sqlserver` / `dcdb` / `mariadb` / `tdmysql` / `redis` / `keewidb` / `memcached` / `ctsdb` / `tcaplusdb` / `vdb` / `dbdc` / `dts` / `dbbrain` / `dbs` / `tdai` / `vpc`；`sts` 只用于管理员「测试连接」），拒绝 `--secretId`、`--secretKey`、`--profile`、`--endpoint`、`--cli-input-json` 等会覆盖凭证、换接入点或读本地文件的参数。
+- 腾讯云在「权限与审批」里是单独一组、两行权限：`tencentcloud.read`「tccli查询」默认只读 / 读写 / 管理员都允许、不审批；`tencentcloud.write`「tccli变更」默认只有管理员、要审批。Action 以 `Describe` / `Inquiry` / `Get` / `List` / `Query` / `Check` / `Fetch` / `Search` / `Preview` 开头按只读，`Create` / `Modify` / `Delete` / `Start` / `Stop` / `Switch` 等按变更。
+- tccli 不绑定集群，网关固定 `source="direct"`，不读 kubeconfig，也不会下发到 agent；`HOME` 指向每次调用的临时目录，不读镜像里的 `~/.tccli`。
+- 审批卡片和工具事件里，`--Password` 等密码类参数的值会换成 `[redacted]`；冻结的执行参数仍是原值。
 
 ### 花折资源管控（准入控制）
 
@@ -450,7 +459,7 @@ Cloudflare Workers（`kubedoor_ai/public_share.py`，`Service.publish_public_sha
 - 正文和标题会脱敏：密码 / token / API Key / Bearer、常见云密钥格式、URL 里的账号密码、IPv4、邮箱、手机号、
   身份证号（`redact_public_text`）；集群名、命名空间等业务标识不自动打码，发布前需人工确认。Markdown 用
   `markdown-it-py` 渲染，原始 HTML 禁用、图片只显示替代文字。
-- 配置在「系统管理 → AI 公网分享」（`/system/ai-public-share`）：Account ID、API Token、Worker 名称、
+- 配置在「系统管理 → AI助手 → AI 公网分享」（`/system/ai-assistant?tab=public-share`）：Account ID、API Token、Worker 名称、
   KV Namespace ID（留空自动创建）、公网访问地址。整份配置用 `AI_ENCRYPTION_KEY` 加密存
   `kubedoor_ai_public_share_config`，接口只返回 `api_token_set`；保存时自动创建 / 绑定 KV 并部署 Worker。
 - 审计：发布 / 取消记 `ai.public_share.publish` / `ai.public_share.unpublish`，改配置记
@@ -458,7 +467,7 @@ Cloudflare Workers（`kubedoor_ai/public_share.py`，`Service.publish_public_sha
 
 外部 MCP 使用 `/mcp`（Streamable HTTP），并保留 `/sse`、`/messages` 兼容入口。
 原有 **16 个工具的名称和参数保留**，另提供统一 `kubedoor_tool` 和
-`skills://kubedoor-k8s`、`skills://kubedoor-code`、`skills://kubedoor-config`、`skills://kubedoor-trace`、`skills://kubedoor-logs` 资源。外部调用与 Web 共用权限、审批和审计，规则和网页 AI 完全一样；需要批准的调用
+`skills://kubedoor-k8s`、`skills://kubedoor-code`、`skills://kubedoor-config`、`skills://kubedoor-trace`、`skills://kubedoor-logs`、`skills://tencentcloud-database` 资源。外部调用与 Web 共用权限、审批和审计，规则和网页 AI 完全一样；需要批准的调用
 返回 `pending` 及浏览器会话链接，在批准前不会执行，不需要批准的直接执行并返回结果。
 
 ## 配置、启动与部署

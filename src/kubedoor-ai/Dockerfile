@@ -34,7 +34,8 @@ RUN set -eu; \
 COPY src/kubedoor-tools/install-ai-tools.sh /tmp/install-ai-tools.sh
 RUN sh /tmp/install-ai-tools.sh && rm /tmp/install-ai-tools.sh
 COPY src/kubedoor-tools /opt/kubedoor-tools
-# constraints.txt 是 uv 生成的完整依赖锁：间接依赖不再取构建当天的最新版，镜像和本地测试环境装的是同一套版本
+# constraints.txt 是 uv 生成的完整依赖锁：间接依赖不再取构建当天的最新版，镜像和本地测试环境装的是同一套版本。
+# tccli（腾讯云数据库排障 Skill）和它的 SDK 也在这里安装；凭证由管理员在「AI助手 → 腾讯云凭证」里配置，运行时注入
 COPY src/kubedoor-ai/requirements.txt src/kubedoor-ai/constraints.txt /app/
 RUN pip install --no-cache-dir -c constraints.txt /opt/kubedoor-tools -r requirements.txt
 COPY src/kubedoor-ai /app

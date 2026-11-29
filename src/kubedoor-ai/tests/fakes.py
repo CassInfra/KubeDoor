@@ -80,8 +80,11 @@ APPROVAL_OPS = frozenset({
     "pod.exec.danger", "workload.restart", "workload.scale", "workload.schedule", "workload.image",
     "pod.delete", "pod.isolate", "pod.jvm", "resource.apply", "resource.delete", "ai.k8s_write",
     "node.cordon", "balance.run", "control.edit", "network.coredns", "network.istio", "data.query",
+    "tencentcloud.write",
 })
-ADMIN_ONLY_OPS = frozenset({"network.coredns", "network.istio"})
+ADMIN_ONLY_OPS = frozenset({"network.coredns", "network.istio", "tencentcloud.write"})
+# 默认连只读都允许的操作（目前只有 tccli 查询：凭证是管理员配的，查询本身不改任何东西）
+READ_ALLOWED_OPS = frozenset({"tencentcloud.read"})
 
 
 def default_policy():
@@ -89,8 +92,8 @@ def default_policy():
     只读都不允许，读写、管理员都允许（CoreDNS、Istio 只有管理员）"""
     with open(Path(kubedoor_tools.__file__).with_name("default_commands.json"), encoding="utf-8") as f:
         commands = json.load(f)
-    ops = {key: {"read": False, "rw": key not in ADMIN_ONLY_OPS, "admin": True, "approval": key in APPROVAL_OPS}
-           for key in OP_NAMES}
+    ops = {key: {"read": key in READ_ALLOWED_OPS, "rw": key not in ADMIN_ONLY_OPS, "admin": True,
+                 "approval": key in APPROVAL_OPS} for key in OP_NAMES}
     return {"version": 1, "ops": ops, "commands": {"view": commands["view"], "danger": commands["danger"]}}
 
 

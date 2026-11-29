@@ -15,7 +15,7 @@ import openai
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from .domain import AIError, CredentialCipher, Provider, normalize_scope, redact
+from .domain import AIError, CredentialCipher, Provider, normalize_scope, redact, redact_tool_arguments, redact_tool_rows
 from .gateway import Gateway, PendingAction, RunContext
 from .memories import MemoryLibrary
 from .models import without_thinking
@@ -167,6 +167,16 @@ class Service:
         self.memory_library = MemoryLibrary(store, model_factory=lambda provider: self.runtime.model_factory(provider),
                                             provider_parser=self.provider)
 
+    def available_skills(self):
+        """当前可用的 Skills：腾讯云数据库排障要管理员在「AI助手 → 腾讯云凭证」里开启才给。"""
+        manager = getattr(self, "tencentcloud", None)
+        if manager is None or manager.enabled():
+            return SKILLS
+        return [item for item in SKILLS if item["id"] != "tencentcloud-database"]
+
+    def available_skill_ids(self):
+        return [item["id"] for item in self.available_skills()]
+
     @classmethod
     async def open(cls, master_url, internal_token, encryption_key):
         if not internal_token:
@@ -203,7 +213,7 @@ class Service:
                    for row in merged.values() if identity.can_read(row["env"])]
         return {"enabled": True, "username": identity.username, "permission": identity.permission,
                 "role": identity.permission, "is_admin": identity.is_admin,
-                "clusters": sorted(visible, key=lambda r: r["env"]), "skills": SKILLS}
+                "clusters": sorted(visible, key=lambda r: r["env"]), "skills": self.available_skills()}
 
     async def ensure_env(self, identity, env):
         cluster = next((r for r in (await self.bootstrap(identity))["clusters"] if r["env"] == env), None)
@@ -335,8 +345,8 @@ class Service:
         scope = normalize_scope(scope)
         cluster = await self.ensure_env(identity, scope["env"])
         skills = skill_ids or []
-        if not isinstance(skills, list) or any(s not in {r["id"] for r in SKILLS} for s in skills):
-            raise AIError("包含未知 Skill")
+        if not isinstance(skills, list) or any(s not in set(self.available_skill_ids()) for s in skills):
+            raise AIError("包含未知或未启用的 Skill")
         if key:
             existing = await self.store.one("SELECT * FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND idempotency_key=$2", session_id, key)
             if existing:
@@ -720,7 +730,7 @@ class Service:
         finally:
             await self.gateway.close_context(ctx)
             self.runtime.contexts.pop(run["id"], None)
-        tools = await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", run["id"])
+        tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", run["id"]))
         saved = await self.store.message(run, "assistant", json.dumps(result, ensure_ascii=False), tools)
         await self.store.event(run["id"], "message", saved)
         await self.store.status(run["id"], status)
@@ -845,7 +855,7 @@ class Service:
     async def mcp_call(self, identity, operation, arguments, scope, source="auto"):
         session = await self.new_session(identity, f"MCP · {operation}")
         run, _ = await self.new_run(identity, session["id"], scope, origin="mcp")
-        await self.store.message(run, "user", json.dumps({"operation": operation, "source": source, "arguments": redact(arguments)}, ensure_ascii=False))
+        await self.store.message(run, "user", json.dumps({"operation": operation, "source": source, "arguments": redact(redact_tool_arguments(operation, arguments))}, ensure_ascii=False))
         ctx = RunContext(run, identity)
         try:
             result = await self.gateway.invoke(ctx, operation, arguments, source, mcp=True)

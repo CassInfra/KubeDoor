@@ -11,7 +11,7 @@ from contextlib import suppress
 from types import MappingProxyType
 from typing import Any
 
-from ..domain import AIError, CLUSTER_PERMISSIONS, Identity, Provider, ROLES, redact
+from ..domain import AIError, CLUSTER_PERMISSIONS, Identity, Provider, ROLES, redact, redact_tool_arguments
 from ..runtime import escape_turn_context
 from ..wecom import (
     APPROVAL_HINT,
@@ -854,7 +854,7 @@ class IMBotEngine:
         detail = {
             "name": action["operation"],
             "env": env,
-            "arguments": action.get("arguments"),
+            "arguments": redact_tool_arguments(action["operation"], action.get("arguments")),
             "preview": preview,
             "command": preview.get("command"),
             "diff": preview.get("diff"),

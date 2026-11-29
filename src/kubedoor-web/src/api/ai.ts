@@ -89,6 +89,34 @@ export interface SharedModelInput {
   reasoning_effort: AIReasoningEffort | null;
 }
 
+/** 腾讯云凭证（管理员配置；接口只返回是否已保存，不返回 SecretId / SecretKey） */
+export interface TencentCloudConfig {
+  enabled: boolean;
+  configured: boolean;
+  secret_id_set: boolean;
+  secret_key_set: boolean;
+  /** 默认地域，tccli 命令不带 --region 时使用 */
+  region: string;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+/** 保存腾讯云凭证：留空表示保持已保存的值；开启时两项都必须有 */
+export interface TencentCloudInput {
+  enabled: boolean;
+  secret_id?: string;
+  secret_key?: string;
+  region?: string;
+}
+
+export interface TencentCloudTestResult {
+  success: boolean;
+  message: string;
+  account_id?: string;
+  user_id?: string;
+  arn?: string;
+}
+
 export interface IMBotCredentials {
   bot_id?: string;
   app_id?: string;
@@ -909,6 +937,12 @@ export const aiApi = {
   testSharedModel: (
     provider: AIProvider | (AIProviderSummary & { api_key?: string })
   ) => request<Record<string, any>>("/shared-model/test", "POST", { provider }),
+  /** 腾讯云凭证：开启后 AI 助手才能使用「腾讯云数据库排障」Skill */
+  tencentCloudConfig: () => request<TencentCloudConfig>("/tencentcloud"),
+  saveTencentCloud: (data: TencentCloudInput) =>
+    request<TencentCloudConfig>("/tencentcloud", "PUT", data),
+  testTencentCloud: (data: TencentCloudInput) =>
+    request<TencentCloudTestResult>("/tencentcloud/test", "POST", data),
   /** 多平台 IM 机器人管理（企业微信 / 飞书等） */
   imBots: () => request<{ bots: IMBot[] }>("/im/bots"),
   createIMBot: (data: IMBotInput) => request<IMBot>("/im/bots", "POST", data),

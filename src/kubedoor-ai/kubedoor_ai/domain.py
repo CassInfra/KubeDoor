@@ -208,6 +208,48 @@ def redact_values(value: Any, secrets: tuple[str, ...] = ()) -> Any:
     return value
 
 
+_JSON_SECRET = re.compile(r'("(?:password|passwd|pwd|secret|token|credential|accesskey|privatekey)"\s*:\s*")[^"]*(")', re.I)
+
+
+def _mask_json_secrets(text: str) -> str:
+    """JSON 字符串里的密码字段也打码，例如 DTS / DBS 的 --Endpoint 参数。"""
+    return _JSON_SECRET.sub(r"\1[redacted]\2", text)
+
+
+def redact_tool_arguments(operation: str, arguments: Any) -> Any:
+    """审批卡片、会话恢复里展示的工具参数：tccli 的密码类参数值换成 [redacted]（执行仍用原参数）。"""
+    if operation != "diagnostic" or not isinstance(arguments, dict) or arguments.get("program") != "tccli":
+        return arguments
+    argv = arguments.get("argv")
+    if not isinstance(argv, list):
+        return arguments
+    masked, hide = [], False
+    for token in argv:
+        if hide:
+            masked.append("[redacted]")
+            hide = False
+            continue
+        if isinstance(token, str) and token.startswith("--"):
+            name, equal, inline = token.partition("=")
+            normalized = name[2:].replace("-", "").replace("_", "").lower()
+            if re.search(r"(?i)(password|passwd|pwd|secret|token|credential|accesskey|privatekey)", normalized):
+                if equal:
+                    masked.append(f"{name}=[redacted]")
+                else:
+                    masked.append(token)
+                    hide = True
+                continue
+        masked.append(_mask_json_secrets(token) if isinstance(token, str) else token)
+    return {**arguments, "argv": masked}
+
+
+def redact_tool_rows(rows: Any) -> list:
+    """工具卡片 / 消息里保存的动作列表：tccli 参数打码，去掉凭证指纹。"""
+    return [{**row, "arguments": redact_tool_arguments(row.get("operation"), row.get("arguments")),
+             "preview": {k: v for k, v in (row.get("preview") or {}).items() if k != "credential_fingerprint"}}
+            for row in rows or []]
+
+
 def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
     """Export safe UI/model evidence; exact action arguments stay internal."""
     value = redact_export(redact_values(value, secrets))

@@ -33,14 +33,21 @@ def commands_with(view=None, danger=None):
 
 # ---------------------------------------------------------------- 定义与默认值
 def test_defaults_keep_existing_behaviour():
-    """默认值 = 改造前的行为(读写及以上能做),只有 CoreDNS / Istio 修改改成只有管理员。"""
+    """默认值 = 改造前的行为(读写及以上能做),只有 CoreDNS / Istio 修改改成只有管理员;
+    tccli 查询默认连只读都能用,tccli 变更默认只有管理员。"""
     ops = DEFAULT['ops']
-    assert set(ops) == set(permissions.OP_KEYS) and len(permissions.OP_KEYS) == 27
+    assert set(ops) == set(permissions.OP_KEYS) and len(permissions.OP_KEYS) == 29
     for key, row in ops.items():
-        assert row['read'] is False and row['admin'] is True
-        assert row['rw'] is (key not in ('network.coredns', 'network.istio')), key
+        assert row['admin'] is True
+        if key == 'tencentcloud.read':
+            assert row['read'] is True and row['rw'] is True
+            continue
+        assert row['read'] is False
+        assert row['rw'] is (key not in ('network.coredns', 'network.istio', 'tencentcloud.write')), key
     assert permissions.operations_levels(DEFAULT)['network.istio'] == ['admin']
     assert permissions.operations_levels(DEFAULT)['pod.delete'] == ['rw', 'admin']
+    assert permissions.operations_levels(DEFAULT)['tencentcloud.read'] == ['read', 'rw', 'admin']
+    assert permissions.operations_levels(DEFAULT)['tencentcloud.write'] == ['admin']
 
 
 def test_approval_columns():
@@ -53,7 +60,7 @@ def test_approval_columns():
     danger = by_key['pod.exec.danger']
     assert danger['approval'] is True and danger['approval_fixed'] is True and not danger['approval_na']
     no_approval = {key for key, item in by_key.items() if not item['approval'] and not item['approval_na']}
-    assert no_approval == {'pod.exec.view', 'pod.exec.other', 'ai.diagnostic', 'config.view'}
+    assert no_approval == {'pod.exec.view', 'pod.exec.other', 'ai.diagnostic', 'config.view', 'tencentcloud.read'}
     assert [key for key, item in by_key.items() if item['highlight']] == ['ai.k8s_write']
     for item in permissions.definitions():
         assert item['group'] and item['name'] and item['desc'] and item['applies'] in ('网页', 'AI', '网页+AI')
@@ -251,7 +258,7 @@ def test_can_by_cluster_permission(set_policy):
     assert not reader.can('network.coredns', 'dev') and reader.can('network.coredns', 'ops')
     assert not reader.can('pod.delete', 'secret') and not reader.can('pod.delete', '')
     assert not reader.can('no.such.op', 'ops')  # 未知操作一律不能
-    assert reader.allowed_ops('prod') == []
+    assert reader.allowed_ops('prod') == ['tencentcloud.read']   # tccli 查询默认连只读都能用
     assert 'network.istio' in reader.allowed_ops('ops') and 'network.istio' not in reader.allowed_ops('dev')
     set_policy({'pod.exec.view': {'read': True}})
     assert reader.can('pod.exec.view', 'prod') and not reader.can('pod.exec.view', 'secret')

@@ -31,7 +31,11 @@ DIAGNOSTIC_PROGRAMS = frozenset({
     "ps", "top", "pgrep", "pmap", "pwdx", "lsof", "free", "vmstat", "uptime", "w", "slabtop",
     "iostat", "mpstat", "pidstat",
     "xxd", "hexdump", "base64",
+    # 腾讯云数据库 tccli：凭证由 kubedoor-ai 注入环境变量，参数按 Action 前缀区分只读与变更
+    "tccli",
 })
+# tccli 的 Action 以这些前缀开头时视为只读（Describe / Inquiry / Get / List / Query / Check / Fetch / Search / Preview）。
+TCCLI_READ_ACTIONS = ("Describe", "Inquiry", "Get", "List", "Query", "Check", "Fetch", "Search", "Preview")
 # 只读、可以直接执行的诊断程序。其余的按修改操作处理(记为 ai.diagnostic):curl、openssl,
 # 以及会主动连接或扫描任意地址、产生大流量、能看到报文内容的 nc、nmap、tcpdump、iperf3;
 # nc -z 与 agent 的端口测试一样按集群读写处理。
@@ -54,6 +58,7 @@ OP_KEYS = frozenset({
     "resource.apply", "resource.delete", "resource.secret",
     "ai.k8s_write", "ai.diagnostic",
     "config.view", "data.query",
+    "tencentcloud.read", "tencentcloud.write",
     "node.cordon", "balance.run", "control.edit",
     "network.coredns", "network.tcp", "network.istio",
     "alert.operate", "alert.silence",
@@ -1168,16 +1173,23 @@ def classify_operation(operation: str, arguments: dict, commands: dict | None = 
         program = arguments.get("program")
         read_only = program in READ_ONLY_DIAGNOSTIC_PROGRAMS
         argv = arguments.get("argv", [])
+        if program == "tccli":
+            # 腾讯云凭证是管理员全局配置的：只读查询和变更分开两行权限
+            # 只读（Describe*、Inquiry* 等）→ tencentcloud.read，默认只读及以上都能用、不审批
+            # 变更（Create / Modify / Delete / Start 等）→ tencentcloud.write，默认只有管理员、要审批
+            action = argv[1] if isinstance(argv, list) and len(argv) > 1 else ""
+            read_only = isinstance(action, str) and action.startswith(TCCLI_READ_ACTIONS)
+            ops.append("tencentcloud.read" if read_only else "tencentcloud.write")
+        else:
+            if program == "yq" and any(a in {"-i", "--inplace", "--in-place"} or a.startswith("--inplace=") for a in argv):
+                read_only = False
+            if program == "curl":
+                read_only = False
+            if program == "openssl":
+                read_only = False
 
-        if program == "yq" and any(a in {"-i", "--inplace", "--in-place"} or a.startswith("--inplace=") for a in argv):
-            read_only = False
-        if program == "curl":
-            read_only = False
-        if program == "openssl":
-            read_only = False
-
-        if not read_only:
-            ops.append("ai.diagnostic")
+            if not read_only:
+                ops.append("ai.diagnostic")
 
         reason = "Read diagnostic input" if read_only else "Diagnostic execution may have side effects; approval required"
 

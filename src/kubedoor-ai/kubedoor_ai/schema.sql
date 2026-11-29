@@ -203,6 +203,16 @@ CREATE TABLE IF NOT EXISTS kubedoor_ai_shared_model (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 腾讯云凭证：管理员在「系统管理 → AI助手 → 腾讯云凭证」里填写 SecretId / SecretKey；
+-- 开启后 AI 助手才能使用腾讯云数据库排障 Skill（凭证只注入 kubedoor-ai 的 tccli 子进程）
+CREATE TABLE IF NOT EXISTS kubedoor_ai_tencentcloud (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    enabled boolean NOT NULL DEFAULT false,
+    encrypted_config bytea NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- 通用多平台 / 多实例 IM 机器人配置表
 CREATE TABLE IF NOT EXISTS kubedoor_ai_im_bots (
     id uuid PRIMARY KEY,

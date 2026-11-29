@@ -10,7 +10,7 @@ from pathlib import Path
 import asyncpg
 from psycopg.conninfo import make_conninfo
 
-from .domain import AIError, Identity, redact
+from .domain import AIError, Identity, redact, redact_tool_arguments, redact_tool_rows
 
 
 def plain(row):
@@ -98,8 +98,7 @@ class Store:
         await self.event(rid, "status", {"status": status, "error": error})
 
     async def message(self, run: dict, role: str, content: str, tools=None, memories=None):
-        if tools:
-            tools = [{**item, "preview": {k: v for k, v in item.get("preview", {}).items() if k != "credential_fingerprint"}} for item in tools]
+        tools = redact_tool_rows(tools) if tools else tools
         tools, content, memories = redact(tools), redact(content), redact(memories or [])
         row = await self.one("INSERT INTO kubedoor_ai_messages(id,session_id,run_id,role,content,scope,tools,memories) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8) RETURNING *", str(uuid.uuid4()), run["session_id"], run["id"], role, content, run["scope"], tools, memories)
         await self.execute("UPDATE kubedoor_ai_sessions SET updated_at=now() WHERE id=$1::uuid", run["session_id"])
@@ -113,7 +112,7 @@ class Store:
 
     async def pending(self, rid):
         rows = await self.fetch("SELECT * FROM kubedoor_ai_actions WHERE run_id=$1::uuid AND state='pending' ORDER BY created_at", rid)
-        return redact([{"action_id": r["id"], "name": r["operation"], "tool": r["operation"], "source": r["source"], "arguments": r["arguments"], "preview": {k: v for k, v in r["preview"].items() if k != "credential_fingerprint"}, "diff": r["preview"].get("diff"), "command": r["preview"].get("command"), "expires_at": r["expires_at"],
+        return redact([{"action_id": r["id"], "name": r["operation"], "tool": r["operation"], "source": r["source"], "arguments": redact_tool_arguments(r["operation"], r["arguments"]), "preview": {k: v for k, v in r["preview"].items() if k != "credential_fingerprint"}, "diff": r["preview"].get("diff"), "command": r["preview"].get("command"), "expires_at": r["expires_at"],
                         "approval_fixed": bool(r.get("approval_fixed")), "ops": r.get("ops") or []} for r in rows])
 
     async def recover(self):

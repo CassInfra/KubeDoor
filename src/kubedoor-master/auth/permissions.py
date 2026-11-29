@@ -42,12 +42,12 @@ class PolicyError(ValueError):
 WEB, AI, WEB_AI = '网页', 'AI', '网页+AI'
 
 
-def _op(key, group, name, desc, applies, rw=True, approval=False, fixed=False, na=False, highlight=False):
+def _op(key, group, name, desc, applies, rw=True, approval=False, fixed=False, na=False, highlight=False, read=False):
     """read 默认都不勾;rw 默认按现有行为;admin 默认都勾。
     na:审批列显示「—」(不是 AI 操作,或者是查看),审批固定为 false;fixed:审批固定为 approval 的值。"""
     return {
         'key': key, 'group': group, 'name': name, 'desc': desc, 'applies': applies,
-        'defaults': {'read': False, 'rw': rw, 'admin': True},
+        'defaults': {'read': read, 'rw': rw, 'admin': True},
         'approval': False if na else approval,
         'approval_fixed': fixed or na,
         'approval_na': na,
@@ -107,6 +107,15 @@ OPERATIONS = (
     _op('data.query', '配置与数据', 'AI 查询数据库 / Redis / ES',
         'AI 只读查询 MySQL(SELECT / SHOW / DESC / EXPLAIN)、Redis(只读命令)、Elasticsearch(查询接口),'
         '从 agent(业务集群里)或 KubeDoor 发起;运行配置里的密码由服务端填入,模型看不到明文。', AI, approval=True),
+    # ---- 腾讯云 ----
+    _op('tencentcloud.read', '腾讯云', 'tccli查询',
+        'AI 用管理员在「AI助手 → 腾讯云凭证」里配置的 SecretId / SecretKey 执行 tccli 的只读查询'
+        '(Describe / Inquiry / Get / List / Query / Check / Fetch / Search / Preview 等)。默认只读及以上都能用,不需要审批。',
+        AI, read=True, rw=True),
+    _op('tencentcloud.write', '腾讯云', 'tccli变更',
+        'AI 用管理员配置的腾讯云凭证执行 tccli 的变更(Create / Modify / Delete / Start / Stop / Switch 等)。'
+        '默认只有管理员能执行,并且要审批;凭证由管理员统一配置,用户不需要也不能在对话里提供。',
+        AI, rw=False, approval=True),
     # ---- 节点 ----
     _op('node.cordon', '节点', '禁止 / 允许调度',
         '把节点设为禁止调度(cordon)或恢复调度(uncordon)。', WEB_AI, approval=True),

@@ -47,7 +47,7 @@ pods = await executor.execute("api", {
 | --- | --- |
 | `api` | `method` 默认为 GET；`path` 为绝对 Kubernetes API 路径；可选 `query`、`body`、`content_type` |
 | `kubectl`、`istioctl` | `argv` 为字符串参数数组；可选 `files`、`stdin`、`output_limit` |
-| `diagnostic` | `program` 选择 `jq`、`yq`、`curl`、`dig`、`openssl`、`rg`，网络诊断 `nc`、`nmap`、`tcpdump`、`iperf3`、`traceroute`、`mtr`，进程与系统 `ps`、`top`、`pgrep`、`pmap`、`pwdx`、`lsof`、`free`、`vmstat`、`uptime`、`w`、`slabtop`、`iostat`、`mpstat`、`pidstat`，数据查看 `xxd`、`hexdump`、`base64`；其余参数与命令工具相同 |
+| `diagnostic` | `program` 选择 `jq`、`yq`、`curl`、`dig`、`openssl`、`rg`，网络诊断 `nc`、`nmap`、`tcpdump`、`iperf3`、`traceroute`、`mtr`，进程与系统 `ps`、`top`、`pgrep`、`pmap`、`pwdx`、`lsof`、`free`、`vmstat`、`uptime`、`w`、`slabtop`、`iostat`、`mpstat`、`pidstat`，数据查看 `xxd`、`hexdump`、`base64`，以及腾讯云 `tccli`（只开放数据库相关服务，凭证由 kubedoor-ai 注入）；其余参数与命令工具相同 |
 | `pod_exec` | 必填 `namespace`、`pod`、`argv`；可选 `container`、`output_limit` |
 | `mysql`、`redis`、`elasticsearch` | 只读查询数据库 / Redis / ES，参数和规则见下文“数据查询”；不需要 Kubernetes 凭据 |
 
@@ -80,7 +80,7 @@ prepared = await executor.prepare("api", {
 
 `classify_operation(operation, arguments, commands=None)` 是网关、agent 二次校验和 `prepare()` 共用的保守分类：
 
-- `ops`：涉及“权限与审批”表的哪些操作类型（全部类型见 `OP_KEYS`）。kubectl / istioctl / API 修改都带 `ai.k8s_write`，再按动作加：delete → `pod.delete`（Pod）或 `resource.delete`，scale → `workload.scale`，rollout restart → `workload.restart`，set image → `workload.image`，cordon / uncordon → `node.cordon`，drain → `node.cordon` + `pod.delete`，apply / create / patch / label 等 → `resource.apply`；API 按方法和路径对应（DELETE、`/scale`、驱逐、其余写入），istioctl 的修改加 `network.istio`；`kubectl attach`、API 的 exec / attach 子资源和节点 proxy 判断不了执行什么，加 `pod.exec.danger`（`category` 为 danger）。`kubectl exec` 按下面的 Pod 内命令分类，`kubectl cp` 是 `pod.exec.other`，这两个不带 `ai.k8s_write`。`diagnostic` 里会发请求或写文件的（`curl`、`openssl`、`nc`、`nmap`、`tcpdump`、`iperf3`，以及 `yq -i`）是 `ai.diagnostic`，其余只读。修改 kube-system 的 ConfigMap `coredns` 或 Istio 资源时追加 `network.coredns` / `network.istio`（`identify_targets`，能判断出不涉及的不加，YAML 解析失败、kustomize、拿不到清单等判断不了的两个都加）。只读查询的 `ops` 为空。
+- `ops`：涉及“权限与审批”表的哪些操作类型（全部类型见 `OP_KEYS`）。kubectl / istioctl / API 修改都带 `ai.k8s_write`，再按动作加：delete → `pod.delete`（Pod）或 `resource.delete`，scale → `workload.scale`，rollout restart → `workload.restart`，set image → `workload.image`，cordon / uncordon → `node.cordon`，drain → `node.cordon` + `pod.delete`，apply / create / patch / label 等 → `resource.apply`；API 按方法和路径对应（DELETE、`/scale`、驱逐、其余写入），istioctl 的修改加 `network.istio`；`kubectl attach`、API 的 exec / attach 子资源和节点 proxy 判断不了执行什么，加 `pod.exec.danger`（`category` 为 danger）。`kubectl exec` 按下面的 Pod 内命令分类，`kubectl cp` 是 `pod.exec.other`，这两个不带 `ai.k8s_write`。`diagnostic` 里会发请求或写文件的（`curl`、`openssl`、`nc`、`nmap`、`tcpdump`、`iperf3`，以及 `yq -i`）是 `ai.diagnostic`，其余只读；tccli 分两行权限：`tencentcloud.read`（只读，默认所有级别都允许、不审批）和 `tencentcloud.write`（变更，默认只有管理员、要审批）。Describe / Inquiry / Get / List / Query / Check / Fetch / Search / Preview 开头时按只读，其余（Create / Modify / Delete / Start 等）按变更。修改 kube-system 的 ConfigMap `coredns` 或 Istio 资源时追加 `network.coredns` / `network.istio`（`identify_targets`，能判断出不涉及的不加，YAML 解析失败、kustomize、拿不到清单等判断不了的两个都加）。只读查询的 `ops` 为空（tccli 查询除外，它按 `tencentcloud.read` 查表）。
 - Pod 内命令（`pod_exec`、`kubectl exec` 的 `--` 之后，没有 `--` 分不清命令的按高危）由 `classify_pod_command` 分为查看 / 其他 / 高危，对应 `pod.exec.view|other|danger`，只有查看命令算 `read_only`。查看命令是严格白名单：每个命令都在查看清单里，`sh -c` 里只能用 `|`、`&&`、`||`、`;` 组合，不能有变量、命令替换、子 shell、后台和 heredoc，输出重定向只能到 `/dev/null` 或 fd 复制（`2>&1`），参数不能指向 secrets 目录，curl、wget、nc、find、sort、date、ip、mount、env、hostname 等还有内置参数检查（不满足时只是不算查看，继续判断）。高危命令宽匹配：按 shell 规则递归拆词，任一词命中高危清单、命令位置是变量或通配符、引号没闭合拆不开，都算高危。清单由 master 下发，没下发时用包内的 `default_commands.json`（这个文件缺失或损坏时没有查看命令、所有命令按高危）。
 - 数据查询（`mysql`、`redis`、`elasticsearch`）的 `ops` 固定是 `data.query`；`check_data_query` 的只读检查通过才算 `read_only`，不通过时 `reason` 是原因。
 
@@ -100,7 +100,7 @@ prepared = await executor.prepare("api", {
 
 集群内凭据通过 SDK 的公开访问方法读取，兼容 `BearerToken` 和 `authorization` 两种存储键。API、Pod exec 和每次生成 kubectl/istioctl 临时 kubeconfig 前都会触发 SDK 令牌刷新，支持 ServiceAccount 投射令牌轮换；最新令牌及其带前缀形式同时加入输出脱敏。
 
-镜像需要提供 `kubectl`、`istioctl`、`jq`、mikefarah 版本的 `yq`、`curl`、`dig`、`openssl` 和 `rg`，以及上表列出的其余诊断程序（agent 镜像装 Alpine 包、kubedoor-ai 镜像装 Debian 包，见两个 Dockerfile；没装的程序返回 `PROGRAM_UNAVAILABLE`）。CLI 安装版本由 [安装脚本](install-ai-tools.sh) 和各镜像构建参数管理。`yq` 必须支持 `--security-disable-file-ops` 和 `--security-disable-env-ops`，不能用不兼容的同名 Python 包替代。
+镜像需要提供 `kubectl`、`istioctl`、`jq`、mikefarah 版本的 `yq`、`curl`、`dig`、`openssl` 和 `rg`，以及上表列出的其余诊断程序（`tccli` 只装在 kubedoor-ai 镜像里，由 requirements.txt 的 `tccli` 依赖安装；kubedoor-agent 不装，也没有凭证，调用会返回 `CREDENTIALS_MISSING`）（agent 镜像装 Alpine 包、kubedoor-ai 镜像装 Debian 包，见两个 Dockerfile；没装的程序返回 `PROGRAM_UNAVAILABLE`）。CLI 安装版本由 [安装脚本](install-ai-tools.sh) 和各镜像构建参数管理。`yq` 必须支持 `--security-disable-file-ops` 和 `--security-disable-env-ops`，不能用不兼容的同名 Python 包替代。
 
 kubectl 使用 [GitHub 社区镜像](https://github.com/ChampiYann/kubectl-binaries/releases) 的官方二进制压缩包，istioctl 和 yq 从各自的 GitHub Releases 下载，都是直连 GitHub；构建机访问 GitHub 不稳定时，可在 `docker build` 时加 `--build-arg HTTPS_PROXY=http://<代理地址>`。默认 kubectl 版本 `1.37.1` 的 amd64/arm64 使用脚本内固定的官方 SHA256 校验，无需访问 `dl.k8s.io`。自定义 `KUBECTL_VERSION` 时必须同时传入对应架构的 `KUBECTL_SHA256` build arg；未提供时安装会失败，不会尝试下载官方校验文件。
 

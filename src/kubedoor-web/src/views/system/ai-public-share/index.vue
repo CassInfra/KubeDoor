@@ -108,7 +108,6 @@ onMounted(load);
   <div v-loading="loading" class="ai-public-share">
     <div class="page-heading">
       <div>
-        <h2>AI 公网分享</h2>
         <p>
           把花折 AI 的会话发布成脱敏的静态快照到 Cloudflare
           Workers。公网链接不需要登录

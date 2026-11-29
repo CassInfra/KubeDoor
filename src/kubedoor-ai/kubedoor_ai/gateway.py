@@ -15,7 +15,7 @@ from urllib.parse import unquote
 import httpx
 from langgraph.types import interrupt
 
-from .domain import AIError, CredentialCipher, Identity, beijing_now, redact, utc_now
+from .domain import AIError, CredentialCipher, Identity, beijing_now, redact, redact_tool_arguments, utc_now
 from .catalogue import (CODE_LOCAL, EXTRA_CATALOG, EXTRA_SCHEMAS, LOG_OPERATIONS, SERVICE_TARGET, TRACE_OPERATIONS, build_request,
                         validate_arguments)
 from .code import CodeCache, CodeError
@@ -221,6 +221,11 @@ def guard_scope(scope: dict, operation: str, arguments: dict, read_only: bool):
     # CLI kubeconfig/context/server override flags are checked by the executor.
 
 
+def _is_tccli(operation: str, arguments: dict) -> bool:
+    """tccli 走 diagnostic 工具，但和集群无关：固定在 kubedoor-ai 本地执行，不需要 kubeconfig。"""
+    return operation == "diagnostic" and isinstance(arguments, dict) and arguments.get("program") == "tccli"
+
+
 # 写请求已经发出、但无法证明是否生效的错误：不能当作已知失败去重试
 UNKNOWN_ERRORS = frozenset({"timeout", "cancelled", "canceled", "execution_timeout", "connection_error", "transport_error",
                             "execution_error", "command_failed", "output_limit", "tool_error"})
@@ -296,6 +301,14 @@ class Gateway:
         self.code = code or CodeCache()
         # master「权限与审批」的配置（操作权限表 + 命令清单），5 秒缓存
         self.policy_cache = permissions.PolicyCache()
+        # tccli 不绑定集群，复用同一个本地 KubernetesExecutor（它只跑 diagnostic，不初始化 K8S 客户端）
+        self.local_executor = None
+
+    def _local_executor(self):
+        if getattr(self, "local_executor", None) is None:
+            from kubedoor_tools import KubernetesExecutor
+            self.local_executor = KubernetesExecutor()
+        return self.local_executor
 
     async def master(self, identity, method, path, params=None, body=None, allow_failure=False):
         # master 按 X-User-Name 从库里重新计算该用户的集群权限,不采信这里带的权限
@@ -480,6 +493,23 @@ class Gateway:
         prepared["connection_revision"] = binding.revision
         return prepared
 
+    @staticmethod
+    def _prepare_tccli(arguments: dict) -> dict:
+        """tccli 写操作在建立审批动作前先校验参数；预览里把密码类参数的值打码。"""
+        try:
+            from kubedoor_tools.executor import validate_diagnostic
+            program, argv = validate_diagnostic(arguments)
+        except Exception as exc:
+            from kubedoor_tools.executor import ToolError
+            code = exc.code.lower() if isinstance(exc, ToolError) else "invalid_tool_arguments"
+            raise AIError(str(exc), 400, code) from None
+        masked_args = redact_tool_arguments("diagnostic", arguments)
+        masked = masked_args.get("argv") if isinstance(masked_args, dict) else arguments.get("argv")
+        return {"success": True, "arguments": copy.deepcopy(arguments),
+                "preview": {"operation": "diagnostic", "program": program,
+                            "command": "tccli " + " ".join(masked or []),
+                            "arguments": {"program": program, "argv": masked}}}
+
     async def invoke(self, ctx: RunContext, operation: str, arguments: dict, source="auto", call_id="", mcp=False):
         if not isinstance(arguments, dict):
             raise AIError("工具 arguments 必须为对象")
@@ -490,7 +520,12 @@ class Gateway:
             # 已经请求切换集群：本轮剩下的只是告诉用户正在切换，不再访问当前集群（子 Agent 同样）
             raise AIError(f"已请求切换到集群 {ctx.switch_env}，本轮不能再调用工具，请用一句话告诉用户正在切换过去", 409, "switch_pending")
         args = copy.deepcopy(arguments)
-        source = await self.choose_source(ctx, operation, source)
+        if _is_tccli(operation, args):
+            if source not in ("auto", "direct"):
+                raise AIError("tccli 只能由 kubedoor-ai 本地执行", 400, "invalid_source")
+            source = "direct"
+        else:
+            source = await self.choose_source(ctx, operation, source)
         read_only = self.read_only(operation, args)
         scope = ctx.run["scope"]
         ns = scope["namespace"] or (scope.get("deployment") or scope.get("pod") or {}).get("namespace")
@@ -543,13 +578,17 @@ class Gateway:
             # 不需要批准的修改也照样准备：参数校验、预览、执行计划、冻结 kubeconfig 指纹
             if not read_only:
                 await self.guard_direct_edits(ctx, source, operation, args)
-            prepared = await self.prepare(ctx, source, operation, args, call_id, decision["ops"]) if not read_only else {"arguments": args, "preview": {"operation": operation, "arguments": args}, "read_only": True}
+            if _is_tccli(operation, args):
+                prepared = self._prepare_tccli(args)
+            else:
+                prepared = await self.prepare(ctx, source, operation, args, call_id, decision["ops"]) if not read_only else {"arguments": args, "preview": {"operation": operation, "arguments": args}, "read_only": True}
             if prepared.get("success") is False:
                 return prepared
             args = prepared.get("arguments", args)
             guard_scope(scope, operation, args, read_only)
             binding = None
-            if source == "direct" and operation not in permissions.DATA_OPERATIONS:   # 数据查询从这里发起，不用 kubeconfig
+            if (source == "direct" and operation not in permissions.DATA_OPERATIONS
+                    and not _is_tccli(operation, args)):   # 数据查询、tccli 从这里发起，不用 kubeconfig
                 binding = await self.executor_binding(ctx, source, prepared.get("credential_fingerprint"), prepared.get("connection_revision"))
             preview = redact(prepared.get("preview", {}), ctx.secrets)
             if binding:
@@ -620,7 +659,7 @@ class Gateway:
     def action_preview(action, scope):
         preview = redact({k: v for k, v in action["preview"].items() if k != "credential_fingerprint"})
         # approval_fixed：高危命令固定要批准；ops：涉及的操作类型（升级前的动作为空）
-        return redact({"action_id": action["id"], "name": action["operation"], "tool": action["operation"], "env": scope["env"], "source": action["source"], "arguments": action["arguments"], "preview": preview, "diff": preview.get("diff"), "command": preview.get("command"), "expires_at": action.get("expires_at"),
+        return redact({"action_id": action["id"], "name": action["operation"], "tool": action["operation"], "env": scope["env"], "source": action["source"], "arguments": redact_tool_arguments(action["operation"], action["arguments"]), "preview": preview, "diff": preview.get("diff"), "command": preview.get("command"), "expires_at": action.get("expires_at"),
                        "approval_fixed": bool(action.get("approval_fixed")), "ops": action.get("ops") or []})
 
     async def dispatch(self, ctx, action):
@@ -636,14 +675,16 @@ class Gateway:
             valid = await self.store.one("SELECT id FROM kubedoor_ai_actions WHERE id=$1::uuid AND expires_at>now()", action["id"])
             if not valid:
                 raise AIError("批准已过期，请重新生成操作", 409, "approval_expired")
-        if action["source"] == "direct" and action["operation"] not in permissions.DATA_OPERATIONS:
+        if (action["source"] == "direct" and action["operation"] not in permissions.DATA_OPERATIONS
+                and not _is_tccli(action["operation"], action["arguments"])):
             await self.executor_binding(ctx, "direct", action["preview"].get("credential_fingerprint"), action["connection_revision"])
         # The compare-and-set is the durable dispatch ledger, including MCP.
         dispatched = await self.store.one("UPDATE kubedoor_ai_actions SET state='dispatching',updated_at=now() WHERE id=$1::uuid AND state IN ('ready','pending','approved') RETURNING id", action["id"])
         if not dispatched:
             current = await self.store.one("SELECT * FROM kubedoor_ai_actions WHERE id=$1::uuid", action["id"])
             return current["result"] or {"success": False, "error": {"code": "outcome_unknown", "message": "请求已经提交，不会重复执行；请查询实际状态"}}
-        event = {"action_id": action["id"], "name": action["operation"], "tool": action["operation"], "source": action["source"], "arguments": redact(action["arguments"], ctx.secrets), "env": ctx.run["scope"]["env"]}
+        display_args = redact_tool_arguments(action["operation"], action["arguments"])
+        event = {"action_id": action["id"], "name": action["operation"], "tool": action["operation"], "source": action["source"], "arguments": redact(display_args, ctx.secrets), "env": ctx.run["scope"]["env"]}
         start = event
         if not action["read_only"]:
             # 不需要批准的修改没有审批卡片：实时卡片要能看到改了什么
@@ -726,6 +767,8 @@ class Gateway:
             raise AIError("该操作要先按管控状态生成执行计划，请重新提出", 409, "plan_missing")
         if operation in permissions.DATA_OPERATIONS:
             return await self.execute_data_query(ctx, action)
+        if source == "direct" and _is_tccli(operation, args):
+            return await self._local_executor().execute("diagnostic", args, call_id=action["call_id"], timeout=120)
         if source == "direct":
             return await (await self.executor(ctx, source, action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))).execute(operation, args, call_id=action["call_id"], timeout=120)
         if source == "agent":
@@ -1082,6 +1125,8 @@ class Gateway:
         for call_id, action in list(ctx.active_calls.items()):
             if action["source"] == "agent":
                 tasks.append(self.master(ctx.identity, "POST", "/api/ai/internal/agent-cancel", {"env": ctx.run["scope"]["env"]}, {"call_id": call_id}))
+            elif action["source"] == "direct" and _is_tccli(action["operation"], action["arguments"]):
+                tasks.append(self._local_executor().cancel(call_id))
             elif action["source"] == "direct":
                 key = ("direct", action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))
                 binding = ctx.executor_bindings.get(key)
@@ -1100,4 +1145,6 @@ class Gateway:
 
     async def close(self):
         await self.mcp.close()
+        if getattr(self, "local_executor", None) is not None:
+            await self.local_executor.close()
         await self.http.aclose()

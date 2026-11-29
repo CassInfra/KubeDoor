@@ -307,7 +307,7 @@ async function refresh() {
     await Promise.all([loadSharedModel(), loadBots(), loadUsers()]);
   } catch (error) {
     ElMessage.error(
-      error instanceof Error ? error.message : "读取 AI 机器人与模型配置失败"
+      error instanceof Error ? error.message : "读取 AI 助手配置失败"
     );
   } finally {
     loading.value = false;
@@ -654,14 +654,11 @@ onBeforeUnmount(() => {
 <template>
   <div v-loading="loading" class="im-admin">
     <div class="page-header">
-      <div>
-        <h2>AI 机器人与公共模型</h2>
-        <p>
-          统一管理全局公共默认模型与多平台 IM 双向机器人（企业微信 / 飞书
-          Lark），支持零公网长连接、群聊 @
-          门禁、单机器人模型覆盖与跨平台成员绑定。
-        </p>
-      </div>
+      <p>
+        统一管理全局公共默认模型与多平台 IM 双向机器人（企业微信 / 飞书
+        Lark），支持零公网长连接、群聊 @
+        门禁、单机器人模型覆盖与跨平台成员绑定。
+      </p>
       <el-button @click="refresh">刷新状态</el-button>
     </div>
 

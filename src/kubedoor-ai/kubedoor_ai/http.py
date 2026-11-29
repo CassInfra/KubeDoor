@@ -16,6 +16,7 @@ from .log_describe import describe as describe_log_sources
 from .runtime import SKILLS, SKILLS_ROOT
 from .service import Service
 from .storage import plain
+from .tencentcloud import TencentCloudManager
 
 
 class Authentication:
@@ -84,6 +85,8 @@ def create_app(service=None, token=None):
         if owned:
             app.state.shared_model = SharedModelManager(app.state.service, wire_service=True)
             await app.state.shared_model.load()
+            app.state.tencentcloud = TencentCloudManager(app.state.service)
+            await app.state.tencentcloud.load()
             app.state.im_manager = IMBotManager(app.state.service, shared_model=app.state.shared_model)
             await app.state.im_manager.start()
             app.state.wecom_bridge = LegacyWeComBridge(app.state.im_manager, app.state.shared_model)
@@ -307,6 +310,15 @@ def create_app(service=None, token=None):
                     result = await svc.gateway.mcp.delete(identity, server_id)
             elif endpoint == "mcp-server-refresh":
                 result = await svc.gateway.mcp.refresh(identity, request.path_params["mcp_id"])
+            elif endpoint == "tencentcloud":
+                identity.require_admin()
+                if request.method == "GET":
+                    result = await request.app.state.tencentcloud.get_config()
+                else:
+                    result = await request.app.state.tencentcloud.save_config(identity, await body(request))
+            elif endpoint == "tencentcloud-test":
+                identity.require_admin()
+                result = await request.app.state.tencentcloud.test_config(await body(request))
             elif endpoint == "shared-model":
                 identity.require_admin()
                 if request.method == "GET":
@@ -413,11 +425,12 @@ def create_app(service=None, token=None):
                 wecom_target = request.app.state.wecom or request.app.state.wecom_bridge
                 result = await wecom_target.unbind_self(identity, request.path_params["userid"])
             elif endpoint == "skills":
-                result = {"skills": SKILLS}
+                result = {"skills": svc.available_skills() if hasattr(svc, "available_skills") else SKILLS}
             elif endpoint == "skill":
                 skill_id = request.path_params["skill_id"]
-                if skill_id not in {item["id"] for item in SKILLS}:
-                    raise AIError("Skill 不存在", 404, "not_found")
+                available = {item["id"] for item in (svc.available_skills() if hasattr(svc, "available_skills") else SKILLS)}
+                if skill_id not in available:
+                    raise AIError("Skill 不存在或未启用", 404, "not_found")
                 result = {"id": skill_id, "content": (SKILLS_ROOT / skill_id / "SKILL.md").read_text(encoding="utf-8")}
             elif endpoint == "tools":
                 from .gateway import tool_catalog
@@ -478,6 +491,8 @@ def create_app(service=None, token=None):
     route("/mcp-servers/{mcp_id}/refresh", "mcp-server-refresh", ["POST"])
     route("/shared-model", "shared-model", ["GET", "PUT"])
     route("/shared-model/test", "shared-model-test", ["POST"])
+    route("/tencentcloud", "tencentcloud", ["GET", "PUT"])
+    route("/tencentcloud/test", "tencentcloud-test", ["POST"])
     route("/im/bots", "im-bots", ["GET", "POST"])
     route("/im/bots/{bot_id}", "im-bot", ["GET", "PUT", "DELETE"])
     route("/im/bots/{bot_id}/unbound", "im-bot-unbound", ["PUT"])
@@ -521,6 +536,7 @@ def create_app(service=None, token=None):
         app.state.service = service
         app.state.wecom = None
         app.state.shared_model = SharedModelManager(service, wire_service=False)
+        app.state.tencentcloud = TencentCloudManager(service)
         app.state.im_manager = IMBotManager(service, shared_model=app.state.shared_model)
         app.state.wecom_bridge = LegacyWeComBridge(app.state.im_manager, app.state.shared_model)
     app.state.mcp = mcp

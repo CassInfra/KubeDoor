@@ -551,7 +551,6 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
   <div class="system-tracing">
     <div class="page-heading">
       <div>
-        <h2>链路追踪</h2>
         <p>
           给 AI 助手查链路用：排查接口报错（400 / 502 / 504
           等）、超时、变慢时，AI 按集群搜索 Jaeger

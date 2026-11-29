@@ -48,6 +48,8 @@ OP_NAMES = {
     "ai.diagnostic": "AI 诊断工具",
     "config.view": "查看运行配置",
     "data.query": "AI 查询数据库 / Redis / ES",
+    "tencentcloud.read": "tccli查询",
+    "tencentcloud.write": "tccli变更",
     "node.cordon": "禁止 / 允许调度",
     "balance.run": "节点均衡",
     "control.edit": "资源管控",

@@ -100,7 +100,7 @@ export const HELP_URL = `https://github.com/CassInfra/KubeDoor/blob/main/help/${
 /** Agent 管理页（维护集群别名） */
 export const AGENT_PAGE = "/workbench/index";
 /** 链路追踪配置页（关联字段里的链路 ID 接着查链路） */
-export const TRACING_PAGE = "/system/tracing";
+export const TRACING_PAGE = "/system/ai-assistant?tab=tracing";
 
 export const TYPE_OPTIONS: { value: LogConnectionType; label: string }[] = [
   { value: "clickhouse", label: "ClickHouse" },

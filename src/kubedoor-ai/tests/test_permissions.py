@@ -122,6 +122,20 @@ def test_config_and_data_query_operation_types():
     assert permissions.evaluate(identity("admin"), ENV, "runtime_config", {"namespace": "demo", "deployment": "app"}, policy)["approval"]
 
 
+def test_tccli_read_and_write_are_separate_permission_rows():
+    """腾讯云凭证是管理员全局配置的：只读查询默认所有级别都能用，变更默认只有管理员且要审批。"""
+    policy = permissions.normalize_policy(default_policy())
+    query = permissions.evaluate(identity("read"), ENV, "diagnostic",
+                                 {"program": "tccli", "argv": ["cdb", "DescribeDBInstances"]}, policy)
+    assert query["ops"] == ["tencentcloud.read"] and query["read_only"] and not query["denied"] and not query["approval"]
+    write = permissions.evaluate(identity("rw"), ENV, "diagnostic",
+                                 {"program": "tccli", "argv": ["cdb", "CreateDBInstance"]}, policy)
+    assert write["ops"] == ["tencentcloud.write"] and write["denied"] is True
+    admin = permissions.evaluate(identity("admin"), ENV, "diagnostic",
+                                 {"program": "tccli", "argv": ["cdb", "CreateDBInstance"]}, policy)
+    assert admin["ops"] == ["tencentcloud.write"] and not admin["denied"] and admin["approval"] is True
+
+
 def test_kubectl_delete_needs_resource_delete_and_pods_need_pod_delete():
     policy = permissions.normalize_policy(default_policy())
     delete = permissions.evaluate(identity(), ENV, "kubectl", {"argv": ["delete", "configmap", "app-config", "-n", "demo"]}, policy)

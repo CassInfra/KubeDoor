@@ -274,6 +274,10 @@ const OP_HINTS: Record<string, string> = {
     "AI 用 kubectl、istioctl、K8S API 做修改要这一行的权限,还要叠加具体操作那一行:例如 kubectl delete pod 还要「删除 Pod」,kubectl scale 还要「扩缩容」,改 CoreDNS / Istio 资源还要对应的网络行;认不出具体操作的只看这一行。能改的范围很宽,所以标红。",
   "ai.diagnostic":
     "诊断工具不进业务 Pod,是在 KubeDoor 自己的容器(agent 或 AI 服务)里执行的,例如从集群内 curl 某个服务、nc -z 测端口、nmap 扫描、tcpdump 抓包、iperf3 测带宽。这些工具不分 GET 还是 POST,都按这一行判断。jq、dig、traceroute、ps、vmstat 这类只读的诊断工具算查询,不受这一行限制。AI 进到业务 Pod 里执行的 curl 不是这一行,按上面「AI 在 Pod 内执行」三行判断。",
+  "tencentcloud.read":
+    "AI 用管理员在「AI助手 → 腾讯云凭证」里配置的 SecretId / SecretKey 执行 tccli 的只读查询(Describe / Inquiry / Get / List / Query 等)。默认只读及以上都能用,不需要审批;凭证本身由管理员统一配置,用户不需要也不能在对话里提供。",
+  "tencentcloud.write":
+    "AI 用管理员配置的腾讯云凭证执行 tccli 的变更(Create / Modify / Delete / Start / Stop / Switch 等)。默认只有管理员能执行,并且要审批。",
   "balance.run":
     "分析、执行、清理按所选集群的权限判断;全局配置和具体集群无关,按全局角色查这一行。",
   "network.coredns":

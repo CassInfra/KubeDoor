@@ -1,4 +1,4 @@
-// 系统管理:用户与权限、权限与审批、LDAP、通用配置、镜像管理、AI 机器人与模型、AI 公网分享、获取代码接口、获取运行配置接口、链路追踪、历史日志、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
+// 系统管理:用户与权限、权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
 export default {
   path: "/system",
   redirect: "/system/users",
@@ -56,63 +56,35 @@ export default {
       }
     },
     {
+      // AI 助手：机器人与模型、AI 公网分享、链路追踪、历史日志、腾讯云凭证（各是一个页签）
+      path: "/system/ai-assistant",
+      name: "SystemAIAssistant",
+      component: () => import("@/views/system/ai-assistant/index.vue"),
+      meta: {
+        title: "AI助手",
+        roles: ["admin"]
+      }
+    },
+    {
+      // 旧地址兼容：这些页面现在都是 AI 助手页的页签
       path: "/system/wecom-ai",
-      name: "SystemWeComAI",
-      component: () => import("@/views/system/wecom-ai/index.vue"),
-      meta: {
-        title: "AI 机器人与模型",
-        roles: ["admin"]
-      }
+      redirect: "/system/ai-assistant?tab=bots",
+      meta: { title: "AI助手", showLink: false }
     },
     {
-      // AI 会话公网分享的 Cloudflare Workers 配置（Account ID、API Token、Worker、KV、公网地址）
       path: "/system/ai-public-share",
-      name: "SystemAIPublicShare",
-      component: () => import("@/views/system/ai-public-share/index.vue"),
-      meta: {
-        title: "AI 公网分享",
-        roles: ["admin"]
-      }
+      redirect: "/system/ai-assistant?tab=public-share",
+      meta: { title: "AI助手", showLink: false }
     },
     {
-      // Deployment 页「获取代码」调用的接口
-      path: "/system/code-info",
-      name: "SystemCodeInfo",
-      component: () => import("@/views/system/code-info/index.vue"),
-      meta: {
-        title: "获取代码接口",
-        roles: ["admin"]
-      }
-    },
-    {
-      // Deployment / Pod 页「获取运行配置」调用的接口
-      path: "/system/runtime-config",
-      name: "SystemRuntimeConfig",
-      component: () => import("@/views/system/runtime-config/index.vue"),
-      meta: {
-        title: "获取运行配置接口",
-        roles: ["admin"]
-      }
-    },
-    {
-      // AI 助手查链路用的 Jaeger(和可选的 ClickHouse 加速)、集群字段、字段映射
       path: "/system/tracing",
-      name: "SystemTracing",
-      component: () => import("@/views/system/tracing/index.vue"),
-      meta: {
-        title: "链路追踪",
-        roles: ["admin"]
-      }
+      redirect: "/system/ai-assistant?tab=tracing",
+      meta: { title: "AI助手", showLink: false }
     },
     {
-      // AI 助手查历史日志用的 ClickHouse / Elasticsearch 连接、日志源、各集群的表 / 索引绑定
       path: "/system/log-sources",
-      name: "SystemLogSources",
-      component: () => import("@/views/system/log-sources/index.vue"),
-      meta: {
-        title: "历史日志",
-        roles: ["admin"]
-      }
+      redirect: "/system/ai-assistant?tab=logs",
+      meta: { title: "AI助手", showLink: false }
     },
     {
       // K8S 事件告警、运维操作通知、指标告警、管控表通知发到哪个 IM 群(全局 + 按集群)
