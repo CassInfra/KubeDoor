@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance } from "vue";
+import { computed, getCurrentInstance, ref, watch } from "vue";
 import type { AITool } from "@/api/ai";
 import { formatAIStatus } from "@/utils/ai";
 import AIToolCard from "./AIToolCard.vue";
@@ -22,6 +22,8 @@ const emit = defineEmits<{
   decide: [actionId: string, decision: "approve" | "reject"];
 }>();
 const detailsId = `ai-tool-details-${getCurrentInstance()!.uid}`;
+// 点击工具名时只展开这一个工具；点标题、空白等区域仍是整组展开/收起
+const soloToolId = ref<string | null>(null);
 const awaiting = (tool: AITool) => !props.readonly && !!tool.pending;
 const pendingCount = computed(() => props.tools.filter(awaiting).length);
 const label = (tool: AITool) =>
@@ -32,37 +34,82 @@ const running = (tool: AITool) =>
   ["running", "queued", "cancelling"].includes(tool.status);
 const failed = (tool: AITool) =>
   ["failed", "error", "unknown"].includes(tool.status);
+const visibleTools = computed(() =>
+  soloToolId.value
+    ? props.tools.filter(tool => tool.id === soloToolId.value)
+    : props.tools
+);
+const isSolo = (tool: AITool) => expanded.value && soloToolId.value === tool.id;
+const hint = computed(() =>
+  expanded.value ? (soloToolId.value ? "展开全部" : "收起") : "展开"
+);
+
+watch(expanded, value => {
+  if (!value) soloToolId.value = null;
+});
+// 流式更新会替换工具卡片，原来单独展开的工具消失时回到整组视图
+watch(
+  () => props.tools.map(tool => tool.id).join("\u0000"),
+  () => {
+    if (
+      soloToolId.value &&
+      !props.tools.some(tool => tool.id === soloToolId.value)
+    )
+      soloToolId.value = null;
+  }
+);
+
+function toggleAll() {
+  if (soloToolId.value) {
+    soloToolId.value = null;
+    expanded.value = true;
+    return;
+  }
+  expanded.value = !expanded.value;
+}
+
+function toggleTool(tool: AITool) {
+  if (soloToolId.value === tool.id) {
+    soloToolId.value = null;
+    expanded.value = false;
+    return;
+  }
+  soloToolId.value = tool.id;
+  expanded.value = true;
+}
 </script>
 
 <template>
   <section :class="['tool-group', { 'has-approval': pendingCount }]">
-    <button
-      type="button"
-      class="tool-group-toggle"
-      :aria-expanded="expanded"
-      :aria-controls="detailsId"
-      @click="expanded = !expanded"
-    >
-      <span class="tool-group-title"
-        >工具调用 <span>{{ tools.length }}</span></span
+    <div class="tool-group-head" @click="toggleAll">
+      <button
+        type="button"
+        class="tool-group-toggle"
+        :aria-expanded="expanded"
+        :aria-controls="detailsId"
       >
-      <span v-if="pendingCount" class="tool-group-pending"
-        >{{ pendingCount }} 项待批准</span
-      >
-      <span class="tool-group-hint">{{ expanded ? "收起" : "展开" }}</span>
-      <svg
-        :class="['tool-group-chevron', { expanded }]"
-        width="14"
-        height="14"
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-      >
-        <path d="m4 6 4 4 4-4" />
-      </svg>
+        <span class="tool-group-title"
+          >工具调用 <span>{{ tools.length }}</span></span
+        >
+        <span v-if="pendingCount" class="tool-group-pending"
+          >{{ pendingCount }} 项待批准</span
+        >
+        <span class="tool-group-hint">{{ hint }}</span>
+        <svg
+          :class="['tool-group-chevron', { expanded }]"
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+        >
+          <path d="m4 6 4 4 4-4" />
+        </svg>
+      </button>
       <span class="tool-group-progress">
-        <span
+        <button
           v-for="tool in tools"
           :key="tool.id"
+          type="button"
           :class="[
             'tool-progress-item',
             {
@@ -72,6 +119,8 @@ const failed = (tool: AITool) =>
             }
           ]"
           :title="`${label(tool)}：${formatAIStatus(tool.status)}`"
+          :aria-pressed="isSolo(tool)"
+          @click.stop="toggleTool(tool)"
         >
           <span v-if="running(tool)" class="tool-spinner" aria-hidden="true" />
           <svg
@@ -87,12 +136,12 @@ const failed = (tool: AITool) =>
           <span v-else class="tool-state-dot" aria-hidden="true" />
           <span class="tool-progress-name">{{ label(tool) }}</span>
           <span class="sr-only">{{ formatAIStatus(tool.status) }}</span>
-        </span>
+        </button>
       </span>
-    </button>
+    </div>
     <div v-show="expanded" :id="detailsId" class="tool-group-details">
       <AIToolCard
-        v-for="tool in tools"
+        v-for="tool in visibleTools"
         :key="tool.id"
         :tool="tool"
         :ready="ready"
@@ -118,22 +167,33 @@ const failed = (tool: AITool) =>
   border-color: var(--el-color-warning);
 }
 
-.tool-group-toggle {
+.tool-group-head {
   display: flex;
   flex-wrap: wrap;
   gap: 9px;
   align-items: center;
   width: 100%;
   padding: 10px 12px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--el-fill-color-light);
+  }
+}
+
+.tool-group-toggle {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 9px;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
   color: var(--el-text-color-primary);
   text-align: left;
   cursor: pointer;
   background: transparent;
   border: 0;
-
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
 
   &:focus-visible {
     outline: 2px solid var(--el-color-primary);
@@ -202,10 +262,24 @@ const failed = (tool: AITool) =>
   min-width: 0;
   max-width: 100%;
   padding: 3px 7px;
+  font: inherit;
   font-size: 11px;
   color: var(--el-text-color-secondary);
+  appearance: none;
+  cursor: pointer;
   background: var(--el-fill-color-light);
+  border: 0;
   border-radius: 5px;
+
+  &:hover {
+    color: var(--el-text-color-primary);
+    background: var(--el-fill-color);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 1px;
+  }
 
   &.running {
     color: var(--el-color-primary);
