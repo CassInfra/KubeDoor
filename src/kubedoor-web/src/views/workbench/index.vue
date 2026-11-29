@@ -671,8 +671,17 @@ function openHealth(env: string) {
   healthDialogMounted.value = true;
   healthDialogVisible.value = true;
 }
-function openRepair(env: string) {
+function openRepair(env: string, configured = false) {
   healthDialogVisible.value = false;
+  // 有 AI Kubeconfig 时直接在批量修复弹框里执行并显示结果，不再跳到安装 Agent 对话框；
+  // 没有时仍打开安装对话框，让用户上传 kubeconfig
+  const row = tableData.value.find(item => item.key === env);
+  if (configured && row) {
+    batchRepairTargets.value = [row];
+    batchRepairDialogMounted.value = true;
+    batchRepairDialogVisible.value = true;
+    return;
+  }
   repairEnv.value = env;
   installDialogMounted.value = true;
   installDialogVisible.value = true;

@@ -3,18 +3,26 @@ import { computed, ref, watch } from "vue";
 import { agentInstallApi, type AgentInstallTask } from "@/api/agent-install";
 import { installError } from "./install-utils";
 
-type RepairStatus = "pending" | "running" | "started" | "skipped" | "failed";
+type RepairStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "partial"
+  | "skipped"
+  | "failed";
 
 type RepairItem = {
   env: string;
   status: RepairStatus;
   message: string;
+  taskId?: string;
 };
 
 const STATUS_TEXT: Record<RepairStatus, string> = {
   pending: "待修复",
-  running: "处理中",
-  started: "已开始",
+  running: "修复中",
+  succeeded: "成功",
+  partial: "部分成功",
   skipped: "已跳过",
   failed: "失败"
 };
@@ -25,10 +33,18 @@ const STATUS_TYPE: Record<
 > = {
   pending: "info",
   running: "warning",
-  started: "success",
+  succeeded: "success",
+  partial: "warning",
   skipped: "info",
   failed: "danger"
 };
+
+const TERMINAL = new Set<RepairStatus>([
+  "succeeded",
+  "partial",
+  "skipped",
+  "failed"
+]);
 
 const visible = defineModel<boolean>({ default: false });
 const props = defineProps<{
@@ -37,6 +53,7 @@ const props = defineProps<{
 const emit = defineEmits<{ changed: [] }>();
 
 const items = ref<RepairItem[]>([]);
+const version = ref("");
 const force = ref(true);
 const confirmed = ref(false);
 const running = ref(false);
@@ -44,10 +61,7 @@ const running = ref(false);
 let generation = 0;
 
 const doneCount = computed(
-  () =>
-    items.value.filter(item =>
-      ["started", "skipped", "failed"].includes(item.status)
-    ).length
+  () => items.value.filter(item => TERMINAL.has(item.status)).length
 );
 const percentage = computed(() =>
   items.value.length
@@ -57,6 +71,7 @@ const percentage = computed(() =>
 const progressStatus = computed(() => {
   if (!items.value.length) return undefined;
   if (items.value.some(item => item.status === "failed")) return "exception";
+  if (items.value.some(item => item.status === "partial")) return "warning";
   if (doneCount.value === items.value.length) return "success";
   return undefined;
 });
@@ -67,7 +82,12 @@ const summary = computed(() => {
   if (!doneCount.value) return "";
   const count = (status: RepairStatus) =>
     items.value.filter(item => item.status === status).length;
-  return `已开始 ${count("started")}，跳过 ${count("skipped")}，失败 ${count("failed")}`;
+  const parts: string[] = [];
+  if (count("succeeded")) parts.push(`成功 ${count("succeeded")}`);
+  if (count("partial")) parts.push(`部分成功 ${count("partial")}`);
+  if (count("skipped")) parts.push(`跳过 ${count("skipped")}`);
+  if (count("failed")) parts.push(`失败 ${count("failed")}`);
+  return parts.join("，");
 });
 
 watch(
@@ -75,6 +95,7 @@ watch(
   open => {
     generation++;
     if (!open) return;
+    const current = generation;
     items.value = props.rows.map(row => ({
       env: row.key,
       status: "pending",
@@ -83,6 +104,13 @@ watch(
     force.value = true;
     confirmed.value = false;
     running.value = false;
+    version.value = "";
+    agentInstallApi
+      .defaults()
+      .then(defaults => {
+        if (current === generation) version.value = defaults.agent_tag || "";
+      })
+      .catch(() => {});
   },
   { immediate: true }
 );
@@ -103,6 +131,38 @@ function failureOf(task: AgentInstallTask): string {
   return message;
 }
 
+function resultMessage(task: AgentInstallTask): string {
+  if (task.error) return task.error;
+  const failed = (task.steps || []).find(step => step.status === "error");
+  if (failed?.message) return `${failed.name}：${failed.message}`;
+  return task.summary || "修复失败";
+}
+
+/** 把任务状态写回这一行：安装结果直接显示在修复弹框里，不用再去安装对话框看 */
+function applyTask(item: RepairItem, task: AgentInstallTask) {
+  item.taskId = task.id;
+  if (task.status === "succeeded") {
+    item.status = "succeeded";
+    item.message = "修复完成";
+  } else if (task.status === "partial") {
+    item.status = "partial";
+    item.message = task.error || task.summary || "修复完成，但指标验证未通过";
+  } else if (task.status === "interrupted") {
+    item.status = "failed";
+    item.message = task.error || "修复被中断";
+  } else if (task.status === "expired") {
+    item.status = "failed";
+    item.message = "修复任务已过期";
+  } else if (task.status === "failed") {
+    item.status = "failed";
+    item.message = resultMessage(task);
+  } else {
+    item.status = "running";
+    const current = (task.steps || []).find(step => step.status === "running");
+    item.message = current ? `${current.name}…` : "修复中…";
+  }
+}
+
 async function repairOne(item: RepairItem) {
   item.status = "running";
   item.message = "正在创建修复任务…";
@@ -116,8 +176,8 @@ async function repairOne(item: RepairItem) {
     }
     let task = started.task;
     if (task.status === "running") {
-      item.status = "started";
-      item.message = started.message || "这个集群正在安装或修复";
+      applyTask(item, task);
+      item.message = started.message || item.message;
       return;
     }
     if (task.status !== "ready") {
@@ -130,9 +190,9 @@ async function repairOne(item: RepairItem) {
       );
     }
     if (task.status === "ready") {
-      await agentInstallApi.start(task.id, task.revision);
-      item.status = "started";
-      item.message = "修复任务已开始，进度见安装任务";
+      const startedTask = await agentInstallApi.start(task.id, task.revision);
+      applyTask(item, startedTask);
+      item.message = "修复任务已开始";
     } else {
       item.status = "failed";
       item.message = failureOf(task);
@@ -140,6 +200,32 @@ async function repairOne(item: RepairItem) {
   } catch (reason) {
     item.status = "failed";
     item.message = installError(reason);
+  }
+}
+
+async function refreshItem(item: RepairItem, current: number) {
+  if (!item.taskId) return;
+  try {
+    const task = await agentInstallApi.get(item.taskId);
+    if (current !== generation) return;
+    applyTask(item, task);
+  } catch {
+    // 轮询失败不影响后台任务，下一轮再试
+  }
+}
+
+/** 轮询还在修复中的任务，直到全部结束；弹框关闭后停止 */
+async function pollActive(current: number) {
+  while (current === generation) {
+    const active = items.value.filter(
+      item => item.status === "running" && item.taskId
+    );
+    if (!active.length) return;
+    await Promise.all(active.map(item => refreshItem(item, current)));
+    if (current !== generation) return;
+    if (!items.value.some(item => item.status === "running" && item.taskId))
+      return;
+    await new Promise(resolve => setTimeout(resolve, 2000));
   }
 }
 
@@ -161,6 +247,8 @@ async function start() {
   // 同时最多两个：预检要连目标集群，太多会挤占 master 和 Agent
   await Promise.all(Array.from({ length: Math.min(2, queue.length) }, worker));
   if (current !== generation) return;
+  await pollActive(current);
+  if (current !== generation) return;
   running.value = false;
   emit("changed");
 }
@@ -169,7 +257,11 @@ async function start() {
 <template>
   <el-dialog
     v-model="visible"
-    title="批量修复 Agent（覆盖安装）"
+    :title="
+      items.length === 1
+        ? '修复 Agent（覆盖安装）'
+        : '批量修复 Agent（覆盖安装）'
+    "
     width="min(880px, 96vw)"
     top="6vh"
     append-to-body
@@ -179,10 +271,11 @@ async function start() {
       type="warning"
       show-icon
       :closable="false"
-      title="将使用每个集群保存的 AI Kubeconfig 覆盖安装 Agent（版本为当前推荐版本）；没有 AI Kubeconfig 的集群会跳过，请单独修复。"
+      title="将使用每个集群保存的 AI Kubeconfig 覆盖安装 Agent；没有 AI Kubeconfig 的集群会跳过，请单独修复。"
     />
     <div class="batch-repair-toolbar">
       <span>共 {{ items.length }} 个集群</span>
+      <span v-if="version">Agent 版本：{{ version }}</span>
       <el-checkbox v-model="force">强制覆盖已有 Agent 资源</el-checkbox>
       <el-checkbox v-model="confirmed">我确认执行覆盖安装</el-checkbox>
     </div>
@@ -193,8 +286,7 @@ async function start() {
     />
     <p v-if="summary" class="batch-repair-summary">{{ summary }}</p>
     <p class="batch-repair-note">
-      修复任务在后台执行，关闭弹框不会中断；进度可在「安装
-      Agent」的任务列表查看。
+      修复结果会直接显示在这里；关闭弹框不会中断后台任务。
     </p>
     <div class="batch-repair-list">
       <div v-for="item in items" :key="item.env" class="batch-repair-item">

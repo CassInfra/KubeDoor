@@ -216,6 +216,23 @@ async def test_repair_keeps_kubedoor_for_an_agent_already_there(repairing):
 
 
 @pytest.mark.asyncio
+async def test_repair_takes_over_fields_owned_by_another_manager(repairing):
+    """目标资源由 kubectl / 旧安装器创建时，资源归属检查看不出来，服务端 apply 会 409；修复要带 force"""
+    service, cluster, repo = repairing
+    cluster.add_agent('kubedoor')
+    cluster.field_manager_conflict = True
+    task = await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'})
+    done = await preflight(service, task, **PRESETS['agent'])
+    assert done['status'] == 'ready', done['payload']['checks']
+    assert done['payload']['force'] is True
+    await service.start(done['id'], done['revision'])
+    await service.tasks[done['id']]
+    finished = await repo.get(done['id'])
+    assert finished['status'] == 'succeeded', finished['payload']
+    assert ('Secret', 'kubedoor-agent-credentials', False) in cluster.forced
+
+
+@pytest.mark.asyncio
 async def test_repairing_a_script_installed_agent_needs_takeover_confirmation(repairing):
     service, cluster, _ = repairing
     cluster.add_agent('kubedoor', web_installed=False)

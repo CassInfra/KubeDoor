@@ -120,6 +120,8 @@ class FakeCluster:
         self.forced = []
         # 集群里已有的 Service（自动检测 kube-state-metrics 时按标签列出）
         self.services = []
+        # 模拟字段由其它管理器拥有：不带 force 的服务端 apply 会 409
+        self.field_manager_conflict = False
 
     def __call__(self, parsed):
         assert parsed['config']['users'][0]['user']['token'] == 'private-kube-token'
@@ -161,6 +163,10 @@ class FakeCluster:
         return copy.deepcopy(self.resources.get((resource['kind'], resource['metadata']['name'])))
 
     async def apply(self, resource, dry_run=False, force=False):
+        if (self.field_manager_conflict and not force
+                and resource['kind'] == 'Secret' and resource['metadata']['name'] == 'kubedoor-agent-credentials'):
+            raise InstallError('Kubernetes PATCH /api/v1/namespaces/kubedoor/secrets/kubedoor-agent-credentials：'
+                               '资源字段由其它管理器拥有，请核对现有安装（HTTP 409）', http_status=409)
         namespace = resource['metadata'].get('namespace')
         if namespace and ('Namespace', namespace) not in self.resources:
             raise InstallError('不存在的 Namespace')

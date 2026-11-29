@@ -16,7 +16,7 @@ import {
  */
 const visible = defineModel<boolean>({ default: false });
 const props = defineProps<{ env: string }>();
-const emit = defineEmits<{ repair: [env: string] }>();
+const emit = defineEmits<{ repair: [env: string, configured: boolean] }>();
 const health = ref<AgentHealth>();
 const loading = ref(false);
 const error = ref("");
@@ -53,7 +53,7 @@ async function load() {
 function repair() {
   const env = props.env;
   visible.value = false;
-  emit("repair", env);
+  emit("repair", env, health.value?.kubeconfig.configured ?? false);
 }
 
 watch(

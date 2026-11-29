@@ -541,8 +541,11 @@ class Service:
                     task['payload']['takeover'] = takeover
                     if takeover and not force:
                         raise TakeoverRequired(takeover)
-                    task['payload']['force'] = bool(takeover)
-                    await self.check_resources(kube, resources, force=bool(takeover))
+                    # 修复任务本身就是覆盖安装：目标资源可能由其它字段管理器（kubectl、旧安装器）
+                    # 创建，资源归属检查看不出来，服务端 apply 会报 409；修复时始终接管字段。
+                    apply_force = bool(takeover) or bool(repair)
+                    task['payload']['force'] = apply_force
+                    await self.check_resources(kube, resources, force=apply_force)
                     checks.append({'name': '安装权限与资源', 'status': 'success', 'message': '权限、资源归属与可用的服务端预检通过'})
                     taken = [item for item in takeover if item['kind'] != MISSING_AGENT]
                     if taken:
@@ -800,7 +803,7 @@ class Service:
                     # 预检之后集群里可能又多了别人的资源：再核对一次；预检时确认过强制覆盖才接管
                     force = bool(task['payload'].get('force'))
                     takeover = await self.takeover_check(task, options, kube, preview, force)
-                    await self.check_resources(kube, preview, force=bool(takeover))
+                    await self.check_resources(kube, preview, force=force)
                     await self.step(task, 0, 'success')
                     index = 1
                     await self.step(task, index, 'running')
