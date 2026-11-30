@@ -56,7 +56,7 @@ OP_KEYS = frozenset({
     "workload.restart", "workload.scale", "workload.schedule", "workload.image",
     "pod.delete", "pod.isolate", "pod.jvm",
     "resource.apply", "resource.delete", "resource.secret",
-    "ai.k8s_write", "ai.diagnostic",
+    "ai.k8s_write", "ai.diagnostic", "ai.script",
     "config.view", "data.query",
     "tencentcloud.read", "tencentcloud.write",
     "node.cordon", "balance.run", "control.edit",
@@ -1192,6 +1192,12 @@ def classify_operation(operation: str, arguments: dict, commands: dict | None = 
                 ops.append("ai.diagnostic")
 
         reason = "Read diagnostic input" if read_only else "Diagnostic execution may have side effects; approval required"
+
+    elif operation == "script":
+        # 脚本等价于给 AI 一个 shell:可读写会话工作区、调用 tccli 和网络,固定按 ai.script 判定,必须审批
+        read_only = False
+        ops = ["ai.script"]
+        reason = "脚本可读写会话工作区、调用 tccli 和网络,等价于 shell,必须审批"
 
     elif operation == "pod_exec":
         category = classify_pod_command(arguments.get("argv", []), commands)

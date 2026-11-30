@@ -18,7 +18,7 @@ LOGGER = logging.getLogger(__name__)
 POLICY_TTL = 5.0
 # 只读查询业务的 MySQL / Redis / Elasticsearch（kubedoor-tools 的 run_data_query），经 agent 或从 kubedoor-ai 发起
 DATA_OPERATIONS = frozenset({"mysql", "redis", "elasticsearch"})
-GENERIC_OPERATIONS = frozenset({"api", "kubectl", "istioctl", "diagnostic", "pod_exec", *DATA_OPERATIONS})
+GENERIC_OPERATIONS = frozenset({"api", "kubectl", "istioctl", "diagnostic", "script", "pod_exec", *DATA_OPERATIONS})
 PERMISSIONS = ("read", "rw", "admin")
 PERMISSION_LABELS = {"none": "无", "read": "只读", "rw": "读写", "admin": "管理员"}
 
@@ -45,6 +45,7 @@ OP_NAMES = {
     "resource.delete": "删除资源",
     "resource.secret": "查看 Secret 内容",
     "ai.k8s_write": "AI 通用修改",
+    "ai.script": "AI 运行脚本",
     "ai.diagnostic": "AI 诊断工具",
     "config.view": "查看运行配置",
     "data.query": "AI 查询数据库 / Redis / ES",
@@ -97,7 +98,7 @@ TOOL_OPS = {
 TARGETED_TOOLS = frozenset({"resource_apply", "resource_delete"})
 # 通用工具的分类没给出 ops（参数异常等）时，修改按这一类处理，不能因此绕过权限表
 FALLBACK_OPS = {"api": "ai.k8s_write", "kubectl": "ai.k8s_write", "istioctl": "ai.k8s_write",
-                "diagnostic": "ai.diagnostic", "pod_exec": "pod.exec.danger",
+                "diagnostic": "ai.diagnostic", "script": "ai.script", "pod_exec": "pod.exec.danger",
                 **dict.fromkeys(DATA_OPERATIONS, "data.query")}
 TARGET_OPS = (("coredns", "network.coredns"), ("istio", "network.istio"))
 UNREGISTERED = "unregistered"

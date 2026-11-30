@@ -440,7 +440,7 @@ class _FakeIMStore:
             return out
         return []
 
-    async def message(self, run: dict, role: str, content: str) -> None:
+    async def message(self, run: dict, role: str, content: str, tools=None, memories=None, reasoning=None) -> None:
         self.messages.append({"session_id": run["id"] if "session_id" not in run else run["session_id"], "role": role, "content": content})
 
 

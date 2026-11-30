@@ -157,8 +157,9 @@ class FakeStore:
         self.statuses.append(status)
         await self.event(rid, "status", {"status": status})
 
-    async def message(self, run, role, content, tools=None):
-        result = {"id": str(uuid.uuid4()), "role": role, "content": redact(content), "scope": run["scope"], "tools": redact(copy.deepcopy(tools))}
+    async def message(self, run, role, content, tools=None, memories=None, reasoning=None):
+        result = {"id": str(uuid.uuid4()), "role": role, "content": redact(content), "scope": run["scope"], "tools": redact(copy.deepcopy(tools)),
+                  "memories": redact(copy.deepcopy(memories or [])), "reasoning": redact(copy.deepcopy(reasoning or []))}
         self.messages.append(result)
         return result
 

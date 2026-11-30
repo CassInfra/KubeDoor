@@ -106,7 +106,7 @@ class SessionStore(Store):
         if sql.startswith("UPDATE kubedoor_ai_wecom_users SET current_env="):
             self.members.setdefault(args[0], {})["current_env"] = args[1]
 
-    async def message(self, run, role, content, tools=None):
+    async def message(self, run, role, content, tools=None, memories=None, reasoning=None):
         return {"role": role, "content": content}
 
     def cancel(self, run):

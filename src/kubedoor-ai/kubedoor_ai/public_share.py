@@ -170,6 +170,354 @@ _MARKDOWN.renderer.rules["link_open"] = _link_open
 _MARKDOWN.renderer.rules["image"] = _image_alt
 
 
+# ---- 可视化围栏块：网页端由 AIMarkdown.vue 渲染，公网分享页在这里预渲染 ----
+_VISUAL_MAX_BYTES = 64 * 1024
+_VISUAL_FENCE_LANGS = {"svg", "html", "kubedoor-visual"}
+_SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'"
+_HTML_CSP = (
+    "default-src 'none'; "
+    "script-src https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh; "
+    "style-src 'unsafe-inline'; img-src data:; connect-src 'none'"
+)
+_FONT_SANS = (
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', "
+    "'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif"
+)
+_VISUAL_BASE_CSS = """
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-serif: Georgia, "Times New Roman", "Songti SC", SimSun, serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --color-background-primary: #ffffff;
+  --color-background-secondary: #f1efe8;
+  --color-background-tertiary: #f8f7f3;
+  --color-background-info: #e6f1fb;
+  --color-background-success: #eaf3de;
+  --color-background-warning: #faeeda;
+  --color-background-danger: #fcebeb;
+  --color-text-primary: #2c2c2a;
+  --color-text-secondary: #5f5e5a;
+  --color-text-tertiary: #888780;
+  --color-text-info: #0c447c;
+  --color-text-success: #27500a;
+  --color-text-warning: #633806;
+  --color-text-danger: #791f1f;
+  --color-border-tertiary: #b4b2a9;
+  --color-border-secondary: #888780;
+  --color-border-primary: #5f5e5a;
+  --color-border-info: #185fa5;
+  --color-border-success: #3b6d11;
+  --color-border-warning: #854f0b;
+  --color-border-danger: #a32d2d;
+  --border-radius-md: 8px;
+  --border-radius-lg: 12px;
+  --border-radius-xl: 16px;
+}
+html, body { margin: 0; padding: 0; background: transparent; }
+body { color: var(--color-text-primary); font-family: var(--font-sans); }
+.t { font-family: var(--font-sans); font-size: 14px; font-weight: 400; fill: var(--color-text-primary); }
+.ts { font-family: var(--font-sans); font-size: 12px; font-weight: 400; fill: var(--color-text-secondary); }
+.th { font-family: var(--font-sans); font-size: 14px; font-weight: 500; fill: var(--color-text-primary); }
+.box { fill: var(--color-background-secondary); stroke: var(--color-border-tertiary); stroke-width: 0.5; }
+.node { cursor: pointer; }
+.node:hover { opacity: 0.85; }
+.arr { fill: none; stroke: var(--color-text-tertiary); stroke-width: 1.5; marker-end: url(#arrow); }
+.leader { fill: none; stroke: var(--color-border-tertiary); stroke-width: 0.5; stroke-dasharray: 3 3; }
+.c-purple { fill: #eeedfe; stroke: #534ab7; }
+.c-teal { fill: #e1f5ee; stroke: #0f6e56; }
+.c-coral { fill: #faece7; stroke: #993c1d; }
+.c-pink { fill: #fbeaf0; stroke: #993556; }
+.c-gray { fill: #f1efe8; stroke: #5f5e5a; }
+.c-blue { fill: #e6f1fb; stroke: #185fa5; }
+.c-green { fill: #eaf3de; stroke: #3b6d11; }
+.c-amber { fill: #faeeda; stroke: #854f0b; }
+.c-red { fill: #fcebeb; stroke: #a32d2d; }
+"""
+
+_TONES = {
+    "ok": {"fill": "#EAF3DE", "stroke": "#3B6D11", "text": "#173404", "sub": "#27500A", "arrow": "#5F5E5A"},
+    "warn": {"fill": "#FAEEDA", "stroke": "#854F0B", "text": "#412402", "sub": "#633806", "arrow": "#854F0B"},
+    "danger": {"fill": "#FCEBEB", "stroke": "#A32D2D", "text": "#501313", "sub": "#791F1F", "arrow": "#A32D2D"},
+    "neutral": {"fill": "#F1EFE8", "stroke": "#5F5E5A", "text": "#2C2C2A", "sub": "#444441", "arrow": "#888780"},
+}
+_VERDICT_LABELS = {"pass": "可达", "blocked": "阻断", "unknown": "待确认"}
+_VERDICT_TONES = {"pass": "ok", "blocked": "danger", "unknown": "warn"}
+_VERDICT_ARROWS = {"pass": "#5F5E5A", "blocked": "#A32D2D", "unknown": "#854F0B"}
+_SVG_VIEWBOX = re.compile(
+    r"viewBox\s*=\s*[\"']\s*([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)",
+    re.I,
+)
+
+
+def _closed_fence(source: str, token) -> bool:
+    """只把已经闭合的围栏块当成图示；流式输出里的半截围栏仍按普通代码块处理。"""
+    if not token.map:
+        return False
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    index = token.map[1] - 1
+    last = (lines[index] if 0 <= index < len(lines) else "").strip()
+    marker = token.markup or "```"
+    return len(last) >= len(marker) and set(last) == {marker[0]}
+
+
+def _visual_text(value: Any, limit: int) -> str:
+    chars = list(" ".join(str(value or "").split()))
+    if len(chars) <= limit:
+        return "".join(chars)
+    return "".join(chars[: max(0, limit - 1)]) + "…"
+
+
+def _char_px(ch: str, size: int) -> float:
+    """粗略字宽：CJK / 全角按 1em，其余按 0.55em，避免把 IP、英文单词按汉字宽度切开"""
+    return float(size) if ord(ch) >= 0x2E80 else size * 0.55
+
+
+def _wrap_text(value: str, width_px: float, size: int, max_lines: int) -> list[str]:
+    """按像素宽度折行，优先在空格处断开；放不下时最后一行以 … 结尾"""
+    lines: list[str] = []
+    current, current_px = "", 0.0
+    truncated = False
+    for ch in value:
+        char_px = _char_px(ch, size)
+        if current and current_px + char_px > width_px:
+            cut = current.rfind(" ")
+            if cut > 0:
+                lines.append(current[:cut])
+                carried = current[cut + 1:]
+            else:
+                lines.append(current)
+                carried = ""
+            if len(lines) >= max_lines:
+                truncated = True
+                break
+            current = carried
+            current_px = sum(_char_px(item, size) for item in carried)
+        current += ch
+        current_px += char_px
+    if not truncated and current:
+        lines.append(current)
+    if truncated and lines:
+        last = lines[-1]
+        lines[-1] = (last[:-1] + "…") if len(last) > 1 else "…"
+    return lines or [""]
+
+
+def _text_style(size: int, weight: int, fill: str) -> str:
+    return f"font-family:{_FONT_SANS};font-size:{size}px;font-weight:{weight};fill:{fill}"
+
+
+def _visual_document(body: str, csp: str) -> str:
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f'<meta http-equiv="Content-Security-Policy" content="{html.escape(csp, quote=False)}">'
+        f"<style>{_VISUAL_BASE_CSS}</style></head><body>{body}</body></html>"
+    )
+
+
+def _svg_viewbox_height(code: str) -> str | None:
+    match = _SVG_VIEWBOX.search(code or "")
+    if not match:
+        return None
+    try:
+        height = float(match.group(4))
+    except ValueError:
+        return None
+    if not 0 < height < 4000:
+        return None
+    return f"{height:g}"
+
+
+def _sanitize_svg(code: str) -> str:
+    """CSP 和 sandbox 是主边界；这里再去掉脚本、事件属性和 javascript: 链接。"""
+    value = re.sub(
+        r"(?is)<\s*(script|foreignObject|iframe|object|embed|animate|set|animateTransform)\b[^>]*>.*?<\s*/\s*\1\s*>",
+        "", code or "",
+    )
+    value = re.sub(
+        r"(?is)<\s*(script|foreignObject|iframe|object|embed|meta|link|base|animate|set|animateTransform)\b[^>]*/?>",
+        "", value,
+    )
+    value = re.sub(r"(?i)\s+on[a-z][\w:-]*\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", "", value)
+    value = re.sub(
+        r"(?i)\s+(?:xlink:)?href\s*=\s*(?:\"\s*javascript:[^\"]*\"|'\s*javascript:[^']*'|\s*javascript:[^\s>]*)",
+        "", value,
+    )
+    value = re.sub(r"(?i)@\s*import\b[^;]*;", "", value)
+    return value
+
+
+def _code_block(lang: str, code: str) -> str:
+    return (f'<pre><code class="language-{html.escape(lang, quote=True)}">'
+            f"{html.escape(code)}</code></pre>")
+
+
+def _render_visual_iframe(lang: str, code: str) -> str:
+    if len(code.encode("utf-8")) > _VISUAL_MAX_BYTES:
+        return '<p class="visual-limit">图示内容超过 64KB，已停止渲染。</p>'
+    if lang == "svg":
+        document = _visual_document(_sanitize_svg(code), _SVG_CSP)
+        height = _svg_viewbox_height(code)
+        style = f' style="aspect-ratio:680 / {height}"' if height else ' style="height:320px"'
+        title = "SVG 图示"
+    else:
+        # 公网快照绝不执行脚本：HTML 和 SVG 一样用空 sandbox，脚本即使来自 CDN 也不会运行。
+        document = _visual_document(code, _HTML_CSP)
+        style = ' style="height:360px"'
+        title = "HTML 图示"
+    return (f'<iframe class="visual-frame" sandbox="" loading="lazy" title="{title}"'
+            f'{style} srcdoc="{html.escape(document, quote=True)}"></iframe>')
+
+
+def _path_node(value: Any, fallback: str) -> dict:
+    raw = value if isinstance(value, dict) else {}
+    tone = raw.get("tone")
+    verdict = raw.get("verdict")
+    return {
+        "label": _visual_text(raw.get("label", raw.get("name")), 40) or fallback,
+        "sub": _visual_text(raw.get("sub", raw.get("subtitle")), 60),
+        "tone": tone if tone in _TONES else "neutral",
+        "verdict": verdict if verdict in _VERDICT_LABELS else "unknown",
+    }
+
+
+def _render_network_path_svg(spec: dict) -> str:
+    title = _visual_text(spec.get("title"), 34) or "网络路径"
+    summary = _visual_text(spec.get("summary"), 46)
+    nodes = [_path_node(spec.get("source"), "起点")]
+    hops = spec.get("hops")
+    if isinstance(hops, list):
+        nodes.extend(_path_node(hop, "节点") for hop in hops)
+    nodes.append(_path_node(spec.get("target"), "终点"))
+    nodes = nodes[:6]
+    count = len(nodes)
+    gap = 16
+    width = max(48, min(150, (600 - gap * (count - 1)) // count))
+    total = count * width + gap * (count - 1)
+    start_x = 40 + (600 - total) / 2
+    top = 92
+    height = 274
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 {height}" width="100%" role="img">',
+        f"<title>{html.escape(_visual_text(title, 60), quote=False)}</title>",
+        f"<desc>{html.escape(_visual_text(summary or '从起点经若干跳到达终点的网络路径', 80), quote=False)}</desc>",
+        f'<text x="40" y="34" style="{_text_style(16, 500, '#2C2C2A')}">'
+        f"{html.escape(_visual_text(title, 60), quote=False)}</text>",
+    ]
+    if summary:
+        parts.append(
+            f'<text x="40" y="56" style="{_text_style(12, 400, '#5F5E5A')}">'
+            f"{html.escape(_visual_text(summary, 80), quote=False)}</text>"
+        )
+    for index, node in enumerate(nodes):
+        x = start_x + index * (width + gap)
+        colors = _TONES[node["tone"]]
+        dashed = ' stroke-dasharray="4 3"' if node["verdict"] == "blocked" else ""
+        label_px = max(20.0, width - 10)
+        sub_px = max(20.0, width - 6)
+        center = x + width / 2
+        label_lines = _wrap_text(node["label"], label_px, 14, 2)
+        label_size = 14
+        if len(label_lines) > 1:
+            # 14px 放不下时先试 12px：IP、短英文常常刚好能回到一行，比从中间切开好看
+            smaller = _wrap_text(node["label"], label_px, 12, 2)
+            if len(smaller) < len(label_lines):
+                label_lines, label_size = smaller, 12
+        label_ys = [top + 18, top + 33] if len(label_lines) > 1 else [top + 26]
+        parts.append(
+            f'<g><rect x="{x:.1f}" y="{top}" width="{width}" height="76" rx="8" '
+            f'fill="{colors["fill"]}" stroke="{colors["stroke"]}" stroke-width="0.5"{dashed}/>'
+        )
+        for line_index, line in enumerate(label_lines):
+            parts.append(
+                f'<text x="{center:.1f}" y="{label_ys[line_index]}" text-anchor="middle" dominant-baseline="central" '
+                f'style="{_text_style(label_size, 500, colors["text"])}">'
+                f"{html.escape(line, quote=False)}</text>"
+            )
+        if node["sub"]:
+            sub_lines = _wrap_text(node["sub"], sub_px, 11, 2)
+            sub_ys = [top + 52, top + 65] if len(sub_lines) > 1 else [top + 56]
+            for sub_index, sub_line in enumerate(sub_lines):
+                parts.append(
+                    f'<text x="{center:.1f}" y="{sub_ys[sub_index]}" text-anchor="middle" dominant-baseline="central" '
+                    f'style="{_text_style(11, 400, colors["sub"])}">'
+                    f"{html.escape(sub_line, quote=False)}</text>"
+                )
+        parts.append("</g>")
+        if index < count - 1:
+            next_x = start_x + (index + 1) * (width + gap)
+            arrow = "#888780" if index == 0 else _VERDICT_ARROWS[node["verdict"]]
+            middle = top + 38
+            parts.append(
+                f'<line x1="{x + width:.1f}" y1="{middle}" x2="{next_x:.1f}" y2="{middle}" '
+                f'stroke="{arrow}" stroke-width="1.5"/>'
+            )
+            parts.append(
+                f'<path d="M {next_x - 7:.1f} {middle - 4} L {next_x:.1f} {middle} L {next_x - 7:.1f} {middle + 4}" '
+                f'fill="none" stroke="{arrow}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'
+            )
+    verdict_raw = spec.get("verdict") if isinstance(spec.get("verdict"), dict) else {}
+    state = verdict_raw.get("state") if verdict_raw.get("state") in _VERDICT_LABELS else "unknown"
+    verdict_colors = _TONES[_VERDICT_TONES[state]]
+    verdict_text = _visual_text(verdict_raw.get("text"), 88)
+    lines = [verdict_text[i:i + 44] for i in range(0, len(verdict_text), 44)][:2]
+    parts.append(
+        f'<rect x="40" y="186" width="600" height="68" rx="8" fill="{verdict_colors["fill"]}" '
+        f'stroke="{verdict_colors["stroke"]}" stroke-width="0.5"/>'
+    )
+    parts.append(
+        f'<text x="56" y="210" style="{_text_style(12, 500, verdict_colors["text"])}">'
+        f"{_VERDICT_LABELS[state]}</text>"
+    )
+    for index, line in enumerate(lines or [""]):
+        parts.append(
+            f'<text x="56" y="{232 + index * 18}" style="{_text_style(13, 400, '#2C2C2A')}">'
+            f"{html.escape(line, quote=False)}</text>"
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_visual_fence(code: str) -> str:
+    if len(code.encode("utf-8")) > _VISUAL_MAX_BYTES:
+        return '<p class="visual-limit">图示内容超过 64KB，已停止渲染。</p>'
+    try:
+        spec = json.loads(code)
+    except (TypeError, ValueError):
+        return _code_block("kubedoor-visual", code)
+    if not isinstance(spec, dict):
+        return _code_block("kubedoor-visual", code)
+    if str(spec.get("type") or "").strip() != "network-path":
+        raw = json.dumps(spec, ensure_ascii=False, indent=2)
+        return ('<div class="visual-unsupported"><p>暂不支持的图表类型</p>'
+                f"<pre><code>{html.escape(raw)}</code></pre></div>")
+    return f'<div class="visual">{_render_network_path_svg(spec)}</div>'
+
+
+def _render_assistant_markdown(content: str) -> str:
+    tokens = _MARKDOWN.parse(content)
+    parts: list[str] = []
+    pending: list = []
+
+    def flush() -> None:
+        if pending:
+            parts.append(_MARKDOWN.renderer.render(pending, _MARKDOWN.options, {}))
+            pending.clear()
+
+    for token in tokens:
+        if token.type == "fence":
+            lang = (token.info or "").strip().split(" ")[0].lower()
+            if lang in _VISUAL_FENCE_LANGS and _closed_fence(content, token):
+                flush()
+                if lang == "kubedoor-visual":
+                    parts.append(_render_visual_fence(token.content))
+                else:
+                    parts.append(_render_visual_iframe(lang, token.content))
+                continue
+        pending.append(token)
+    flush()
+    return "".join(parts)
+
+
 def _format_time(value: Any) -> str:
     if not value:
         return ""
@@ -208,7 +556,7 @@ def _render_message(message: dict) -> str:
     else:
         content = message.get("content") or ""
         if role == "assistant" and content:
-            body = f'<div class="markdown">{_MARKDOWN.render(content)}</div>'
+            body = f'<div class="markdown">{_render_assistant_markdown(content)}</div>'
         elif content:
             body = f'<div class="text">{html.escape(content).replace(chr(10), "<br>")}</div>'
         else:
@@ -341,6 +689,13 @@ h1 { margin: 0; font-size: 22px; line-height: 1.35; overflow-wrap: anywhere; }
 .markdown th, .markdown td { padding: 6px 10px; text-align: left; border: 1px solid var(--line); }
 .markdown th { background: #f8fafc; }
 .img-alt { color: var(--muted); font-size: 12px; }
+.visual { margin: 10px 0; padding: 10px; background: #fff; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.visual svg { display: block; width: 100%; height: auto; }
+.visual-frame { display: block; width: 100%; background: #fff; border: 0; border-radius: 8px; }
+.visual-limit { margin: 10px 0; padding: 10px 12px; color: #92400e; font-size: 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }
+.visual-unsupported { margin: 10px 0; padding: 10px 12px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; }
+.visual-unsupported p { margin: 0 0 8px; color: #9a3412; font-size: 13px; font-weight: 600; }
+.visual-unsupported pre { margin: 0; }
 .tools { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .tools-label { color: var(--muted); font-size: 12px; }
 .tool-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

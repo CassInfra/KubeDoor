@@ -184,6 +184,7 @@ def tool_catalog() -> list[dict]:
         "scale_deployment": (["namespace", "deployment", "replicas"], {"namespace": "string", "deployment": "string", "replicas": "nonnegative integer", "mode": "persistent（默认，永久）/temporary（临时）", "scheduler": "boolean optional", "node_scheduler": "string[] optional; requires scheduler=true"}, "Deployment 立即扩缩容。网关按花折资源管控状态执行：受管控时 persistent 同时写入管控副本数（以后每次发布都按它），temporary 只临时扩缩（下次发布或重启恢复管控值）；不受管控时直接改副本数。定时一次用 schedule_deployment_scale，周期执行用 cron_deployment_scale"),
         "restart_deployment": (["namespace", "deployment"], {"namespace": "string", "deployment": "string", "scheduler": "boolean optional", "node_scheduler": "string[] optional"}, "立即滚动重启 Deployment；指定日期执行用 schedule_deployment_restart，每日等重复执行用 cron_deployment_restart"),
         "update_deployment_image": (["namespace", "deployment", "image_tag"], {"namespace": "string", "deployment": "string", "image_tag": "string"}, "更新镜像标签，按权限与审批策略执行"),
+        "script": (["language", "code"], {"language": "python|bash", "code": "string 1..65536", "files": "map basename:text, <=100 个、合计 <=10MiB", "stdin": "string <=10MiB", "timeout": "seconds 1..600, 默认 120", "output_limit": "bytes 1024..4194304, 默认 262144", "filter": "jq expression <=2048", "save_as": "basename <=128"}, "在 KubeDoor 自己的容器里运行 Python / Bash 脚本：files 写进本次会话的工作区，save_as 落盘原始 stdout，filter 用 jq 裁剪；固定 source=direct，退出码非 0 是结果的一部分"),
     }
     schemas.update(EXTRA_SCHEMAS)
     for name, (action_type, trigger) in DEPLOYMENT_SCHEDULES.items():
@@ -202,6 +203,10 @@ def tool_catalog() -> list[dict]:
         if name in ("delete_pod", "isolate_pod", "jvm_mem", "jvm_dump", "jvm_jstack", "jvm_jfr"):
             required, arguments, description = ["namespace", "pod"], {"namespace": "string", "pod": "string"}, "Pod 操作或 JVM exec，可能生成及上传文件"
         result.append({"name": name, "description": description, "read_only": item[3], "freshness": item[2], "required": required, "arguments": arguments})
+    # script 是本地执行的操作，不在 CATALOG 里（CATALOG 的每一项都是 master 的 HTTP 接口），单独列给模型
+    required, arguments, description = schemas["script"]
+    result.append({"name": "script", "description": description, "read_only": False, "freshness": "live",
+                   "required": required, "arguments": arguments})
     return result
 
 
@@ -510,6 +515,25 @@ class Gateway:
                             "command": "tccli " + " ".join(masked or []),
                             "arguments": {"program": program, "argv": masked}}}
 
+    @staticmethod
+    def _prepare_script(arguments: dict) -> dict:
+        """脚本执行在建立审批动作前先校验参数；预览给语言、代码长度和工作区文件名，完整代码在 arguments 里。"""
+        try:
+            from kubedoor_tools.executor import validate_script
+            spec = validate_script(arguments)
+        except Exception as exc:
+            from kubedoor_tools.executor import ToolError
+            code = exc.code.lower() if isinstance(exc, ToolError) else "invalid_tool_arguments"
+            raise AIError(str(exc), 400, code) from None
+        files = ", ".join(spec["files"])
+        return {"success": True, "arguments": copy.deepcopy(arguments),
+                "preview": {"operation": "script", "language": spec["language"],
+                            "command": f"{spec['language']} 脚本（{len(spec['code'])} 字符"
+                                       + (f"，工作区文件：{files}" if files else "") + "）",
+                            "arguments": {"language": spec["language"], "workspace": list(spec["files"]),
+                                          "timeout": spec["timeout"], "filter": spec["filter"],
+                                          "save_as": spec["save_as"]}}}
+
     async def invoke(self, ctx: RunContext, operation: str, arguments: dict, source="auto", call_id="", mcp=False):
         if not isinstance(arguments, dict):
             raise AIError("工具 arguments 必须为对象")
@@ -520,9 +544,9 @@ class Gateway:
             # 已经请求切换集群：本轮剩下的只是告诉用户正在切换，不再访问当前集群（子 Agent 同样）
             raise AIError(f"已请求切换到集群 {ctx.switch_env}，本轮不能再调用工具，请用一句话告诉用户正在切换过去", 409, "switch_pending")
         args = copy.deepcopy(arguments)
-        if _is_tccli(operation, args):
+        if _is_tccli(operation, args) or operation == "script":
             if source not in ("auto", "direct"):
-                raise AIError("tccli 只能由 kubedoor-ai 本地执行", 400, "invalid_source")
+                raise AIError("tccli 和脚本只能由 kubedoor-ai 本地执行", 400, "invalid_source")
             source = "direct"
         else:
             source = await self.choose_source(ctx, operation, source)
@@ -580,6 +604,8 @@ class Gateway:
                 await self.guard_direct_edits(ctx, source, operation, args)
             if _is_tccli(operation, args):
                 prepared = self._prepare_tccli(args)
+            elif operation == "script":
+                prepared = self._prepare_script(args)
             else:
                 prepared = await self.prepare(ctx, source, operation, args, call_id, decision["ops"]) if not read_only else {"arguments": args, "preview": {"operation": operation, "arguments": args}, "read_only": True}
             if prepared.get("success") is False:
@@ -588,7 +614,7 @@ class Gateway:
             guard_scope(scope, operation, args, read_only)
             binding = None
             if (source == "direct" and operation not in permissions.DATA_OPERATIONS
-                    and not _is_tccli(operation, args)):   # 数据查询、tccli 从这里发起，不用 kubeconfig
+                    and not _is_tccli(operation, args) and operation != "script"):   # 数据查询、tccli、脚本从这里发起，不用 kubeconfig
                 binding = await self.executor_binding(ctx, source, prepared.get("credential_fingerprint"), prepared.get("connection_revision"))
             preview = redact(prepared.get("preview", {}), ctx.secrets)
             if binding:
@@ -676,7 +702,7 @@ class Gateway:
             if not valid:
                 raise AIError("批准已过期，请重新生成操作", 409, "approval_expired")
         if (action["source"] == "direct" and action["operation"] not in permissions.DATA_OPERATIONS
-                and not _is_tccli(action["operation"], action["arguments"])):
+                and not _is_tccli(action["operation"], action["arguments"]) and action["operation"] != "script"):
             await self.executor_binding(ctx, "direct", action["preview"].get("credential_fingerprint"), action["connection_revision"])
         # The compare-and-set is the durable dispatch ledger, including MCP.
         dispatched = await self.store.one("UPDATE kubedoor_ai_actions SET state='dispatching',updated_at=now() WHERE id=$1::uuid AND state IN ('ready','pending','approved') RETURNING id", action["id"])
@@ -768,9 +794,14 @@ class Gateway:
         if operation in permissions.DATA_OPERATIONS:
             return await self.execute_data_query(ctx, action)
         if source == "direct" and _is_tccli(operation, args):
-            return await self._local_executor().execute("diagnostic", args, call_id=action["call_id"], timeout=120)
+            return await self._local_executor().execute("diagnostic", args, call_id=action["call_id"], timeout=120,
+                                                        session_id=ctx.run.get("session_id") or "")
+        if source == "direct" and operation == "script":
+            # 脚本固定在 kubedoor-ai 本地执行，不绑定集群，也不需要 kubeconfig
+            return await self._local_executor().execute("script", args, call_id=action["call_id"], timeout=120,
+                                                        session_id=ctx.run.get("session_id") or "")
         if source == "direct":
-            return await (await self.executor(ctx, source, action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))).execute(operation, args, call_id=action["call_id"], timeout=120)
+            return await (await self.executor(ctx, source, action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))).execute(operation, args, call_id=action["call_id"], timeout=120, session_id=ctx.run.get("session_id") or "")
         if source == "agent":
             return await self.agent_execute(ctx, action, args)
         method, path, freshness, _ = CATALOG[operation]
@@ -1125,7 +1156,8 @@ class Gateway:
         for call_id, action in list(ctx.active_calls.items()):
             if action["source"] == "agent":
                 tasks.append(self.master(ctx.identity, "POST", "/api/ai/internal/agent-cancel", {"env": ctx.run["scope"]["env"]}, {"call_id": call_id}))
-            elif action["source"] == "direct" and _is_tccli(action["operation"], action["arguments"]):
+            elif action["source"] == "direct" and (_is_tccli(action["operation"], action["arguments"])
+                                                    or action["operation"] == "script"):
                 tasks.append(self._local_executor().cancel(call_id))
             elif action["source"] == "direct":
                 key = ("direct", action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))

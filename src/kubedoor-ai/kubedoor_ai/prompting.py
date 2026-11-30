@@ -8,9 +8,10 @@ import json
 def build_prompt_snapshot(skill_ids, channel):
     """返回 (sha256, snapshot)。snapshot 只含影响模型行为的静态部分，不含每轮的时间/范围。"""
     from .gateway import tool_catalog
-    from .runtime import SKILLS, SKILLS_ROOT, static_system_prompt
+    from .runtime import BUILTIN_SKILLS, SKILLS, SKILLS_ROOT, static_system_prompt
 
-    skills = {item["id"]: (SKILLS_ROOT / item["id"] / "SKILL.md").read_text(encoding="utf-8") for item in SKILLS}
+    skills = {item["id"]: (SKILLS_ROOT / item["id"] / "SKILL.md").read_text(encoding="utf-8")
+              for item in [*SKILLS, *BUILTIN_SKILLS]}
     snapshot = {
         "system_prompt": static_system_prompt(),
         "tool_catalog": tool_catalog(),

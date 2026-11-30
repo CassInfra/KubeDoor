@@ -486,7 +486,7 @@ class Service:
 
         # Ownership must be established before starting either data query.
         # History can load while the independent active-run/approval chain runs.
-        messages_task = asyncio.create_task(self.store.fetch("SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid))
+        messages_task = asyncio.create_task(self.store.fetch("SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid))
         active_task = asyncio.create_task(active_run())
         # 最近一轮的用量、提示词版本和启用的 Skills
         latest_task = asyncio.create_task(self.store.one("SELECT usage,prompt_hash,skill_ids FROM kubedoor_ai_runs WHERE session_id=$1::uuid ORDER BY created_at DESC LIMIT 1", sid))
@@ -872,15 +872,15 @@ class Service:
         return {name: self._user_names_cache.get(name.lower(), name) for name in names}
 
     async def export_session(self, identity, sid, options=None):
-        """单会话复盘包：会话 + 工具输出 + 当时的提示词/Skills/工具目录 + Linter。本人或管理员可用。"""
-        from .exporter import build_session_markdown
+        """单会话复盘包：会话 + 工具输出 + 模型思考 + 当时的提示词/Skills/工具目录 + Linter。本人或管理员可用。"""
+        from .exporter import build_session_json, build_session_markdown
         from .linter import lint_session
         admin = bool(identity.is_admin)
         session = await self.store.session(sid, identity, include_deleted=admin, admin=admin)
         names = await self.user_names(identity, [session.get("username")])
         session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
         messages = await self.store.fetch(
-            "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
+            "SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages "
             "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid)
         runs = await self.store.fetch(
             "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
@@ -890,6 +890,9 @@ class Service:
             "SELECT system_prompt,tool_catalog,skills FROM kubedoor_ai_prompt_snapshots WHERE hash=$1", prompt_hash
         ) if prompt_hash else None
         opts = dict(options or {})
+        fmt = str(opts.get("format") or "md").lower()
+        if fmt not in ("md", "json"):
+            raise AIError("format 只支持 md 或 json", 400, "invalid_request")
         opts.setdefault("exported_at", beijing_now().isoformat())
         if str(opts.get("range") or "all") == "recent":
             try:
@@ -902,16 +905,21 @@ class Service:
         lints = lint_session(messages)
         if opts.get("include"):
             include = str(opts.get("include")).split(",")
-            opts["include"] = {key: key in include for key in ("tools", "prompt", "skills", "catalog")}
+            opts["include"] = {key: key in include for key in ("tools", "prompt", "skills", "catalog", "reasoning")}
         else:
             opts.pop("include", None)
-        markdown = build_session_markdown(
-            redact(session), redact(messages), redact(runs),
-            prompt_snapshot=snapshot, lints=redact(lints), options=opts)
-        # Content-Disposition 头只能放 Latin-1/ASCII，文件名用 ASCII；中文标题在 Markdown 正文里
+        exported = (redact(session), redact(messages), redact(runs))
+        if fmt == "json":
+            content = build_session_json(*exported, prompt_snapshot=snapshot, lints=redact(lints), options=opts)
+            media_type = "application/json; charset=utf-8"
+        else:
+            content = build_session_markdown(*exported, prompt_snapshot=snapshot, lints=redact(lints), options=opts)
+            media_type = "text/markdown; charset=utf-8"
+        # Content-Disposition 头只能放 Latin-1/ASCII，文件名用 ASCII；中文标题在正文里
         safe = re.sub(r"[^A-Za-z0-9._-]+", "-", session.get("title") or "").strip("-")[:60] or "session"
-        await self.audit(identity, "ai.export", session["title"], {"session_id": sid, "format": "md"})
-        return {"filename": f"kubedoor-ai-{safe}-{beijing_now():%Y%m%d}.md", "content": markdown}
+        await self.audit(identity, "ai.export", session["title"], {"session_id": sid, "format": fmt})
+        return {"filename": f"kubedoor-ai-{safe}-{beijing_now():%Y%m%d}.{fmt}",
+                "content": content, "media_type": media_type}
 
     async def export_sessions(self, identity, body):
         """多会话复盘包（ZIP）：索引 + 每个会话一份 Markdown + Linter。"""
@@ -937,7 +945,7 @@ class Service:
         for session in rows:
             session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
             messages = await self.store.fetch(
-                "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
+                "SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages "
                 "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", session["id"])
             runs = await self.store.fetch(
                 "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
@@ -950,7 +958,8 @@ class Service:
             lints_by_session[session["id"]] = lints
             files[f"sessions/{session['id']}.md"] = build_session_markdown(
                 redact(session), redact(messages), redact(runs), prompt_snapshot=snapshot,
-                lints=redact(lints), options={"include": {"tools": True, "prompt": True, "skills": True, "catalog": True}})
+                lints=redact(lints), options={"include": {"tools": True, "prompt": True, "skills": True,
+                                                          "catalog": True, "reasoning": True}})
             latest_scope = next((run.get("scope") or {} for run in reversed(runs) if run.get("scope")), {})
             index_rows.append({**session, "cluster": latest_scope.get("env"),
                                "tags": await self.session_tags(session["id"]),

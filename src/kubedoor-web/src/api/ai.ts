@@ -270,6 +270,12 @@ export interface AITool {
   pending?: boolean;
 }
 
+/** 模型思考（DeepSeek reasoning_content）；call_ids 为空表示最终回答前的那段 */
+export interface AIReasoningBlock {
+  text: string;
+  call_ids: string[];
+}
+
 export interface AIMessage {
   id: string;
   role: string;
@@ -278,6 +284,8 @@ export interface AIMessage {
   tools?: AITool[];
   created_at?: string;
   memories?: AIMemoryAttachment[];
+  /** 模型思考，按输出顺序和工具调用对齐；旧消息和没有思考的模型是空数组 */
+  reasoning?: AIReasoningBlock[];
   /** 分享页：查看人对这条消息的集群没有只读权限，工具调用的参数和结果没有返回 */
   tools_hidden?: boolean;
   /** 会话本人对这条助手消息的 👍/👎（meta=1 时返回；分享页不返回） */
@@ -359,12 +367,18 @@ export interface AISession {
 }
 
 /** 复盘包可以包含的附加内容 */
-export type AISessionExportInclude = "tools" | "prompt" | "skills" | "catalog";
+export type AISessionExportInclude =
+  | "tools"
+  | "prompt"
+  | "skills"
+  | "catalog"
+  | "reasoning";
 export const AISessionExportIncludes: AISessionExportInclude[] = [
   "tools",
   "prompt",
   "skills",
-  "catalog"
+  "catalog",
+  "reasoning"
 ];
 /** 单个工具结果最多保留的字符数，超出按头尾截断 */
 export const DEFAULT_MAX_TOOL_RESULT = 65536;
@@ -777,8 +791,9 @@ function fileNameFromDisposition(header: string | null): string | undefined {
 }
 
 /**
- * 服务端返回 {filename, content} 的 JSON，或者直接返回 Markdown 文本（文件名在响应头里）；
- * 两种都兼容，拿不到文件名就交给前端按会话标题生成
+ * 服务端返回 {filename, content} 的 JSON 包装，或者直接返回 Markdown / JSON 正文（文件名在响应头里）；
+ * 两种都兼容，拿不到文件名就交给前端按会话标题生成。导出的 JSON 文档顶层没有 content
+ * 字符串，不会被误当成包装解包
  */
 function parseSessionExport(
   text: string,
@@ -889,7 +904,7 @@ export const aiApi = {
   purgeSession: (id: string) =>
     request(`/sessions/${itemPath(id)}/purge`, "DELETE"),
   /**
-   * 复盘包（Markdown）。服务端返回 {filename, content} 的 JSON 或直接返回 Markdown 文本都兼容；
+   * 复盘包（Markdown 或 JSON）。服务端返回 {filename, content} 的 JSON 包装或直接返回正文都兼容；
    * all=true 时管理员可以导出他人和已删除的会话
    */
   exportSession: async (

@@ -106,10 +106,10 @@ class Store:
         await self.execute("UPDATE kubedoor_ai_runs SET status=$2,error=$3,updated_at=now() WHERE id=$1::uuid", rid, status, error)
         await self.event(rid, "status", {"status": status, "error": error})
 
-    async def message(self, run: dict, role: str, content: str, tools=None, memories=None):
+    async def message(self, run: dict, role: str, content: str, tools=None, memories=None, reasoning=None):
         tools = redact_tool_rows(tools) if tools else tools
-        tools, content, memories = redact(tools), redact(content), redact(memories or [])
-        row = await self.one("INSERT INTO kubedoor_ai_messages(id,session_id,run_id,role,content,scope,tools,memories) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8) RETURNING *", str(uuid.uuid4()), run["session_id"], run["id"], role, content, run["scope"], tools, memories)
+        tools, content, memories, reasoning = redact(tools), redact(content), redact(memories or []), redact(reasoning or [])
+        row = await self.one("INSERT INTO kubedoor_ai_messages(id,session_id,run_id,role,content,scope,tools,memories,reasoning) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9) RETURNING *", str(uuid.uuid4()), run["session_id"], run["id"], role, content, run["scope"], tools, memories, reasoning)
         await self.execute("UPDATE kubedoor_ai_sessions SET updated_at=now() WHERE id=$1::uuid", run["session_id"])
         return row
 

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import json
 import logging
+import re
 import secrets
 import time
 import unicodedata
@@ -52,6 +55,48 @@ from .adapter import IMAdapter, StreamHandle
 from .models import ApprovalPrompt, BotConfig, CardActionEvent, InboundEvent
 
 LOGGER = logging.getLogger(__name__)
+
+
+# IM 渠道渲染不了 SVG / HTML / 结构化图表：发送最终回复前换成一句占位说明，
+# 完整图示留在网页会话里。未闭合的围栏也一并替换，避免把半截 SVG 源码发出去。
+_VISUAL_FENCE = re.compile(
+    r"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(svg|html|kubedoor-visual)[^\n]*\n(.*?)(?:^[ \t]{0,3}\1[ \t]*$|\Z)"
+)
+_VISUAL_TITLE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
+_VISUAL_TAG = re.compile(r"<[^>]+>")
+
+
+def _visual_label(lang: str, body: str) -> str:
+    label = ""
+    if lang == "kubedoor-visual":
+        try:
+            data = json.loads(body)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            label = str(data.get("title") or data.get("type") or "")
+        if not label:
+            return "结构化图表"
+    else:
+        match = _VISUAL_TITLE.search(body)
+        if match:
+            label = match.group(1)
+    label = " ".join(html.unescape(_VISUAL_TAG.sub("", label)).split())
+    if not label:
+        for line in body.splitlines():
+            text = " ".join(html.unescape(_VISUAL_TAG.sub("", line)).split())
+            if text:
+                label = text
+                break
+    return _clip(label, 40) or {"svg": "SVG 图", "html": "HTML 图"}.get(lang, "结构化图表")
+
+
+def _strip_visual_fences(content: str) -> str:
+    def replace(match: re.Match) -> str:
+        lang = match.group(2).lower()
+        return f"（图示：{_visual_label(lang, match.group(3))}，请在网页端查看）"
+
+    return _VISUAL_FENCE.sub(replace, content or "")
 
 # Deterministic UUID reserved for the bot migrated from legacy kubedoor_ai_wecom_config.
 LEGACY_WECOM_BOT_ID = "00000000-0000-4000-8000-000000000001"
@@ -793,7 +838,7 @@ class IMBotEngine:
                 elif kind == "done":
                     if allow_switch and data.get("switch_env"):
                         return data["switch_env"]
-                    final = _with_cluster(content.strip() or "本轮操作已结束。", env, data.get("usage"))
+                    final = _with_cluster(_strip_visual_fences(content.strip()) or "本轮操作已结束。", env, data.get("usage"))
                     await reply.finish(_with_notice(notice, final))
                     return None
             if updated and (time.monotonic() - last_send >= throttle_sec or not rows):
@@ -806,7 +851,7 @@ class IMBotEngine:
             if not run or (run["status"] in ("completed", "failed", "cancelled") and cursor >= run["event_seq"]):
                 if allow_switch and (run or {}).get("switch_env"):
                     return run["switch_env"]
-                final = _with_cluster(content.strip() or "本轮操作已结束。", env, (run or {}).get("usage"))
+                final = _with_cluster(_strip_visual_fences(content.strip()) or "本轮操作已结束。", env, (run or {}).get("usage"))
                 await reply.finish(_with_notice(notice, final))
                 return None
             idle += 1

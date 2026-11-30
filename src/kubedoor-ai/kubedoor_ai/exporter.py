@@ -19,9 +19,12 @@ from typing import Any
 __all__ = [
     "DEFAULT_TOOL_RESULT_LIMIT",
     "ANALYSIS_TASK",
+    "EXPORT_KIND",
+    "EXPORT_SCHEMA_VERSION",
     "result_size",
     "truncate_text",
     "truncate_result",
+    "build_session_json",
     "build_session_markdown",
     "build_index_markdown",
     "build_zip",
@@ -33,6 +36,11 @@ DEFAULT_TOOL_RESULT_LIMIT = 65536
 TITLE = "# KubeDoor AI 会话复盘包"
 NO_SNAPSHOT = "未记录（该会话创建于版本化之前）"
 MISSING_SNAPSHOT = "快照缺失，以下为空"
+NO_REASONING = "（本次会话没有记录思考）"
+REASONING_LABEL = "模型思考"
+EXPORT_SCHEMA_VERSION = 1
+EXPORT_KIND = "kubedoor-ai-session-export"
+EXPORT_INCLUDE_KEYS = ("tools", "prompt", "skills", "catalog", "reasoning")
 
 # Mirrors Research/ai-self-evolution.md section 5.4.  Keep this text in sync
 # with the document: it is the task the exported bundle asks the coding agent
@@ -361,6 +369,7 @@ def _normalize_call(item: Any) -> dict | None:
         arguments = {}
     return {
         "id": _first(item, "id", "action_id", "call_id", "tool_call_id"),
+        "call_id": _first(item, "call_id", "tool_call_id"),
         "operation": str(operation),
         "arguments": arguments,
         "source": _first(item, "source", default="—"),
@@ -539,8 +548,99 @@ def _normalize_lints(lints: Any) -> list[dict]:
 # Session Markdown
 # ---------------------------------------------------------------------------
 
-def _render_tool_call(number: int, call: dict, limit: int) -> list[str]:
+def _normalize_reasoning(message: Any) -> list[dict]:
+    """Read the persisted reasoning blocks; old messages simply have none."""
+    raw = message.get("reasoning") if isinstance(message, dict) else None
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    blocks: list[dict] = []
+    for item in raw:
+        if isinstance(item, dict):
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            call_ids = item.get("call_ids") or []
+            if isinstance(call_ids, (str, int)):
+                call_ids = [call_ids]
+            blocks.append({"text": text, "call_ids": [str(value) for value in call_ids if value]})
+        elif isinstance(item, str) and item.strip():
+            blocks.append({"text": item, "call_ids": []})
+    return blocks
+
+
+def _reasoning_quote(text: Any) -> list[str]:
+    """Render one reasoning block as a quote, keeping the model's line breaks."""
+    value = "" if text is None else str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not value:
+        return []
+    body = value.split("\n")
+    lines = [f"> **{REASONING_LABEL}**：{body[0]}"]
+    lines.extend(f"> {line}" if line else ">" for line in body[1:])
+    return lines
+
+
+def _include_map(options: dict) -> dict[str, bool]:
+    """Normalize the include option (dict, or the comma separated query value)."""
+    raw = options.get("include")
+    if isinstance(raw, dict):
+        return {key: bool(raw.get(key, True)) for key in EXPORT_INCLUDE_KEYS}
+    if isinstance(raw, str):
+        chosen = {item.strip() for item in raw.split(",") if item.strip()}
+        return {key: key in chosen for key in EXPORT_INCLUDE_KEYS}
+    return {key: True for key in EXPORT_INCLUDE_KEYS}
+
+
+def _call_matches(call: dict, call_ids: set[str]) -> bool:
+    return any(str(call.get(key)) in call_ids for key in ("id", "call_id") if call.get(key) is not None)
+
+
+def _reasoning_plan(turn: dict) -> tuple[dict[int, str], list[str]]:
+    """Attach reasoning blocks to the tool calls they explain.
+
+    ``call_ids`` are the model's tool call ids.  Rows persisted by the service
+    carry the action UUID instead (the tool call id is not exported), so when no
+    id matches we fall back to output order, which is how the blocks were
+    produced.  Blocks without calls, or left over, are the thinking before the
+    final answer.
+    """
+    calls = turn.get("calls") or []
+    by_call: dict[int, str] = {}
+    final: list[str] = []
+    used: set[int] = set()
+    cursor = 0
+    for message in turn.get("assistants") or []:
+        for block in _normalize_reasoning(message):
+            call_ids = set(block["call_ids"])
+            matched: list[int] = []
+            if call_ids:
+                for index, call in enumerate(calls):
+                    if index not in used and _call_matches(call, call_ids):
+                        matched.append(index)
+                        used.add(index)
+            if matched:
+                cursor = max(cursor, matched[-1] + 1)
+            if not matched:
+                while cursor < len(calls) and cursor in used:
+                    cursor += 1
+                if cursor < len(calls):
+                    matched = [cursor]
+                    used.add(cursor)
+                    cursor += 1
+                else:
+                    final.append(block["text"])
+                    continue
+            by_call.setdefault(matched[0], block["text"])
+    return by_call, final
+
+
+def _render_tool_call(number: int, call: dict, limit: int, reasoning: str | None = None) -> list[str]:
     lines = [f"##### T{number:02d} `{call['operation']}`", ""]
+    quote = _reasoning_quote(reasoning)
+    if quote:
+        lines.extend(quote)
+        lines.append("")
     if call.get("id") is not None:
         lines.append(f"- 调用 ID：`{call['id']}`")
     lines.append(f"- 来源：{_display(call.get('source'))}")
@@ -631,7 +731,7 @@ def build_session_markdown(
     id to run row.
     """
     options = options or {}
-    include = options.get("include") if isinstance(options.get("include"), dict) else {}
+    include = _include_map(options)
     max_result = _as_int(options.get("max_tool_result"), DEFAULT_TOOL_RESULT_LIMIT)
     exported_at = options.get("exported_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -644,6 +744,16 @@ def build_session_markdown(
     turns = _build_turns(messages, runs)
     all_calls = [call for turn in turns for call in turn["calls"]]
     latest_run = runs[-1] if runs else None
+
+    show_reasoning = include.get("reasoning", True)
+    reasoning_count = sum(len(_normalize_reasoning(message)) for message in messages)
+    reasoning_by_call: dict[int, dict[int, str]] = {}
+    final_reasoning: dict[int, list[str]] = {}
+    if show_reasoning:
+        for index, turn in enumerate(turns):
+            by_call, final = _reasoning_plan(turn)
+            reasoning_by_call[index] = by_call
+            final_reasoning[index] = final
 
     scope = session.get("scope") or (latest_run or {}).get("scope") or {}
     cluster = _scope_value(scope, "env") or session.get("cluster") or session.get("env")
@@ -702,8 +812,12 @@ def build_session_markdown(
         f"- token 用量：{_usage_text(usage)}",
         f"- 轮数：{len(turns)}",
         f"- 工具调用数：{len(all_calls)}",
-        "",
     ])
+    if show_reasoning:
+        lines.append(
+            f"- {REASONING_LABEL}：{reasoning_count} 段" if reasoning_count
+            else f"- {REASONING_LABEL}：{NO_REASONING}")
+    lines.append("")
 
     lines.extend([
         "## 2. 时间线", "",
@@ -748,9 +862,17 @@ def build_session_markdown(
         lines.extend([str(user_content) if user_content not in (None, "") else "（空）", ""])
         if turn["calls"]:
             lines.extend(["#### 工具调用", ""])
-            for call in turn["calls"]:
+            for call_index, call in enumerate(turn["calls"]):
                 tool_number += 1
-                lines.extend(_render_tool_call(tool_number, call, max_result))
+                lines.extend(_render_tool_call(
+                    tool_number, call, max_result,
+                    reasoning_by_call.get(turn_index - 1, {}).get(call_index)))
+        final_blocks = final_reasoning.get(turn_index - 1) or []
+        if final_blocks:
+            lines.extend(["#### 助手思考", ""])
+            for block in final_blocks:
+                lines.extend(_reasoning_quote(block))
+                lines.append("")
         lines.extend(["#### 助手", ""])
         assistant_contents = [str(message.get("content") or "") for message in turn.get("assistants") or []]
         if assistant_contents:
@@ -795,6 +917,111 @@ def build_session_markdown(
         "",
     ])
     return "\n".join(lines)
+
+
+def _json_run(run: dict) -> dict:
+    skill_ids = run.get("skill_ids") or []
+    if isinstance(skill_ids, str):
+        skill_ids = [skill_ids]
+    skill_ids = [item.get("id") if isinstance(item, dict) else item for item in skill_ids]
+    usage = run.get("usage")
+    return {
+        "id": run.get("id"),
+        "status": run.get("status"),
+        "scope": run.get("scope") or {},
+        "skill_ids": [item for item in skill_ids if item],
+        "usage": usage if isinstance(usage, dict) else {},
+        "prompt_hash": run.get("prompt_hash"),
+        "created_at": run.get("created_at"),
+    }
+
+
+def _json_message(message: dict, include: dict, limit: int) -> dict:
+    tools: list[dict] = []
+    if include.get("tools", True):
+        for call in _message_calls(message):
+            result, _truncated, _size = truncate_result(call.get("result"), limit)
+            tools.append({
+                "id": call.get("id"),
+                "operation": call.get("operation"),
+                "arguments": call.get("arguments") or {},
+                "source": call.get("source"),
+                "status": call.get("status"),
+                "result": result,
+                "error": call.get("error"),
+            })
+    content = message.get("content")
+    return {
+        "id": message.get("id"),
+        "role": message.get("role"),
+        "created_at": message.get("created_at"),
+        "content": content if isinstance(content, str) else "",
+        "scope": message.get("scope") or {},
+        "reasoning": _normalize_reasoning(message) if include.get("reasoning", True) else [],
+        "tools": tools,
+    }
+
+
+def build_session_json(
+    session: dict,
+    messages: list[dict],
+    runs: Any,
+    prompt_snapshot: Any = None,
+    lints: Any = None,
+    options: dict | None = None,
+) -> str:
+    """Build the same review bundle as JSON for programmatic consumption.
+
+    The top-level key order is part of the contract (``schema_version`` first,
+    ``lints`` last); ``json.dumps`` keeps insertion order.  ``options`` is
+    normalized to ``range`` / ``include`` / ``max_tool_result`` so a reader can
+    tell what was left out.
+    """
+    options = options or {}
+    include = _include_map(options)
+    max_result = _as_int(options.get("max_tool_result"), DEFAULT_TOOL_RESULT_LIMIT)
+    exported_at = options.get("exported_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    session = session or {}
+    messages = list(messages or [])
+    if isinstance(runs, dict):
+        runs = [{**run, "id": run.get("id") or key} for key, run in runs.items() if isinstance(run, dict)]
+    else:
+        runs = [run for run in (runs or []) if isinstance(run, dict)]
+    latest_run = runs[-1] if runs else {}
+    prompt_hash = session.get("prompt_hash") or latest_run.get("prompt_hash")
+    if isinstance(prompt_snapshot, str):
+        prompt_snapshot = {"system_prompt": prompt_snapshot}
+    snapshot = prompt_snapshot if isinstance(prompt_snapshot, dict) else {}
+
+    payload = {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "kind": EXPORT_KIND,
+        "exported_at": exported_at,
+        "options": {
+            "range": str(options.get("range") or "all"),
+            "include": include,
+            "max_tool_result": max_result,
+        },
+        "session": {
+            "id": session.get("id"),
+            "title": session.get("title"),
+            "username": session.get("username"),
+            "created_at": session.get("created_at"),
+            "updated_at": session.get("updated_at"),
+            "deleted_at": session.get("deleted_at"),
+        },
+        "runs": [_json_run(run) for run in runs],
+        "messages": [_json_message(message, include, max_result) for message in messages],
+        "prompt": {
+            "hash": prompt_hash,
+            "system_prompt": snapshot.get("system_prompt") if include.get("prompt", True) else None,
+            "tool_catalog": snapshot.get("tool_catalog") if include.get("catalog", True) else None,
+            "skills": snapshot.get("skills") if include.get("skills", True) else None,
+        },
+        "lints": _normalize_lints(lints),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
 
 # ---------------------------------------------------------------------------

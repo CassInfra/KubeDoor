@@ -27,6 +27,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "run_data_query": (".data", "run_data_query"),
     "KubernetesExecutor": (".executor", "KubernetesExecutor"),
     "OP_KEYS": (".policy", "OP_KEYS"),
+    "validate_script": (".executor", "validate_script"),
     "classify_operation": (".policy", "classify_operation"),
     "classify_pod_command": (".policy", "classify_pod_command"),
     "default_commands": (".policy", "default_commands"),

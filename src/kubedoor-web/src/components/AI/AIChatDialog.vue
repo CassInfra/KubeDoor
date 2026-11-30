@@ -1199,6 +1199,23 @@ watch(
                 v-if="message.content && message.role === 'assistant'"
                 :content="redact(message.content)"
               />
+              <details
+                v-if="
+                  message.role === 'assistant' &&
+                  message.reasoning &&
+                  message.reasoning.length
+                "
+                class="message-reasoning"
+              >
+                <summary>思考过程（{{ message.reasoning.length }} 段）</summary>
+                <p
+                  v-for="(block, index) in message.reasoning"
+                  :key="index"
+                  class="message-reasoning-text"
+                >
+                  {{ redact(block.text) }}
+                </p>
+              </details>
               <AIMessageFeedback
                 v-if="message.role === 'assistant' && message.content"
                 :message-id="message.id"
@@ -1784,6 +1801,31 @@ watch(
 .message-time {
   margin-left: auto;
   font-size: 11px;
+}
+
+.message-reasoning {
+  margin: 0 0 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+
+.message-reasoning summary {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.message-reasoning-text {
+  margin: 0;
+  padding: 0 10px 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .message-text {

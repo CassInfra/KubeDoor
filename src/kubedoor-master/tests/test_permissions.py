@@ -36,14 +36,14 @@ def test_defaults_keep_existing_behaviour():
     """默认值 = 改造前的行为(读写及以上能做),只有 CoreDNS / Istio 修改改成只有管理员;
     tccli 查询默认连只读都能用,tccli 变更默认只有管理员。"""
     ops = DEFAULT['ops']
-    assert set(ops) == set(permissions.OP_KEYS) and len(permissions.OP_KEYS) == 29
+    assert set(ops) == set(permissions.OP_KEYS) and len(permissions.OP_KEYS) == 30
     for key, row in ops.items():
         assert row['admin'] is True
         if key == 'tencentcloud.read':
             assert row['read'] is True and row['rw'] is True
             continue
         assert row['read'] is False
-        assert row['rw'] is (key not in ('network.coredns', 'network.istio', 'tencentcloud.write')), key
+        assert row['rw'] is (key not in ('network.coredns', 'network.istio', 'tencentcloud.write', 'ai.script')), key
     assert permissions.operations_levels(DEFAULT)['network.istio'] == ['admin']
     assert permissions.operations_levels(DEFAULT)['pod.delete'] == ['rw', 'admin']
     assert permissions.operations_levels(DEFAULT)['tencentcloud.read'] == ['read', 'rw', 'admin']
@@ -61,7 +61,7 @@ def test_approval_columns():
     assert danger['approval'] is True and danger['approval_fixed'] is True and not danger['approval_na']
     no_approval = {key for key, item in by_key.items() if not item['approval'] and not item['approval_na']}
     assert no_approval == {'pod.exec.view', 'pod.exec.other', 'ai.diagnostic', 'config.view', 'tencentcloud.read'}
-    assert [key for key, item in by_key.items() if item['highlight']] == ['ai.k8s_write']
+    assert [key for key, item in by_key.items() if item['highlight']] == ['ai.k8s_write', 'ai.script']
     for item in permissions.definitions():
         assert item['group'] and item['name'] and item['desc'] and item['applies'] in ('网页', 'AI', '网页+AI')
 
@@ -85,6 +85,20 @@ def test_config_and_data_rows():
                                           'data.query': {'approval': False}}), DEFAULT['commands'])['ops']
     assert changed['config.view'] == {'read': True, 'rw': True, 'admin': True, 'approval': True}
     assert changed['data.query']['approval'] is False
+
+
+def test_script_is_admin_only_and_always_approved():
+    """脚本等价于给 AI 一个 shell：默认只有管理员能执行，并且要审批。"""
+    script = permissions.OPS_BY_KEY['ai.script']
+    assert (script['group'], script['name'], script['applies']) == ('资源', 'AI 运行脚本', 'AI')
+    assert script['defaults'] == {'read': False, 'rw': False, 'admin': True}
+    assert script['approval'] is True and not script['approval_fixed'] and not script['approval_na']
+    assert script['highlight'] is True
+    assert permissions.operations_levels(DEFAULT)['ai.script'] == ['admin']
+    assert permissions.needs_approval('ai.script', DEFAULT)
+    assert not user('rw').can('ai.script', 'prod') and user('cluster_admin').can('ai.script', 'prod')
+    changed = validate_policy(ops_with(**{'ai.script': {'approval': False}}), DEFAULT['commands'])['ops']
+    assert changed['ai.script'] == {'read': False, 'rw': False, 'admin': True, 'approval': False}
 
 
 def test_default_commands_match_kubedoor_tools():

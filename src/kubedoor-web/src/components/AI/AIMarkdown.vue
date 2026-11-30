@@ -1,13 +1,193 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { renderAIMarkdown } from "@/utils/aiMarkdown";
+import {
+  HTML_CSP,
+  SVG_CSP,
+  VISUAL_BASE_CSS,
+  VISUAL_MAX_BYTES,
+  renderAIMarkdownBlocks,
+  renderNetworkPathSvg,
+  sanitizeSvg,
+  svgViewBoxHeight,
+  type AIBlock
+} from "@/utils/aiMarkdown";
 
 const props = withDefaults(defineProps<{ content: string }>(), { content: "" });
-const rendered = computed(() => renderAIMarkdown(props.content));
+const blocks = computed(() => renderAIMarkdownBlocks(props.content));
+
+function svgDocument(code: string): string {
+  return (
+    '<!doctype html><html><head><meta charset="utf-8">' +
+    `<meta http-equiv="Content-Security-Policy" content="${SVG_CSP}">` +
+    `<style>${VISUAL_BASE_CSS}</style></head><body>${sanitizeSvg(code)}</body></html>`
+  );
+}
+
+function htmlDocument(code: string): string {
+  return (
+    '<!doctype html><html><head><meta charset="utf-8">' +
+    `<meta http-equiv="Content-Security-Policy" content="${HTML_CSP}">` +
+    `<style>${VISUAL_BASE_CSS}</style></head><body>${code}</body></html>`
+  );
+}
+
+function visualDocument(spec: unknown): string | null {
+  const svg = renderNetworkPathSvg(spec);
+  return svg ? svgDocument(svg) : null;
+}
+
+function frameStyle(code: string): Record<string, string> {
+  const height = svgViewBoxHeight(code);
+  return height ? { aspectRatio: `680 / ${height}` } : { height: "320px" };
+}
+
+function byteSize(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+function tooLarge(block: AIBlock): boolean {
+  const value =
+    block.kind === "visual"
+      ? JSON.stringify(block.spec)
+      : "code" in block
+        ? block.code
+        : "";
+  return byteSize(value) > VISUAL_MAX_BYTES;
+}
+
+function downloadBlock(block: AIBlock, index: number): void {
+  let payload = "";
+  let extension = "svg";
+  let mime = "image/svg+xml;charset=utf-8";
+  if (block.kind === "svg") {
+    payload = block.code;
+  } else if (block.kind === "html") {
+    payload = block.code;
+    extension = "html";
+    mime = "text/html;charset=utf-8";
+  } else if (block.kind === "visual") {
+    const svg = renderNetworkPathSvg(block.spec);
+    if (svg) {
+      payload = svg;
+    } else {
+      payload = JSON.stringify(block.spec, null, 2);
+      extension = "json";
+      mime = "application/json;charset=utf-8";
+    }
+  } else {
+    return;
+  }
+  if (!payload) return;
+  const blob = new Blob([payload], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `huazhe-visual-${index + 1}.${extension}`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyBlock(block: AIBlock): Promise<void> {
+  const value =
+    block.kind === "visual"
+      ? JSON.stringify(block.spec, null, 2)
+      : block.kind === "markdown"
+        ? ""
+        : block.code;
+  try {
+    await navigator.clipboard.writeText(value);
+    return;
+  } catch {
+    // Clipboard API can be unavailable in an iframe or on a non-secure origin.
+  }
+  const area = document.createElement("textarea");
+  area.value = value;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+}
 </script>
 
 <template>
-  <div class="ai-markdown" v-html="rendered" />
+  <div v-if="blocks.length" class="ai-markdown">
+    <template v-for="(block, index) in blocks" :key="index">
+      <div
+        v-if="block.kind === 'markdown'"
+        class="ai-markdown-block"
+        v-html="block.html"
+      />
+      <div
+        v-else-if="
+          block.kind === 'svg' ||
+          block.kind === 'html' ||
+          block.kind === 'visual'
+        "
+        class="ai-visual"
+      >
+        <div class="ai-visual-bar">
+          <span class="ai-visual-kind">
+            {{
+              block.kind === "svg"
+                ? "SVG"
+                : block.kind === "html"
+                  ? "HTML"
+                  : "图表"
+            }}
+          </span>
+          <button
+            type="button"
+            class="ai-visual-btn"
+            @click="downloadBlock(block, index)"
+          >
+            下载
+          </button>
+          <button type="button" class="ai-visual-btn" @click="copyBlock(block)">
+            复制代码
+          </button>
+        </div>
+        <p v-if="tooLarge(block)" class="ai-visual-limit">
+          该可视化内容超过 64KB，已停止渲染。
+        </p>
+        <iframe
+          v-else-if="block.kind === 'svg'"
+          class="ai-visual-frame"
+          :srcdoc="svgDocument(block.code)"
+          :style="frameStyle(block.code)"
+          sandbox=""
+          title="SVG 图示"
+        />
+        <iframe
+          v-else-if="block.kind === 'html'"
+          class="ai-visual-frame ai-visual-frame-html"
+          :srcdoc="htmlDocument(block.code)"
+          style="height: 360px"
+          sandbox="allow-scripts"
+          title="HTML 图示"
+        />
+        <iframe
+          v-else-if="visualDocument(block.spec)"
+          class="ai-visual-frame"
+          :srcdoc="visualDocument(block.spec) || ''"
+          :style="{ aspectRatio: '680 / 274' }"
+          sandbox=""
+          title="结构化图表"
+        />
+        <div v-else class="ai-visual-unsupported">
+          <p>暂不支持的图表类型</p>
+          <pre><code>{{ JSON.stringify(block.spec, null, 2) }}</code></pre>
+        </div>
+      </div>
+      <pre
+        v-else
+      ><code :class="block.lang ? 'language-' + block.lang : ''">{{ block.code }}</code></pre>
+    </template>
+  </div>
+  <div v-else class="ai-markdown" />
 </template>
 
 <style scoped lang="scss">
@@ -24,6 +204,14 @@ const rendered = computed(() => renderAIMarkdown(props.content));
   }
 
   :deep(> :last-child) {
+    margin-bottom: 0;
+  }
+
+  :deep(.ai-markdown-block > :first-child) {
+    margin-top: 0;
+  }
+
+  :deep(.ai-markdown-block > :last-child) {
     margin-bottom: 0;
   }
 
@@ -171,5 +359,81 @@ const rendered = computed(() => renderAIMarkdown(props.content));
   :deep(tbody tr:last-child td) {
     border-bottom: 0;
   }
+}
+
+.ai-visual {
+  position: relative;
+  margin: 12px 0;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+}
+
+.ai-visual-frame {
+  display: block;
+  width: 100%;
+  background: #fff;
+  border: 0;
+}
+
+.ai-visual-frame-html {
+  height: 360px;
+}
+
+.ai-visual-bar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 4px;
+  background: rgb(255 255 255 / 86%);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
+}
+
+.ai-visual-kind {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.ai-visual-btn {
+  padding: 2px 7px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+
+  &:hover {
+    color: var(--el-color-primary);
+    background: var(--el-fill-color-light);
+  }
+}
+
+.ai-visual-limit,
+.ai-visual-unsupported {
+  margin: 12px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+}
+
+.ai-visual-unsupported p {
+  margin: 0 0 8px;
+  font-weight: 500;
+}
+
+.ai-visual-unsupported pre {
+  margin: 0;
 }
 </style>

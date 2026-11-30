@@ -10,8 +10,10 @@ from kubedoor_ai.exporter import (
     ANALYSIS_TASK,
     DEFAULT_TOOL_RESULT_LIMIT,
     MISSING_SNAPSHOT,
+    NO_REASONING,
     NO_SNAPSHOT,
     build_index_markdown,
+    build_session_json,
     build_session_markdown,
     build_zip,
     result_size,
@@ -432,3 +434,146 @@ def test_message_tool_calls_alias_and_run_mapping():
     markdown = build_session_markdown(session(), single, {"r1": {"id": "r1", "prompt_hash": "hash-1"}})
     assert "##### T01 `pods`" in markdown
     assert '"namespace": "wms"' in markdown
+
+
+# ---------------------------------------------------------------------------
+# Reasoning and JSON export
+# ---------------------------------------------------------------------------
+
+
+def reasoning_messages():
+    return [
+        {"id": "m1", "run_id": "r1", "role": "user", "content": "10.114 为什么不通", "created_at": "t1"},
+        {
+            "id": "m2", "run_id": "r1", "role": "assistant",
+            "content": "安全组里只有一条 /32。", "created_at": "t2",
+            "tools": [
+                {"id": "call_01", "name": "security_groups", "arguments": {}, "result": {"data": []}},
+                {"id": "call_02", "name": "address_templates", "arguments": {}, "result": {"data": []}},
+            ],
+            "reasoning": [
+                {"text": "先确认实例存在，再取安全组。", "call_ids": ["call_01"]},
+                {"text": "地址模板里可能藏着 10.114 段，展开看一下。", "call_ids": ["call_02"]},
+                {"text": "证据齐了，可以下结论。", "call_ids": []},
+            ],
+        },
+    ]
+
+
+def test_session_markdown_interleaves_reasoning_before_tool_calls():
+    markdown = build_session_markdown(session(), reasoning_messages(), runs())
+    first = markdown.index("> **模型思考**：先确认实例存在，再取安全组。")
+    t01 = markdown.index("##### T01 `security_groups`")
+    second = markdown.index("> **模型思考**：地址模板里可能藏着 10.114 段，展开看一下。")
+    t02 = markdown.index("##### T02 `address_templates`")
+    assert t01 < first < markdown.index("- 参数：", t01)
+    assert t02 < second < markdown.index("- 参数：", t02)
+    assert "> **模型思考**：证据齐了，可以下结论。" in markdown
+    assert markdown.index("#### 助手思考") < markdown.index("#### 助手\n")
+    assert "- 模型思考：3 段" in markdown
+    assert NO_REASONING not in markdown
+
+
+def test_session_markdown_keeps_reasoning_line_breaks():
+    message = reasoning_messages()[1]
+    message["reasoning"] = [{"text": "第一行\n第二行\n\n第四行", "call_ids": []}]
+    markdown = build_session_markdown(session(), reasoning_messages()[:1] + [message], runs())
+    assert "> **模型思考**：第一行\n> 第二行\n>\n> 第四行" in markdown
+
+
+def test_session_markdown_can_exclude_reasoning():
+    markdown = build_session_markdown(
+        session(), reasoning_messages(), runs(),
+        options={"include": {"tools": True, "prompt": True, "skills": True,
+                             "catalog": True, "reasoning": False}})
+    assert "模型思考" not in markdown
+    assert "助手思考" not in markdown
+
+
+def test_old_sessions_report_missing_reasoning_once():
+    markdown = build_session_markdown(session(), messages(), runs())
+    assert markdown.count(NO_REASONING) == 1
+
+
+def test_reasoning_falls_back_to_call_order_for_action_ids():
+    data = reasoning_messages()
+    data[1]["tools"] = [
+        {"id": "6f1c0a12-0000-0000-0000-000000000001", "name": "security_groups", "arguments": {}, "result": {}},
+        {"id": "6f1c0a12-0000-0000-0000-000000000002", "name": "address_templates", "arguments": {}, "result": {}},
+    ]
+    markdown = build_session_markdown(session(), data, runs())
+    t01 = markdown.index("##### T01 `security_groups`")
+    t02 = markdown.index("##### T02 `address_templates`")
+    assert t01 < markdown.index("> **模型思考**：先确认实例存在") < markdown.index("- 参数：", t01)
+    assert t02 < markdown.index("> **模型思考**：地址模板里可能藏着") < markdown.index("- 参数：", t02)
+
+
+def test_session_json_has_stable_schema_and_field_order():
+    text = build_session_json(
+        session(), reasoning_messages(), runs(),
+        prompt_snapshot={"system_prompt": "你是花折",
+                         "tool_catalog": [{"name": "security_groups"}],
+                         "skills": {"kubedoor-k8s": "---\nname: x"}},
+        lints=[{"id": "subset_query", "severity": "P1", "message": "重复查询"}],
+        options={"exported_at": "2026-11-30T14:10:37+08:00", "range": "recent", "rounds": 3,
+                 "include": "tools,prompt,skills,catalog,reasoning", "max_tool_result": 100})
+    payload = json.loads(text)
+    assert list(payload) == ["schema_version", "kind", "exported_at", "options", "session",
+                             "runs", "messages", "prompt", "lints"]
+    assert payload["schema_version"] == 1
+    assert payload["kind"] == "kubedoor-ai-session-export"
+    assert payload["exported_at"] == "2026-11-30T14:10:37+08:00"
+    assert list(payload["options"]) == ["range", "include", "max_tool_result"]
+    assert payload["options"] == {
+        "range": "recent",
+        "include": {"tools": True, "prompt": True, "skills": True, "catalog": True, "reasoning": True},
+        "max_tool_result": 100,
+    }
+    assert list(payload["session"]) == ["id", "title", "username", "created_at", "updated_at", "deleted_at"]
+    assert payload["session"]["title"] == "登录认证失败"
+    assert list(payload["runs"][0]) == ["id", "status", "scope", "skill_ids", "usage", "prompt_hash", "created_at"]
+    assert list(payload["messages"][1]) == ["id", "role", "created_at", "content", "scope", "reasoning", "tools"]
+    assert payload["messages"][1]["reasoning"] == [
+        {"text": "先确认实例存在，再取安全组。", "call_ids": ["call_01"]},
+        {"text": "地址模板里可能藏着 10.114 段，展开看一下。", "call_ids": ["call_02"]},
+        {"text": "证据齐了，可以下结论。", "call_ids": []},
+    ]
+    assert list(payload["messages"][1]["tools"][0]) == [
+        "id", "operation", "arguments", "source", "status", "result", "error"]
+    assert list(payload["prompt"]) == ["hash", "system_prompt", "tool_catalog", "skills"]
+    assert payload["prompt"]["hash"] == "hash-1"
+    assert payload["prompt"]["system_prompt"] == "你是花折"
+    assert payload["lints"] == [{"id": "subset_query", "severity": "P1", "message": "重复查询"}]
+    # indent=2 + ensure_ascii=False：中文原样输出
+    assert text.startswith('{\n  "schema_version": 1,\n  "kind": "kubedoor-ai-session-export",')
+    assert "先确认实例存在" in text
+
+
+def test_session_json_respects_include_options():
+    text = build_session_json(
+        session(), reasoning_messages(), runs(),
+        prompt_snapshot={"system_prompt": "sys", "tool_catalog": [1], "skills": {"a": "b"}},
+        options={"include": {"tools": False, "prompt": False, "skills": False,
+                             "catalog": False, "reasoning": False}})
+    payload = json.loads(text)
+    assert payload["options"]["include"] == {
+        "tools": False, "prompt": False, "skills": False, "catalog": False, "reasoning": False}
+    assert all(message["reasoning"] == [] and message["tools"] == [] for message in payload["messages"])
+    assert payload["prompt"] == {"hash": "hash-1", "system_prompt": None,
+                                 "tool_catalog": None, "skills": None}
+
+
+def test_session_json_truncates_tool_results():
+    data = reasoning_messages()
+    data[1]["tools"] = [{"id": "call_01", "name": "logs", "arguments": {}, "result": "x" * 5000}]
+    payload = json.loads(build_session_json(session(), data, runs(), options={"max_tool_result": 120}))
+    result = payload["messages"][1]["tools"][0]["result"]
+    assert len(result) <= 120
+    assert "truncated" in result
+
+
+def test_session_json_of_empty_session_is_valid():
+    payload = json.loads(build_session_json({}, [], []))
+    assert payload["messages"] == [] and payload["runs"] == []
+    assert payload["session"] == {"id": None, "title": None, "username": None,
+                                  "created_at": None, "updated_at": None, "deleted_at": None}

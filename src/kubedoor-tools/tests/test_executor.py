@@ -5,11 +5,14 @@ import json
 import os
 import shutil
 import sys
+import time
 
 import pytest
 
+import kubedoor_tools.executor as executor_module
 from kubedoor_tools import KubernetesExecutor, classify_operation
-from kubedoor_tools.executor import EXTRA_DIAGNOSTIC_PROGRAMS, ToolError, _failure_message, _Run, _validate_cli
+from kubedoor_tools.executor import (EXTRA_DIAGNOSTIC_PROGRAMS, ToolError, _failure_message, _session_workspace,
+                                     _validate_cli, validate_script)
 from kubedoor_tools.policy import DIAGNOSTIC_PROGRAMS, READ_ONLY_DIAGNOSTIC_PROGRAMS
 
 
@@ -539,5 +542,255 @@ async def test_api_results_are_redacted_off_the_event_loop():
         result = await executor.execute("api", {"path": "/api/v1/pods"})
         assert result["success"] and result["data"]["items"][0]["token"] == "[REDACTED]"
         assert exported_in and threading.get_ident() not in exported_in
+    finally:
+        await executor.close()
+
+
+# ---------------------------------------------------------------- script（本地 Python / Bash + 会话工作区）
+
+
+def test_script_validation_rejects_bad_arguments():
+    assert validate_script({"language": "python", "code": "print(1)"})["language"] == "python"
+    for arguments in [
+        {"language": "perl", "code": "x"},
+        {"language": "python", "code": ""},
+        {"language": "python", "code": "x" * 65537},
+        {"language": "python", "code": "print(1)\x00"},
+        {"language": "python", "code": "print(1)", "files": {"../x": "y"}},
+        {"language": "python", "code": "print(1)", "files": {".kubedoor-x": "y"}},
+        {"language": "python", "code": "print(1)", "files": {"/etc/passwd": "y"}},
+        {"language": "python", "code": "print(1)", "files": {"a": 1}},
+        {"language": "python", "code": "print(1)", "timeout": 0},
+        {"language": "python", "code": "print(1)", "timeout": 601},
+        {"language": "python", "code": "print(1)", "timeout": True},
+        {"language": "python", "code": "print(1)", "output_limit": 1023},
+        {"language": "python", "code": "print(1)", "output_limit": 4194305},
+        {"language": "python", "code": "print(1)", "filter": ""},
+        {"language": "python", "code": "print(1)", "filter": "-f"},
+        {"language": "python", "code": "print(1)", "filter": "x" * 2049},
+        {"language": "python", "code": "print(1)", "save_as": "../x"},
+        {"language": "python", "code": "print(1)", "save_as": ".kubedoor-x"},
+    ]:
+        with pytest.raises(ToolError):
+            validate_script(arguments)
+
+
+def test_script_defaults_and_files():
+    spec = validate_script({"language": "bash", "code": "echo hi", "files": {"a.txt": "x"}, "stdin": "in"})
+    assert spec["timeout"] == 120 and spec["output_limit"] == 262144
+    assert spec["files"] == {"a.txt": "x"} and spec["stdin"] == "in"
+    assert spec["filter"] is None and spec["save_as"] is None
+    assert validate_script({"language": "python", "code": "print(1)", "save_as": "raw.json"})["save_as"] == "raw.json"
+
+
+def test_workspace_rejects_unsafe_session_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    for bad in ("", "../x", "/etc", ".kubedoor-x"):
+        with pytest.raises(ToolError):
+            _session_workspace(bad)
+
+
+def test_workspace_cleans_up_old_session_directories(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    old, fresh = tmp_path / "old-session", tmp_path / "fresh-session"
+    old.mkdir()
+    fresh.mkdir()
+    (old / "x.txt").write_text("x", encoding="utf-8")
+    (fresh / "y.txt").write_text("y", encoding="utf-8")
+    expired = time.time() - 25 * 3600
+    os.utime(old, (expired, expired))
+    assert _session_workspace("current-session") == tmp_path / "current-session"
+    assert not old.exists() and fresh.exists()
+
+
+def test_workspace_recreates_a_stale_current_session(tmp_path, monkeypatch):
+    """当前会话自己超过 24 小时没动静：工作区按 TTL 清掉，但这次调用仍能正常建目录。"""
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / "old.txt").write_text("old", encoding="utf-8")
+    expired = time.time() - 25 * 3600
+    os.utime(stale, (expired, expired))
+    assert _session_workspace("stale") == stale
+    assert stale.is_dir() and not (stale / "old.txt").exists()
+
+
+class _FakeStdin:
+    def __init__(self):
+        self.chunks = []
+
+    def write(self, data):
+        self.chunks.append(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class _FakeProcess:
+    def __init__(self, out=b"", err=b"", code=0):
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_data(out)
+        self.stdout.feed_eof()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_data(err)
+        self.stderr.feed_eof()
+        self.stdin = _FakeStdin()
+        self.code = code
+
+    async def wait(self):
+        return self.code
+
+
+def _fake_spawn(responses):
+    calls = []
+
+    async def spawn(executable, *argv, **options):
+        calls.append((executable, argv, options.get("cwd")))
+        out, err, code = responses.pop(0)
+        return _FakeProcess(out, err, code)
+
+    return spawn, calls
+
+
+async def test_script_does_not_touch_kubernetes(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+
+    class NoPreconditions(KubernetesExecutor):
+        async def _check_preconditions(self, arguments, run, timeout):
+            raise AssertionError("script must not check Kubernetes preconditions")
+
+    executor = NoPreconditions()
+    try:
+        result = await executor.execute("script", {"language": "python", "code": "print('ok')"}, call_id="script-1",
+                                        session_id="session-1")
+        assert result["success"] is True and result["source"] == "python"
+        assert result["data"]["exit_code"] == 0 and result["data"]["stdout"].strip() == "ok"
+    finally:
+        await executor.close()
+
+
+async def test_script_workspace_is_shared_per_session_and_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    executor = KubernetesExecutor()
+    try:
+        first = await executor.execute("script", {"language": "python", "code": "open('note.txt', 'w').write('hello')"},
+                                       call_id="w1", session_id="session-a")
+        assert first["success"] and first["data"]["workspace"] == ["note.txt"]
+        second = await executor.execute("script", {"language": "python", "code": "print(open('note.txt').read())"},
+                                        call_id="w2", session_id="session-a")
+        assert second["data"]["stdout"].strip() == "hello"
+        other = await executor.execute("script", {"language": "python",
+                                                  "code": "import os; print(sorted(os.listdir('.')))"},
+                                       call_id="w3", session_id="session-b")
+        assert "note.txt" not in other["data"]["stdout"]
+        if os.name != "nt":
+            assert ((tmp_path / "session-a").stat().st_mode & 0o777) == 0o700
+            assert ((tmp_path / "session-a" / "note.txt").stat().st_mode & 0o777) == 0o600
+    finally:
+        await executor.close()
+
+
+async def test_script_reads_files_and_stdin_and_reports_exit_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    executor = KubernetesExecutor()
+    try:
+        result = await executor.execute("script", {"language": "python", "code": "print(open('input.txt').read())",
+                                                    "files": {"input.txt": "payload"}}, call_id="f1", session_id="s")
+        assert result["data"]["stdout"].strip() == "payload" and result["data"]["workspace"] == ["input.txt"]
+        result = await executor.execute("script", {"language": "python", "code": "import sys; print(sys.stdin.read().upper())",
+                                                    "stdin": "abc"}, call_id="f2", session_id="s")
+        assert result["data"]["stdout"].strip() == "ABC"
+        result = await executor.execute("script", {"language": "python", "code": "raise SystemExit(3)"}, call_id="f3", session_id="s")
+        assert result["success"] is True and result["exit_code"] == 3 and "退出码" in result["note"]
+    finally:
+        await executor.close()
+
+
+async def test_script_output_limit_truncates(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    executor = KubernetesExecutor()
+    try:
+        result = await executor.execute("script", {"language": "python", "code": "print('x' * 5000)", "output_limit": 1024},
+                                        call_id="t1", session_id="s")
+        assert result["truncated"] is True and result["data"]["truncated"] is True
+        assert len(result["data"]["stdout"]) <= 1024
+    finally:
+        await executor.close()
+
+
+async def test_script_filter_failure_returns_raw_stdout_and_saves_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    real_which = executor_module.shutil.which
+    monkeypatch.setattr(executor_module.shutil, "which", lambda name: None if name == "jq" else real_which(name))
+    executor = KubernetesExecutor()
+    try:
+        result = await executor.execute("script", {"language": "python", "code": "print('{\"a\": 1}')", "filter": ".b",
+                                                    "save_as": "raw.json"}, call_id="f1", session_id="s")
+        assert result["success"] is True
+        assert result["data"]["stdout"].strip() == '{"a": 1}'
+        assert result["data"]["filter_error"] == "jq is not installed"
+        assert result["data"]["saved"] == "raw.json" and result["data"]["saved_bytes"] > 0
+        assert (tmp_path / "s" / "raw.json").read_text(encoding="utf-8").strip() == '{"a": 1}'
+    finally:
+        await executor.close()
+
+
+async def test_jq_filter_runs_the_expression_and_reports_errors(tmp_path, monkeypatch):
+    spawn, calls = _fake_spawn([(b"3\n", b"", 0), (b"", b"jq: error: Cannot index string", 5)])
+    monkeypatch.setattr(executor_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(executor_module.shutil, "which", lambda name: "/usr/bin/jq" if name == "jq" else None)
+    executor = KubernetesExecutor()
+    filtered, error, truncated = await executor._jq_filter(".a | length", b'{"a": [1, 2, 3]}', tmp_path, 1024)
+    assert filtered == b"3\n" and error is None and truncated is False
+    assert calls[0][1] == (".a | length",)
+    raw, error, truncated = await executor._jq_filter(".a", b"not json", tmp_path, 1024)
+    assert raw == b"not json" and "Cannot index" in error and truncated is False
+    raw, error, truncated = await executor._jq_filter("--args", b"{}", tmp_path, 1024)
+    assert raw == b"{}" and "not a jq option" in error and len(calls) == 2
+
+
+async def test_diagnostic_save_as_and_filter_use_raw_stdout(tmp_path, monkeypatch):
+    """旧调用不带 filter / save_as 时返回不变；带上时先落盘原始 stdout，再对它跑 jq。"""
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(executor_module.shutil, "which", lambda name: "/usr/bin/jq" if name == "jq" else None)
+    executor = KubernetesExecutor()
+    try:
+        plain_spawn, _ = _fake_spawn([(b'{"a": 1}\n', b"", 0)])
+        monkeypatch.setattr(executor_module.asyncio, "create_subprocess_exec", plain_spawn)
+        plain = await executor.execute("diagnostic", {"program": "jq", "argv": ["."], "stdin": '{"a": 1}'},
+                                       call_id="plain", session_id="sess", timeout=30)
+        assert plain["success"] is True and set(plain["data"]) == {"stdout", "stderr"}
+        assert plain["data"]["stdout"].strip() == '{"a": 1}'
+
+        spawn, _ = _fake_spawn([(b'{"a": 1}\n', b"", 0), (b"1\n", b"", 0)])
+        monkeypatch.setattr(executor_module.asyncio, "create_subprocess_exec", spawn)
+        result = await executor.execute("diagnostic", {"program": "jq", "argv": ["."], "stdin": '{"a": 1}',
+                                                        "save_as": "diag.json", "filter": ".a"},
+                                        call_id="filtered", session_id="sess", timeout=30)
+        assert result["success"] is True
+        assert result["data"]["stdout"].strip() == "1"
+        assert result["data"]["saved"] == "diag.json" and result["data"]["saved_bytes"] == len(b'{"a": 1}\n')
+        assert (tmp_path / "sess" / "diag.json").read_bytes() == b'{"a": 1}\n'
+        assert "diag.json" in result["data"]["workspace"]
+    finally:
+        await executor.close()
+
+
+async def test_script_tccli_credentials_follow_the_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(executor_module, "TENCENTCLOUD_ENV",
+                        {"TENCENTCLOUD_SECRET_ID": "AKIDtest", "TENCENTCLOUD_SECRET_KEY": "secret"})
+    monkeypatch.delenv("AI_SCRIPT_TCCLI", raising=False)
+    executor = KubernetesExecutor()
+    try:
+        code = "import os; print('TENCENTCLOUD_SECRET_ID' in os.environ)"
+        injected = await executor.execute("script", {"language": "python", "code": code}, call_id="tc1", session_id="s")
+        assert injected["data"]["stdout"].strip() == "True"
+        monkeypatch.setenv("AI_SCRIPT_TCCLI", "0")
+        disabled = await executor.execute("script", {"language": "python", "code": code}, call_id="tc2", session_id="s")
+        assert disabled["data"]["stdout"].strip() == "False"
     finally:
         await executor.close()

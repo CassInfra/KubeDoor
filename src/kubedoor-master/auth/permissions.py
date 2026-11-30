@@ -97,6 +97,10 @@ OPERATIONS = (
     _op('ai.k8s_write', '资源', 'AI 通用修改',
         'AI 用 kubectl / istioctl / K8S API 修改集群,能改的范围很大;'
         '除这一项外还要具体操作(重启、删除资源等)的权限。', AI, approval=True, highlight=True),
+    _op('ai.script', '资源', 'AI 运行脚本',
+        'AI 在 KubeDoor 自己的容器里运行 Python / Bash 脚本：可读写本次会话的工作区文件、调用 tccli 和网络。'
+        '脚本等价于给 AI 一个 shell，默认只有管理员能执行，并且要审批。', AI,
+        rw=False, approval=True, highlight=True),
     _op('ai.diagnostic', '资源', 'AI 诊断工具',
         'AI 在 KubeDoor 自己的容器里使用 curl、openssl、yq -i、nc、nmap、tcpdump、iperf3 这类'
         '会发出请求、扫描端口、抓包或改写文件的诊断工具。', AI),

@@ -1,4 +1,5 @@
 """公网分享：脱敏快照、Cloudflare 客户端和 Service 的发布 / 取消 / 配置"""
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -437,3 +438,83 @@ def test_public_share_http_routes_and_admin_guard():
         service.save_public_share_config.assert_awaited_once()
         assert client.post("/api/ai/public-share-config/test", headers=admin, json={}).status_code == 200
         service.test_public_share_config.assert_awaited_once()
+
+
+def _share_page(content: str) -> str:
+    return render_public_share(build_public_snapshot(
+        {"title": "图示"},
+        [{"role": "assistant", "content": content, "created_at": "2026-11-30T10:00:00+08:00"}],
+        None, "2026-11-30T02:00:00+00:00"))
+
+
+def test_public_share_renders_svg_and_html_fences_in_sandboxed_iframes():
+    content = (
+        "先看图：\n\n"
+        '```svg\n<svg viewBox="0 0 680 330" role="img"><title>访问链路</title>'
+        "<script>alert(1)</script><rect x=\"40\" y=\"40\" width=\"120\" height=\"44\" fill=\"#E6F1FB\"/>"
+        "</svg>\n```\n\n"
+        '```html\n<div>hi</div><script src="https://evil.example/x.js"></script>\n```\n\n'
+        "结论。"
+    )
+    page = _share_page(content)
+    assert page.count('<iframe class="visual-frame"') == 2
+    assert 'sandbox=""' in page
+    assert "default-src &#x27;none&#x27;; style-src &#x27;unsafe-inline&#x27;" in page
+    assert "script-src https://cdnjs.cloudflare.com" in page
+    assert "connect-src &#x27;none&#x27;" in page
+    assert "aspect-ratio:680 / 330" in page
+    assert "height:360px" in page
+    # SVG 里的脚本被清掉；HTML 里的外链脚本保留在 srcdoc 里，但被 sandbox 和 CSP 拦住
+    assert "alert(1)" not in page
+    assert "allow-scripts" not in page
+    assert "allow-same-origin" not in page
+
+
+def test_public_share_renders_network_path_visual_as_svg():
+    spec = {
+        "type": "network-path",
+        "title": "访问链路",
+        "summary": "同 VPC 可达，阻断在安全组",
+        "source": {"label": "测试子网", "sub": "12 个子网", "tone": "neutral"},
+        "hops": [
+            {"label": "跳板机", "sub": "已放通", "tone": "ok", "verdict": "pass"},
+            {"label": "安全组", "sub": "仅 3306", "tone": "danger", "verdict": "blocked"},
+        ],
+        "target": {"label": "数据库", "sub": "只读实例", "tone": "ok"},
+        "verdict": {"state": "blocked", "text": "唯一阻断点在安全组"},
+    }
+    page = _share_page("```kubedoor-visual\n" + json.dumps(spec, ensure_ascii=False) + "\n```")
+    assert '<div class="visual"><svg' in page
+    assert "访问链路" in page and "同 VPC 可达" in page
+    assert "唯一阻断点在安全组" in page
+    assert "暂不支持的图表类型" not in page
+    assert "<script>" not in page
+
+
+def test_public_share_unknown_visual_type_shows_raw_json():
+    page = _share_page('```kubedoor-visual\n{"type":"radar","title":"x"}\n```')
+    assert "暂不支持的图表类型" in page
+    assert "&quot;radar&quot;" in page
+    assert "<iframe" not in page
+
+
+def test_public_share_invalid_visual_json_falls_back_to_code():
+    page = _share_page("```kubedoor-visual\n{bad json\n```")
+    assert '<pre><code class="language-kubedoor-visual">{bad json' in page
+    assert "<iframe" not in page
+
+
+def test_public_share_unclosed_visual_fence_is_a_code_block():
+    page = _share_page('```svg\n<svg onload="alert(1)">')
+    assert "<iframe" not in page
+    assert "&lt;svg onload=&quot;alert(1)&quot;&gt;" in page
+    # 开始和结束的栅栏字符不同，Markdown 不认为它闭合
+    mismatched = _share_page("```svg\n<svg/>\n~~~")
+    assert "<iframe" not in mismatched
+    assert "language-svg" in mismatched
+
+
+def test_public_share_rejects_oversized_visual():
+    page = _share_page("```svg\n<svg>" + "x" * (70 * 1024) + "</svg>\n```")
+    assert "图示内容超过 64KB" in page
+    assert "<iframe" not in page

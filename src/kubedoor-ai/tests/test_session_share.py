@@ -150,6 +150,23 @@ async def test_viewer_with_cluster_permission_sees_everything():
         assert by_id["m7"]["tools"] == []
 
 
+def test_public_share_snapshot_never_exposes_reasoning():
+    from kubedoor_ai.public_share import build_public_snapshot
+
+    rows = [{
+        "id": "m2", "role": "assistant", "content": "结论", "scope": {"env": "a"},
+        "tools": [{"name": "logs", "status": "completed"}],
+        "reasoning": [{"text": "内部思考：密钥是 abc", "call_ids": ["call_1"]}],
+        "created_at": "2026-11-30T10:00:00+08:00",
+    }]
+    snapshot = build_public_snapshot({"title": "排查"}, rows)
+    message = snapshot["messages"][0]
+    # 公网快照是字段白名单：思考过程和工具结果都不公开
+    assert set(message) == {"role", "content", "mcp", "tools", "created_at"}
+    assert "reasoning" not in message
+    assert "内部思考" not in str(snapshot)
+
+
 @pytest.mark.asyncio
 async def test_closed_or_malformed_codes_are_not_found():
     store = ShareStore(ROWS)

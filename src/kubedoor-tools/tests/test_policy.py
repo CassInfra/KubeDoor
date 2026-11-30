@@ -361,7 +361,7 @@ def test_op_keys_cover_every_classified_op():
         "pod.shell", "node.shell", "pod.exec.view", "pod.exec.other", "pod.exec.danger",
         "workload.restart", "workload.scale", "workload.schedule", "workload.image",
         "pod.delete", "pod.isolate", "pod.jvm", "resource.apply", "resource.delete", "resource.secret",
-        "ai.k8s_write", "ai.diagnostic", "config.view", "data.query", "tencentcloud.read", "tencentcloud.write",
+        "ai.k8s_write", "ai.diagnostic", "ai.script", "config.view", "data.query", "tencentcloud.read", "tencentcloud.write",
         "node.cordon", "balance.run", "control.edit",
         "network.coredns", "network.tcp", "network.istio", "alert.operate", "alert.silence",
     }
@@ -385,3 +385,11 @@ def test_op_keys_cover_every_classified_op():
     assert {"pod.exec.view", "pod.exec.other", "pod.exec.danger", "pod.delete", "resource.delete", "node.cordon",
             "workload.restart", "workload.image", "workload.scale", "resource.apply", "network.coredns",
             "network.istio", "ai.k8s_write", "ai.diagnostic", "data.query"} <= seen
+
+
+def test_script_is_always_a_write_operation():
+    """脚本等价于 shell：固定按 ai.script 判定、不算只读（要不要审批由网关按权限表决定）。"""
+    result = classify_operation("script", {"language": "python", "code": "print(1)"})
+    assert result["ops"] == ["ai.script"] and result["read_only"] is False
+    assert result["category"] is None and result["dangerous"] is False
+    assert "ai.script" in OP_KEYS

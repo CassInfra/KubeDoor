@@ -126,3 +126,144 @@ test("streaming partial fences, tables and attack fragments remain safe on every
   assert.match(complete, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.equal(await render(""), '<div class="ai-markdown"></div>');
 });
+
+test("svg fences render in a sandboxed iframe with a strict CSP and viewBox height", async () => {
+  const html = await render(
+    [
+      "先看路径：",
+      "",
+      "```svg",
+      '<svg viewBox="0 0 680 330" role="img"><title>访问链路</title><desc>源到目标</desc><rect x="40" y="40" width="120" height="44" fill="#E6F1FB"/><text x="100" y="68" text-anchor="middle">10.114.8.88</text></svg>',
+      "```",
+      "",
+      "结论如下。"
+    ].join("\n")
+  );
+  assert.match(html, /<iframe[^>]*sandbox(?:="")?[^>]*>/);
+  assert.match(html, /srcdoc="/);
+  assert.match(html, /default-src &#39;none&#39;/);
+  assert.match(html, /style-src &#39;unsafe-inline&#39;/);
+  assert.match(html, /aspect-ratio:\s*680\s*\/\s*330/);
+  assert.match(html, /&lt;svg viewBox=/);
+  assert.doesNotMatch(html, /<svg\b/);
+  assert.doesNotMatch(html, /<script\b/);
+});
+
+test("html fences run in a sandbox with CDN-only scripts and no network", async () => {
+  const html = await render('```html\n<div>hi</div>\n```');
+  assert.match(html, /sandbox="allow-scripts"/);
+  assert.match(
+    html,
+    /script-src https:\/\/cdnjs\.cloudflare\.com https:\/\/cdn\.jsdelivr\.net https:\/\/unpkg\.com https:\/\/esm\.sh/
+  );
+  assert.match(html, /connect-src &#39;none&#39;/);
+  assert.match(html, /height:\s*360px/);
+  assert.doesNotMatch(html, /allow-same-origin|allow-top-navigation|allow-popups/);
+});
+
+test("kubedoor-visual renders the network path template from a JSON fence", async () => {
+  const spec = {
+    type: "network-path",
+    title: "10.114 网段访问 cdbro-6o4lj3xd",
+    summary: "同 VPC 可达，阻断在安全组",
+    source: { label: "10.114.0.0/16", sub: "12 个测试子网", tone: "neutral" },
+    hops: [
+      { label: "10.114.8.88", sub: "已放通", tone: "ok", verdict: "pass" },
+      { label: "安全组 sg-hoslautp", sub: "26 条入站 · 仅 3306", tone: "danger", verdict: "blocked" }
+    ],
+    target: { label: "CDB 只读", sub: "10.112.0.88:3306", tone: "ok" },
+    verdict: { state: "blocked", text: "网络层同 VPC 互通，唯一阻断点在安全组" }
+  };
+  const html = await render(
+    "```kubedoor-visual\n" + JSON.stringify(spec, null, 2) + "\n```"
+  );
+  assert.match(html, /<iframe[^>]*sandbox(?:="")?[^>]*>/);
+  assert.match(html, /aspect-ratio:\s*680\s*\/\s*274/);
+  assert.match(html, /&lt;title&gt;10\.114/);
+  assert.match(html, /&lt;desc&gt;同 VPC 可达/);
+  assert.doesNotMatch(html, /language-kubedoor-visual/);
+  assert.doesNotMatch(html, /<script\b/);
+});
+
+test("visual templates escape model-provided labels", async () => {
+  const spec = {
+    type: "network-path",
+    title: '<script>alert(1)</script>',
+    source: { label: '<img src=x onerror=alert(1)>' },
+    hops: [],
+    target: { label: "ok" }
+  };
+  const html = await render(
+    "```kubedoor-visual\n" + JSON.stringify(spec) + "\n```"
+  );
+  assert.doesNotMatch(html, /<script>alert/);
+  assert.doesNotMatch(html, /<img /);
+  // srcdoc 属性里再转义一层：浏览器解码后看到的是纯文本 &lt;script&gt;
+  assert.match(html, /&amp;lt;script&amp;gt;/);
+  assert.match(html, /&amp;lt;img src/);
+});
+
+test("invalid kubedoor-visual JSON falls back to a code block", async () => {
+  const html = await render("```kubedoor-visual\n{not json\n```");
+  assert.match(
+    html,
+    /<pre><code class="language-kubedoor-visual">\{not json\n<\/code><\/pre>/
+  );
+  assert.doesNotMatch(html, /<iframe/);
+});
+
+test("unknown visual types show the raw JSON instead of a blank widget", async () => {
+  const html = await render(
+    '```kubedoor-visual\n{"type":"radar","title":"x"}\n```'
+  );
+  assert.match(html, /暂不支持的图表类型/);
+  assert.match(html, /&quot;type&quot;:\s*&quot;radar&quot;/);
+  assert.doesNotMatch(html, /<iframe/);
+});
+
+test("unclosed visual fences stay inert code blocks while streaming", async () => {
+  const svg = await render('```svg\n<svg onload="alert(1)"></svg>');
+  assert.doesNotMatch(svg, /<iframe/);
+  assert.doesNotMatch(svg, /<svg\b/);
+  assert.match(svg, /&lt;svg onload=/);
+
+  const visual = await render('```kubedoor-visual\n{"type":"network-path"');
+  assert.doesNotMatch(visual, /<iframe/);
+  assert.match(visual, /language-kubedoor-visual/);
+
+  // 结束栅栏字符不同（``` 开头、~~~ 结尾）在 Markdown 里不算闭合
+  const mismatched = await render("```svg\n<svg/>\n~~~");
+  assert.doesNotMatch(mismatched, /<iframe/);
+  assert.match(mismatched, /language-svg/);
+});
+
+test("visual blocks over 64KB show a limit notice instead of an iframe", async () => {
+  const html = await render(
+    "```svg\n<svg>" + "x".repeat(70 * 1024) + "</svg>\n```"
+  );
+  assert.match(html, /超过 64KB/);
+  assert.doesNotMatch(html, /<iframe/);
+});
+
+test("renderAIMarkdownBlocks splits markdown and visual fences in order", () => {
+  const blocks = markdown.renderAIMarkdownBlocks(
+    'a\n\n```svg\n<svg/>\n```\n\nb\n\n```html\n<p>x</p>\n```\n\n```json\n{}\n```'
+  );
+  assert.deepEqual(
+    blocks.map(block => block.kind),
+    ["markdown", "svg", "markdown", "html", "markdown"]
+  );
+  assert.equal(blocks[2].html, "<p>b</p>\n");
+  assert.match(
+    blocks[4].html,
+    /<pre><code class="language-json">\{\}\n<\/code><\/pre>/
+  );
+});
+
+test("renderAIMarkdown keeps visual fences inert for existing callers", () => {
+  const html = markdown.renderAIMarkdown(
+    '```svg\n<svg onload="x"/>\n```'
+  );
+  assert.doesNotMatch(html, /<svg\b/);
+  assert.match(html, /&lt;svg onload=/);
+});

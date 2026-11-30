@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS kubedoor_ai_memories (
 );
 CREATE INDEX IF NOT EXISTS kubedoor_ai_memories_updated ON kubedoor_ai_memories(updated_at DESC,id);
 ALTER TABLE kubedoor_ai_messages ADD COLUMN IF NOT EXISTS memories jsonb NOT NULL DEFAULT '[]';
+-- 本轮模型的思考（DeepSeek reasoning_content），按输出顺序和工具调用对齐；没有思考的模型和旧消息是空数组
+ALTER TABLE kubedoor_ai_messages ADD COLUMN IF NOT EXISTS reasoning jsonb NOT NULL DEFAULT '[]';
 
 
 CREATE TABLE IF NOT EXISTS kubedoor_ai_wecom_config (

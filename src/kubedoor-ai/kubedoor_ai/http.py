@@ -227,7 +227,7 @@ def create_app(service=None, token=None):
                 result = await svc.purge_session(identity, sid)
             elif endpoint == "session-export":
                 exported = await svc.export_session(identity, sid, request.query_params)
-                return Response(exported["content"], media_type="text/markdown; charset=utf-8",
+                return Response(exported["content"], media_type=exported["media_type"],
                                 headers={"Content-Disposition": f'attachment; filename="{exported["filename"]}"'})
             elif endpoint == "session-tags":
                 result = await svc.set_tags(identity, sid, (await body(request)).get("tags"))
@@ -448,7 +448,7 @@ def create_app(service=None, token=None):
                 result = {"id": skill_id, "content": (SKILLS_ROOT / skill_id / "SKILL.md").read_text(encoding="utf-8")}
             elif endpoint == "tools":
                 from .gateway import tool_catalog
-                result = {"tools": tool_catalog(), "generic_operations": ["api", "kubectl", "istioctl", "diagnostic", "pod_exec", "mysql", "redis", "elasticsearch"]}
+                result = {"tools": tool_catalog(), "generic_operations": ["api", "kubectl", "istioctl", "diagnostic", "script", "pod_exec", "mysql", "redis", "elasticsearch"]}
             elif endpoint == "tools-execute":
                 data = await body(request)
                 result = await svc.mcp_call(identity, data.get("operation"), data.get("arguments", {}), normalize_scope(data.get("scope")), data.get("source", "auto"))

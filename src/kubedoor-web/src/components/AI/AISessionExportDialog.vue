@@ -172,7 +172,7 @@ function copyPrompt() {
       <el-form-item label="格式">
         <el-radio-group v-model="format">
           <el-radio value="md">Markdown（推荐）</el-radio>
-          <el-radio value="json" disabled>JSON（暂未开放）</el-radio>
+          <el-radio value="json">JSON</el-radio>
         </el-radio-group>
       </el-form-item>
       <el-form-item label="范围">
@@ -199,13 +199,15 @@ function copyPrompt() {
           <el-checkbox value="prompt">系统提示词</el-checkbox>
           <el-checkbox value="skills">Skills</el-checkbox>
           <el-checkbox value="catalog">工具目录</el-checkbox>
+          <el-checkbox value="reasoning">模型思考</el-checkbox>
         </el-checkbox-group>
       </el-form-item>
     </el-form>
     <p class="export-hint">
       单个工具结果最多保留
-      64KB（保留头尾并标记截断）。系统提示词、Skills、工具目录会导出当时的版本，编码
-      Agent 可以据此对照修改。下载的文件直接交给编码 Agent 分析即可。
+      64KB（保留头尾并标记截断）。系统提示词、Skills、工具目录和模型思考会导出当时的版本，编码
+      Agent 可以据此对照修改。Markdown 适合直接阅读，JSON 适合程序处理、diff
+      或入库；两种格式都可以直接交给编码 Agent 分析。
     </p>
     <template #footer>
       <el-button

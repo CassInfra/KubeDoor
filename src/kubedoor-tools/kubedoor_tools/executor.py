@@ -13,8 +13,10 @@ import shutil
 import signal
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,6 +93,160 @@ def _workspace_files(arguments: dict) -> dict[str, str]:
     if stdin is not None and (not isinstance(stdin, str) or len(stdin.encode()) > 10 * 1024 * 1024):
         raise ToolError("INVALID_ARGUMENT", "stdin must be text of at most 10 MiB")
     return dict(files)
+
+
+# script 操作:在 KubeDoor 自己的容器里跑 Python / Bash,文件放在会话级工作区(不碰 K8s)
+SCRIPT_LANGUAGES = frozenset({"python", "bash"})
+SCRIPT_MAX_CODE = 65536
+SCRIPT_DEFAULT_TIMEOUT = 120
+SCRIPT_MAX_TIMEOUT = 600
+SCRIPT_DEFAULT_OUTPUT = 256 * 1024
+SCRIPT_MIN_OUTPUT = 1024
+SCRIPT_MAX_OUTPUT = 4 * 1024 * 1024
+SCRIPT_MAX_FILTER = 2048
+SCRIPT_WORKSPACE_TTL = 24 * 3600
+SCRIPT_WORKSPACE_ENV = "AI_WORKSPACE_DIR"
+SCRIPT_WORKSPACE_ROOT = "/data/ai-workspace"
+SCRIPT_WORKSPACE_FALLBACK = "kubedoor-workspace"
+
+
+def _number(arguments: dict, key: str, default, low: float, high: float) -> float:
+    value = arguments.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise ToolError("INVALID_ARGUMENT", f"{key} must be a number")
+    value = float(value)
+    if not low <= value <= high:
+        raise ToolError("INVALID_ARGUMENT", f"{key} must be between {low:g} and {high:g}")
+    return value
+
+
+def _validate_output_options(arguments: dict) -> tuple[str | None, str | None]:
+    """filter(jq 表达式)和 save_as(工作区文件名)是 diagnostic / script 共用的可选参数。"""
+    script_filter = arguments.get("filter")
+    if script_filter is not None and (not isinstance(script_filter, str) or not script_filter.strip()
+                                      or len(script_filter) > SCRIPT_MAX_FILTER or "\x00" in script_filter
+                                      or script_filter.startswith("-")):
+        raise ToolError("INVALID_ARGUMENT", f"filter must be a jq expression of at most {SCRIPT_MAX_FILTER} characters")
+    save_as = arguments.get("save_as")
+    if save_as is not None:
+        save_as = _basename(save_as)
+    return script_filter, save_as
+
+
+def validate_script(arguments: dict) -> dict:
+    """Validate a script tool call and return its normalized execution spec.
+
+    kubedoor-ai 在建立审批动作前用它提前校验参数；真正执行时 executor 还会再校验一次。
+    """
+    if not isinstance(arguments, dict):
+        raise ToolError("INVALID_ARGUMENT", "arguments must be an object")
+    language = arguments.get("language")
+    if language not in SCRIPT_LANGUAGES:
+        raise ToolError("INVALID_ARGUMENT", "language must be python or bash")
+    code = arguments.get("code")
+    if not isinstance(code, str) or not 1 <= len(code) <= SCRIPT_MAX_CODE or "\x00" in code:
+        raise ToolError("INVALID_ARGUMENT", f"code must be 1..{SCRIPT_MAX_CODE} characters of text")
+    files = _workspace_files(arguments)
+    script_filter, save_as = _validate_output_options(arguments)
+    return {"language": language, "code": code, "files": files, "stdin": arguments.get("stdin"),
+            "timeout": _number(arguments, "timeout", SCRIPT_DEFAULT_TIMEOUT, 1, SCRIPT_MAX_TIMEOUT),
+            "output_limit": int(_number(arguments, "output_limit", SCRIPT_DEFAULT_OUTPUT, SCRIPT_MIN_OUTPUT, SCRIPT_MAX_OUTPUT)),
+            "filter": script_filter, "save_as": save_as}
+
+
+def _script_timeout(arguments: dict) -> float:
+    """execute() 放宽外层等待用：参数不合法时按默认值，真正执行时 validate_script 会报错"""
+    value = arguments.get("timeout", SCRIPT_DEFAULT_TIMEOUT) if isinstance(arguments, dict) else SCRIPT_DEFAULT_TIMEOUT
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float(SCRIPT_DEFAULT_TIMEOUT)
+    return min(max(float(value), 1.0), float(SCRIPT_MAX_TIMEOUT))
+
+
+def _usable_directory(path: Path, create: bool) -> bool:
+    try:
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            return False
+        fd, probe = tempfile.mkstemp(prefix=".kubedoor-probe-", dir=path)
+        os.close(fd)
+        os.unlink(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _workspace_root() -> Path:
+    """会话工作区根目录：AI_WORKSPACE_DIR → /data/ai-workspace（要已存在）→ 临时目录/kubedoor-workspace"""
+    configured = os.environ.get(SCRIPT_WORKSPACE_ENV, "").strip()
+    if configured and _usable_directory(Path(configured), True):
+        return Path(configured)
+    if not configured and _usable_directory(Path(SCRIPT_WORKSPACE_ROOT), False):
+        return Path(SCRIPT_WORKSPACE_ROOT)
+    fallback = Path(tempfile.gettempdir()) / SCRIPT_WORKSPACE_FALLBACK
+    if _usable_directory(fallback, True):
+        return fallback
+    raise ToolError("WORKSPACE_UNAVAILABLE", "会话工作区目录不可写（AI_WORKSPACE_DIR、/data/ai-workspace 和临时目录都不行）")
+
+
+def _cleanup_workspaces(root: Path) -> None:
+    """删除 24 小时没改过的会话目录；删不掉的下次再删"""
+    cutoff = time.time() - SCRIPT_WORKSPACE_TTL
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _session_workspace(session_id: str) -> Path:
+    """<root>/<session_id>/：目录 0700；只允许 basename，不能越出根目录。
+
+    先清理再建目录：否则一个 25 小时没动静的会话刚建好目录，就会被同一次调用的清理按 mtime 删掉。
+    """
+    root = _workspace_root()
+    _cleanup_workspaces(root)
+    directory = root / _basename(str(session_id or ""))
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            directory.chmod(0o700)
+        os.utime(directory, None)   # 标记本次使用，下次清理不会把它当成过期目录
+    except OSError:
+        raise ToolError("WORKSPACE_UNAVAILABLE", "会话工作区不可写") from None
+    return directory
+
+
+def _write_workspace_file(directory: Path, name: str, content: str | bytes, *, reserved: bool = False) -> int:
+    target = directory / (name if reserved else _basename(name))
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    try:
+        target.write_bytes(data)
+        if os.name != "nt":
+            target.chmod(0o600)
+    except OSError:
+        raise ToolError("WORKSPACE_UNAVAILABLE", f"无法写入工作区文件 {name}") from None
+    return len(data)
+
+
+def _workspace_listing(directory: Path) -> list[str]:
+    try:
+        return sorted(item.name for item in directory.iterdir()
+                      if item.is_file() and not item.name.startswith(".kubedoor-"))
+    except OSError:
+        return []
+
+
+def _discard_file(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 # Additional diagnostic programs only accept the options listed below, parsed
@@ -393,6 +549,7 @@ def validate_diagnostic(arguments: dict) -> tuple[str, list[str]]:
     kubedoor-ai 在建立审批动作前用它提前校验 tccli 参数；真正执行时 executor 还会再校验一次。
     """
     program, argv, _files = _validate_cli("diagnostic", arguments)
+    _validate_output_options(arguments)
     return str(program), list(argv)
 
 
@@ -691,7 +848,8 @@ class KubernetesExecutor:
             if metadata.get("resourceVersion") != expected.get("resourceVersion") or metadata.get("uid") != expected.get("uid"):
                 raise ToolError("CONFLICT", "Resource changed after approval was prepared; prepare a new operation")
 
-    async def execute(self, operation: str, arguments: dict, call_id: str = "", timeout: float = 120) -> dict:
+    async def execute(self, operation: str, arguments: dict, call_id: str = "", timeout: float = 120,
+                      session_id: str = "") -> dict:
         if not isinstance(arguments, dict):
             return self._result(False, error={"code": "INVALID_ARGUMENT", "message": "arguments must be an object"})
         if self._closed:
@@ -701,11 +859,17 @@ class KubernetesExecutor:
         run = _Run()
         if call_id:
             self._runs[call_id] = run
+        if operation == "script":
+            # 脚本自己的 timeout 可以到 600 秒,外层等待按它放宽
+            timeout = max(float(timeout), _script_timeout(arguments) + 10)
 
         async def perform():
             if operation in DATA_OPERATIONS:
                 # 数据库 / Redis / ES 查询不碰 Kubernetes,不检查 K8s 前置条件
                 return await self._data(operation, arguments, timeout)
+            if operation == "script":
+                # 脚本在本地执行,不碰 Kubernetes,也不检查 K8s 前置条件
+                return await self._script(arguments, run, timeout, session_id)
             await self._check_preconditions(arguments, run, timeout)
             if run.cancelled:
                 raise ToolError("CANCELLED", "Operation cancelled")
@@ -714,7 +878,7 @@ class KubernetesExecutor:
                 # A full resource list can be tens of MiB: redact it off the event loop.
                 return await asyncio.to_thread(self._result, True, data)
             if operation in {"kubectl", "istioctl", "diagnostic"}:
-                return await self._cli(operation, arguments, run, timeout)
+                return await self._cli(operation, arguments, run, timeout, session_id)
             if operation == "pod_exec":
                 return await self._pod_exec(arguments, run, timeout)
             raise ToolError("UNSUPPORTED_OPERATION", "Unsupported operation")
@@ -757,7 +921,7 @@ class KubernetesExecutor:
         return self._result(result.get("success") is True, result.get("data"), error=result.get("error"),
                             source=operation, truncated=bool(result.get("truncated")))
 
-    async def _cli(self, operation: str, arguments: dict, run: _Run, timeout: float) -> dict:
+    async def _cli(self, operation: str, arguments: dict, run: _Run, timeout: float, session_id: str = "") -> dict:
         program, argv, files = _validate_cli(operation, arguments)
         executable = shutil.which(program)
         if executable is None:
@@ -813,7 +977,7 @@ class KubernetesExecutor:
                         saved.append(chunk[:limit - size])
                     size += len(chunk)
                     truncated |= size > limit
-                return b"".join(saved).decode("utf-8", errors="replace"), truncated
+                return b"".join(saved), truncated
 
             async def feed():
                 if arguments.get("stdin") is not None:
@@ -830,8 +994,31 @@ class KubernetesExecutor:
             finally:
                 run.process = None
 
+            raw_stdout, out_truncated = stdout
+            raw_stderr, err_truncated = stderr
+            # 新增的可选参数:旧调用不传时整段跳过,行为不变。save_as 把原始 stdout 落盘(裁剪前),filter 用 jq 裁剪
+            saved = saved_bytes = None
+            workspace_dir = Path(directory)
+            if operation == "diagnostic" and arguments.get("save_as"):
+                if not session_id:
+                    # agent 端没有会话工作区：写进临时目录会在调用结束后被删掉，等于"看起来存了其实没了"
+                    raise ToolError("INVALID_ARGUMENT", "save_as 只能在 source=direct（kubedoor-ai 本地执行）时使用；agent 端没有会话工作区")
+                saved = _basename(arguments["save_as"])
+                workspace_dir = await asyncio.to_thread(_session_workspace, session_id)
+                saved_bytes = await asyncio.to_thread(_write_workspace_file, workspace_dir, saved, raw_stdout)
+            filtered, filter_error, filter_truncated = raw_stdout, None, False
+            if operation == "diagnostic" and arguments.get("filter"):
+                _validate_output_options(arguments)
+                filtered, filter_error, filter_truncated = await self._jq_filter(arguments["filter"], raw_stdout, Path(directory), limit)
+            stdout_text = filtered.decode("utf-8", errors="replace")
+            stderr_text = raw_stderr.decode("utf-8", errors="replace")
+
             def export():
-                data = {"stdout": self._cli_export(stdout[0]), "stderr": self._cli_export(stderr[0])}
+                data = {"stdout": self._cli_export(stdout_text), "stderr": self._cli_export(stderr_text)}
+                if saved:
+                    data.update(saved=saved, saved_bytes=saved_bytes, workspace=_workspace_listing(workspace_dir))
+                if filter_error:
+                    data["filter_error"] = self._export(filter_error[:500])
                 # 诊断程序的退出码是结果的一部分:nc -z 连不上是 1、rg 没匹配是 1、jq 解析失败是 2。
                 # 程序跑完就算这次探测完成,不按工具失败处理;真正的错误(找不到程序、参数不合法、超时)在别处抛出。
                 completed = exit_code == 0 or operation == "diagnostic"
@@ -839,12 +1026,140 @@ class KubernetesExecutor:
                 if operation == "diagnostic" and exit_code:
                     extra["note"] = f"{program} 退出码 {exit_code}:这是程序的结果,不是工具执行失败;结合 stdout / stderr 解读"
                 return self._result(completed, data, source=program, exit_code=exit_code,
-                                    truncated=stdout[1] or stderr[1],
-                                    error={"code": "COMMAND_FAILED", "message": _failure_message(operation, program, exit_code, stderr[0])}
+                                    truncated=out_truncated or err_truncated or filter_truncated,
+                                    error={"code": "COMMAND_FAILED", "message": _failure_message(operation, program, exit_code, stderr_text)}
                                     if exit_code and not completed else None, **extra)
 
             # Parsing and redacting megabytes of output must not block the event loop.
             return await asyncio.to_thread(export)
+
+    async def _script(self, arguments: dict, run: _Run, timeout: float, session_id: str) -> dict:
+        """本地执行 Python / Bash：会话工作区、输出裁剪、原始 stdout 落盘；不碰 Kubernetes。"""
+        spec = validate_script(arguments)
+        if not session_id:
+            raise ToolError("INVALID_ARGUMENT", "script requires a session")
+        language, limit = spec["language"], int(spec["output_limit"])
+        directory = await asyncio.to_thread(_session_workspace, session_id)
+        if language == "python":
+            executable = sys.executable or shutil.which("python3") or shutil.which("python")
+            suffix = ".py"
+        else:
+            executable = shutil.which("bash")
+            suffix = ".sh"
+        if not executable:
+            raise ToolError("PROGRAM_UNAVAILABLE", f"{language} is not installed")
+        for name, content in spec["files"].items():
+            await asyncio.to_thread(_write_workspace_file, directory, name, content)
+        script_path = directory / f".kubedoor-script-{uuid.uuid4().hex}{suffix}"
+        await asyncio.to_thread(_write_workspace_file, directory, script_path.name, spec["code"], reserved=True)
+        env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "PATHEXT", "LANG", "LC_ALL") if key in os.environ}
+        env.update({"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(directory), "PATH": env.get("PATH", os.defpath)})
+        if os.environ.get("AI_SCRIPT_TCCLI", "1").strip() != "0":
+            # 脚本继承 tccli 的凭证(等价于 shell,靠 ai.script 仅管理员 + 强制审批兜住);AI_SCRIPT_TCCLI=0 一键降级
+            env.update(TENCENTCLOUD_ENV)
+        argv = [executable, str(script_path)]
+        options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        started = time.monotonic()
+        run.process = await asyncio.create_subprocess_exec(*argv, cwd=directory, env=env,
+                                                           stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                           stderr=asyncio.subprocess.PIPE, **options)
+
+        async def consume(reader):
+            saved, size, truncated = [], 0, False
+            while chunk := await reader.read(65536):
+                if size < limit:
+                    saved.append(chunk[:limit - size])
+                size += len(chunk)
+                truncated |= size > limit
+            return b"".join(saved), truncated
+
+        async def feed():
+            if spec["stdin"] is not None:
+                run.process.stdin.write(spec["stdin"].encode())
+                await run.process.stdin.drain()
+            run.process.stdin.close()
+
+        try:
+            stdout, stderr, _ = await asyncio.wait_for(
+                asyncio.gather(consume(run.process.stdout), consume(run.process.stderr), feed()), timeout=spec["timeout"])
+            exit_code = await run.process.wait()
+        except asyncio.TimeoutError:
+            await self._terminate_process(run.process)
+            raise ToolError("TIMEOUT", f"脚本执行超过 {spec['timeout']:g} 秒被终止") from None
+        except BaseException:
+            await self._terminate_process(run.process)
+            raise
+        finally:
+            run.process = None
+            await asyncio.to_thread(_discard_file, script_path)
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        raw_stdout, out_truncated = stdout
+        raw_stderr, err_truncated = stderr
+        saved = saved_bytes = None
+        if spec["save_as"]:
+            saved = spec["save_as"]
+            saved_bytes = await asyncio.to_thread(_write_workspace_file, directory, saved, raw_stdout)
+        filtered, filter_error, filter_truncated = raw_stdout, None, False
+        if spec["filter"]:
+            filtered, filter_error, filter_truncated = await self._jq_filter(spec["filter"], raw_stdout, directory, limit)
+        truncated = out_truncated or err_truncated or filter_truncated
+        stdout_text = filtered.decode("utf-8", errors="replace")
+        stderr_text = raw_stderr.decode("utf-8", errors="replace")
+
+        def export():
+            data = {"stdout": self._cli_export(stdout_text), "stderr": self._cli_export(stderr_text),
+                    "exit_code": exit_code, "duration_ms": duration_ms, "truncated": truncated,
+                    "saved": saved, "saved_bytes": saved_bytes,
+                    "workspace": _workspace_listing(directory),
+                    "preview": self._cli_export(raw_stdout[:512].decode("utf-8", errors="replace"))}
+            if filter_error:
+                data["filter_error"] = self._export(filter_error[:500])
+            extra = {}
+            if exit_code:
+                extra["note"] = f"脚本退出码 {exit_code}:这是脚本的结果,不是工具执行失败;结合 stdout / stderr 解读"
+            return self._result(True, data, source=language, exit_code=exit_code, truncated=truncated, **extra)
+
+        return await asyncio.to_thread(export)
+
+    async def _jq_filter(self, expression: str, raw: bytes, directory: Path, limit: int) -> tuple[bytes, str | None, bool]:
+        """对内存中的 stdout 跑 jq;jq 不可用或表达式失败时返回原文 + filter_error,不中断调用"""
+        if not isinstance(expression, str) or expression.startswith("-"):
+            return raw, "filter must be a jq expression, not a jq option", False
+        executable = shutil.which("jq")
+        if executable is None:
+            return raw, "jq is not installed", False
+        env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "PATHEXT", "LANG", "LC_ALL") if key in os.environ}
+        env.update({"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(directory)})
+        options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        process = await asyncio.create_subprocess_exec(executable, expression, cwd=directory, env=env,
+                                                       stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                       stderr=asyncio.subprocess.PIPE, **options)
+
+        async def consume(reader):
+            saved, size, truncated = [], 0, False
+            while chunk := await reader.read(65536):
+                if size < limit:
+                    saved.append(chunk[:limit - size])
+                size += len(chunk)
+                truncated |= size > limit
+            return b"".join(saved), truncated
+
+        async def feed():
+            process.stdin.write(raw)
+            await process.stdin.drain()
+            process.stdin.close()
+
+        try:
+            out, err, _ = await asyncio.gather(consume(process.stdout), consume(process.stderr), feed())
+            code = await process.wait()
+        except BaseException:
+            await self._terminate_process(process)
+            raise
+        if code != 0:
+            message = err[0].decode("utf-8", errors="replace").strip()[:500]
+            return raw, message or f"jq exited with status {code}", False
+        return out[0], None, out[1]
 
     def _cli_export(self, text: str) -> str:
         """Recognize structured CLI resources before exporting their text."""
