@@ -31,6 +31,7 @@ import AISessionExportDialog from "./AISessionExportDialog.vue";
 import AIMessageFeedback from "./AIMessageFeedback.vue";
 import AISessionTags from "./AISessionTags.vue";
 import type { AITag } from "@/api/aiQuality";
+import { getUsers } from "@/api/system";
 
 const ai = useAIStoreHook();
 const mobile = useMediaQuery("(max-width: 760px)");
@@ -56,6 +57,31 @@ const readOnlyActive = ref(false);
 const readOnlySession = ref<AISession | null>(null);
 const readOnlyMessages = ref<AIMessage[]>([]);
 const readOnlyLoading = ref(false);
+// 管理员全量视图里把用户名换成姓名；tooltip 仍显示工号
+const userNames = ref<Record<string, string>>({});
+let userNamesLoaded = false;
+async function loadUserNames() {
+  if (!isAdmin.value || userNamesLoaded) return;
+  try {
+    const res = await getUsers();
+    userNames.value = Object.fromEntries(
+      (res.data || []).map(user => [
+        user.username.toLowerCase(),
+        user.display_name || user.username
+      ])
+    );
+    userNamesLoaded = true;
+  } catch {
+    // 取不到姓名时继续显示用户名
+  }
+}
+const displayName = (username?: string) =>
+  username ? userNames.value[username.toLowerCase()] || username : "";
+const userLabel = (username?: string) => {
+  if (!username) return "未知";
+  const name = displayName(username);
+  return name === username ? username : `${name}（${username}）`;
+};
 let allGeneration = 0;
 let readOnlyGeneration = 0;
 /** 别人的会话，或已被软删除的会话（含自己的）：只能查看。已删除的本人会话详情也要带 all=1 才能打开 */
@@ -137,6 +163,17 @@ const skillLabel = (name: string) =>
   ai.bootstrap?.skills.find(skill => (skill.id || skill.name) === name)?.name ||
   name;
 const role = (message: AIMessage) => aiRoleLabel(message.role);
+// 普通用户自己的会话保持「你」；管理员全量视图和只读视图显示「姓名（工号）」
+const messageRoleName = (message: AIMessage) => {
+  if (message.role !== "user") return role(message).name;
+  if (!isAdmin.value || (!readOnlyActive.value && !allSessions.value))
+    return "你";
+  return userLabel(
+    readOnlyActive.value
+      ? readOnlySession.value?.username
+      : ai.bootstrap?.username
+  );
+};
 // 上下文占用 = 最近一次请求的输入 ÷ 模型窗口；较大时提示新建会话
 const contextPercent = computed(() => {
   const share = contextShare(ai.contextUsage);
@@ -308,6 +345,7 @@ async function selectSession(session: AISession) {
  * 这样不会触发连接 run、审批、分享状态这些只属于自己的会话的写操作
  */
 async function openReadOnly(session: AISession) {
+  void loadUserNames();
   const generation = ++readOnlyGeneration;
   readOnlyActive.value = true;
   readOnlySession.value = session;
@@ -490,6 +528,7 @@ function scheduleSearch(immediate = false) {
 watch(sessionQuery, () => scheduleSearch());
 watch(allSessions, async value => {
   if (value) {
+    void loadUserNames();
     await loadAllSessions();
     if (sessionQuery.value.trim()) scheduleSearch(true);
     return;
@@ -508,6 +547,8 @@ watch(
   () => ai.bootstrap?.username,
   () => {
     allSessions.value = false;
+    userNames.value = {};
+    userNamesLoaded = false;
   }
 );
 // 页面带 ai_session 参数打开别人的会话链接等情况：store 切到了别的会话，离开只读视图
@@ -935,7 +976,7 @@ watch(
               }}</small>
               <small>
                 <template v-if="allSessions && session.username"
-                  >@{{ session.username }} ·
+                  >{{ displayName(session.username) }} ·
                 </template>
                 <template v-if="session.draft">未发送</template>
                 <template
@@ -1001,7 +1042,7 @@ watch(
           >
             <template #title>
               只读：这是用户
-              {{ readOnlySession?.username || "未知" }} 的会话<template
+              {{ userLabel(readOnlySession?.username) }} 的会话<template
                 v-if="readOnlySession?.deleted_at"
                 >，该会话已被用户删除</template
               >。可以查看消息、展开工具调用、导出复盘包；不能发送、审批、分享或修改。
@@ -1100,7 +1141,7 @@ watch(
                   ><span class="role-icon" aria-hidden="true">{{
                     role(message).icon
                   }}</span
-                  >{{ role(message).name }}</span
+                  >{{ messageRoleName(message) }}</span
                 >
                 <el-tag v-if="message.scope?.env" size="small" effect="plain">{{
                   message.scope.env

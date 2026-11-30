@@ -218,6 +218,15 @@ def _first(mapping: Any, *keys: str, default: Any = None) -> Any:
     return default
 
 
+def _user_text(session: dict) -> str:
+    """姓名（工号）；没有姓名时只显示工号。"""
+    name = session.get("display_name")
+    username = session.get("username")
+    if name and name != username:
+        return f"{name}（{username}）"
+    return username or "—"
+
+
 def _display(value: Any) -> str:
     if value is None or value == "":
         return "—"
@@ -678,7 +687,7 @@ def build_session_markdown(
     lines.extend(["## 1. 会话概览", ""])
     lines.extend([
         f"- 标题：{_md_escape(_display(session.get('title')))}",
-        f"- 用户名：{_display(session.get('username'))}",
+        f"- 用户：{_md_escape(_user_text(session))}",
         f"- 渠道：{_display(session.get('channel'))}",
         f"- 创建时间：{_format_time(session.get('created_at'))}",
         f"- 更新时间：{_format_time(session.get('updated_at'))}",
@@ -827,7 +836,7 @@ def build_index_markdown(sessions: list[dict], lints: Any = None) -> str:
         "> 注意：包含工具输出，可能含敏感信息（已脱敏），请妥善保管。",
         "",
         "## 会话索引", "",
-        "| 会话 | 标题 | 用户 | 时间 | 状态 | 集群 | 标签 | 评分 | 轮数 | 工具调用 | token | prompt_hash | Linter 问题数 |",
+        "| 会话 | 标题 | 用户（姓名/工号） | 时间 | 状态 | 集群 | 标签 | 评分 | 轮数 | 工具调用 | token | prompt_hash | Linter 问题数 |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for session in sessions:
@@ -842,7 +851,7 @@ def build_index_markdown(sessions: list[dict], lints: Any = None) -> str:
         deleted = "已删除" if session.get("deleted_at") or session.get("deleted") is True else "正常"
         cluster = session.get("cluster") or _scope_value(session.get("scope"), "env")
         lines.append(
-            f"| {_md_escape(session_id or '—')} | {title} | {_md_escape(_display(session.get('username')))} | "
+            f"| {_md_escape(session_id or '—')} | {title} | {_md_escape(_user_text(session))} | "
             f"{_md_escape(_format_time(session.get('updated_at') or session.get('created_at')))} | "
             f"{deleted} | {_md_escape(_display(cluster))} | "
             f"{_md_escape(', '.join(tags) if tags else '—')} | {_rating(session.get('rating'))} | "

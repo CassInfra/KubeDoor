@@ -29,6 +29,7 @@ USERS = {
                          clusters=MappingProxyType({"prod": "rw", "staging": "read"})),
     "boss": Principal("boss", "cluster_admin", user_id=4, via="internal",
                       clusters=MappingProxyType({"staging": "read"})),
+    "admin": Principal("admin", "admin", user_id=5, via="internal"),
 }
 
 
@@ -109,6 +110,28 @@ async def test_internal_routes_require_service_token_and_user_identity(monkeypat
         assert identity_body["username"] == "limited"
         assert identity_body["permission"] == "none"
         assert identity_body["clusters"] == {"prod": "rw", "staging": "read"}
+
+
+@pytest.mark.asyncio
+async def test_internal_user_names_returns_display_names(monkeypatch):
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-test-token")
+
+    async def fake_pg_fetch(sql, *args):
+        assert "lower(username) = ANY" in sql
+        return [{"username": "viewer", "display_name": "张三"}]
+
+    monkeypatch.setattr(ai_api.db, "pg_fetch", fake_pg_fetch)
+    app = internal_app(monkeypatch, {}, fake_utils())
+    admin_headers = {"X-Kubedoor-Token": "secret-test-token", "X-User-Name": "admin", "X-User-Permission": "admin"}
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get("/api/ai/internal/user-names", params={"usernames": "viewer,reader"}, headers=admin_headers)
+        assert response.status == 200
+        assert (await response.json())["data"] == {"viewer": "张三"}
+        # 普通用户只能查自己的姓名
+        own = await client.get("/api/ai/internal/user-names", params={"usernames": "viewer,reader"}, headers={
+            "X-Kubedoor-Token": "secret-test-token", "X-User-Name": "viewer", "X-User-Permission": "read"})
+        assert own.status == 200
+        assert (await own.json())["data"] == {"viewer": "张三"}
 
 
 @pytest.mark.asyncio

@@ -155,7 +155,7 @@ def test_session_markdown_has_all_required_sections_in_order():
     assert "会话标题：登录认证失败" in markdown
     assert "注意：包含工具输出，可能含敏感信息（已脱敏），请妥善保管。" in markdown
     assert ANALYSIS_TASK in markdown
-    assert "- 用户名：viewer" in markdown
+    assert "- 用户：viewer" in markdown
     assert "- 渠道：web" in markdown
     assert "- 轮数：2" in markdown
     assert "- 工具调用数：3" in markdown
@@ -363,6 +363,14 @@ def test_build_zip_empty_and_invalid_content():
 # ---------------------------------------------------------------------------
 # Index
 # ---------------------------------------------------------------------------
+
+
+def test_session_and_index_show_display_name_with_username():
+    row = {**session(), "display_name": "张三"}
+    markdown = build_session_markdown(row, messages(), runs())
+    assert "- 用户：张三（viewer）" in markdown
+    index = build_index_markdown([{**row, "id": "s1"}])
+    assert "张三（viewer）" in index
 
 
 def test_index_table_and_aggregate_counts():

@@ -23,6 +23,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 import aiohttp
 from aiohttp import web
 
+import db
+
 from auth import audit, permissions
 from auth.context import client_ip
 from func_manager.deployment_control import deployment_control as control_status, valid_target
@@ -180,6 +182,23 @@ def register_routes(app, clients, utils):
             "clusters": dict(principal.clusters),
             "default_permission": principal.default_permission,
         })
+
+    async def user_names(request):
+        """AI 导出复盘包时把用户名换成姓名；普通用户只能查自己，管理员可以查全部。"""
+        principal = authorize(request)
+        raw = request.query.get("usernames", "")
+        usernames = [item.strip() for item in raw.split(",") if item.strip()]
+        if len(usernames) > 100:
+            raise web.HTTPBadRequest(text="一次最多查询 100 个用户名")
+        if not principal.is_admin:
+            usernames = [name for name in usernames if name.lower() == principal.username.lower()]
+        if not usernames:
+            return web.json_response({"success": True, "data": {}})
+        rows = await db.pg_fetch(
+            "SELECT username, display_name FROM auth_users WHERE lower(username) = ANY($1::text[])",
+            [name.lower() for name in usernames])
+        return web.json_response({"success": True, "data": {
+            row["username"]: row["display_name"] or row["username"] for row in rows}})
 
     async def audit_event(request):
         # AI 服务里的操作审计(目前是网页 AI 助手的会话分享开关):用户取自内部令牌 + X-User-Name,动作只认白名单。
@@ -341,6 +360,7 @@ def register_routes(app, clients, utils):
 
     app.router.add_get("/api/ai/internal/bootstrap", bootstrap)
     app.router.add_get("/api/ai/internal/identity", identity)
+    app.router.add_get("/api/ai/internal/user-names", user_names)
     app.router.add_post("/api/ai/internal/audit", audit_event)
     app.router.add_get("/api/ai/internal/permission-policy", permission_policy)
     app.router.add_post("/api/ai/internal/agent-execute", execute)

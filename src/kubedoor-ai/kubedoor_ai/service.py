@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from contextlib import AsyncExitStack
 from secrets import token_urlsafe
@@ -184,6 +185,9 @@ class Service:
     def __init__(self, store, gateway, runtime, stack=None):
         self.store, self.gateway, self.runtime, self.stack = store, gateway, runtime, stack
         self.tasks = []   # 后台任务（源码缓存的定时清理），close 时取消
+        # 用户名 → 姓名的缓存（导出复盘包用；master 不可用时回退用户名）
+        self._user_names_cache = {}
+        self._user_names_at = 0.0
         self.memory_library = MemoryLibrary(store, model_factory=lambda provider: self.runtime.model_factory(provider),
                                             provider_parser=self.provider)
 
@@ -847,12 +851,34 @@ class Service:
             "DELETE FROM kubedoor_ai_feedback WHERE message_id=$1::uuid AND username=$2", mid, identity.username)
         return {"success": True}
 
+    async def user_names(self, identity, usernames):
+        """把用户名换成姓名（导出复盘包用）；master 不可用或旧版本时回退用户名。"""
+        names = sorted({name for name in usernames if isinstance(name, str) and name})
+        if not names:
+            return {}
+        now = time.monotonic()
+        if now - self._user_names_at < 300 and all(name.lower() in self._user_names_cache for name in names):
+            return {name: self._user_names_cache[name.lower()] for name in names}
+        try:
+            result = await self.gateway.master(
+                identity, "GET", "/api/ai/internal/user-names",
+                params={"usernames": ",".join(names)}, allow_failure=True)
+        except Exception:
+            result = None
+        data = result.get("data") if isinstance(result, dict) else None
+        if isinstance(data, dict):
+            self._user_names_cache.update({str(key).lower(): str(value) for key, value in data.items()})
+            self._user_names_at = now
+        return {name: self._user_names_cache.get(name.lower(), name) for name in names}
+
     async def export_session(self, identity, sid, options=None):
         """单会话复盘包：会话 + 工具输出 + 当时的提示词/Skills/工具目录 + Linter。本人或管理员可用。"""
         from .exporter import build_session_markdown
         from .linter import lint_session
         admin = bool(identity.is_admin)
         session = await self.store.session(sid, identity, include_deleted=admin, admin=admin)
+        names = await self.user_names(identity, [session.get("username")])
+        session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
         messages = await self.store.fetch(
             "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
             "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid)
@@ -906,8 +932,10 @@ class Service:
             rows = rows[:20]
         if not rows:
             raise AIError("没有可导出的会话", 404, "not_found")
+        names = await self.user_names(identity, [row.get("username") for row in rows])
         files, index_rows, lints_by_session = {}, [], {}
         for session in rows:
+            session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
             messages = await self.store.fetch(
                 "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
                 "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", session["id"])

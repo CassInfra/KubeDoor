@@ -1,4 +1,6 @@
 """AI 自进化：复盘包导出、Linter 接入、管理员彻底删除的权限边界。"""
+import io
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -55,8 +57,9 @@ class FakePool:
         return None
 
 
-def service():
-    return Service(Store(FakePool()), SimpleNamespace(master=AsyncMock()), None)
+def service(user_names=None):
+    gateway = SimpleNamespace(master=AsyncMock(return_value={"success": True, "data": user_names or {}}))
+    return Service(Store(FakePool()), gateway, None)
 
 
 @pytest.mark.asyncio
@@ -79,6 +82,17 @@ async def test_export_sessions_builds_a_zip():
         Identity("admin", "admin"), {"session_ids": ["s-1"]})
     assert exported["filename"].endswith(".zip")
     assert exported["content"][:2] == b"PK"
+
+
+@pytest.mark.asyncio
+async def test_export_includes_display_name():
+    exported = await service({"viewer": "张三"}).export_session(
+        Identity("viewer", "read"), "s-1", {"range": "all"})
+    assert "张三（viewer）" in exported["content"]
+    bulk = await service({"viewer": "张三"}).export_sessions(
+        Identity("admin", "admin"), {"session_ids": ["s-1"]})
+    with zipfile.ZipFile(io.BytesIO(bulk["content"])) as archive:
+        assert "张三（viewer）" in archive.read("index.md").decode("utf-8")
 
 
 @pytest.mark.asyncio
