@@ -869,12 +869,8 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     if (cached) cached.data.title = title.trim();
   }
 
-  async function deleteSession(id: string) {
-    if (busy.value) return;
-    const username = owner;
-    if (!sessions.value.find(item => item.id === id)?.draft)
-      await aiApi.deleteSession(id);
-    if (username !== owner) return;
+  /** 接口成功后把会话从本地清掉；删的是当前会话就切到列表里的下一个 */
+  async function forgetSession(id: string) {
     listGeneration++;
     sessionCache.delete(id);
     draftScopes.delete(id);
@@ -890,6 +886,24 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       activeRun.value = null;
       if (sessions.value.length) await selectSession(sessions.value[0].id);
     }
+  }
+
+  async function deleteSession(id: string) {
+    if (busy.value) return;
+    const username = owner;
+    if (!sessions.value.find(item => item.id === id)?.draft)
+      await aiApi.deleteSession(id);
+    if (username !== owner) return;
+    await forgetSession(id);
+  }
+
+  /** 管理员在全量视图里彻底删除（包括自己的会话）：真实删除，本地状态同样清掉 */
+  async function purgeSession(id: string) {
+    if (busy.value) return;
+    const username = owner;
+    await aiApi.purgeSession(id);
+    if (username !== owner) return;
+    await forgetSession(id);
   }
 
   function changeScope(value: AIScope) {
@@ -1212,7 +1226,12 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
         const currentSession = sessionId.value;
         const username = owner;
         const revision = shareRevision;
-        const data = await aiApi.session(currentSession, undefined, false, true);
+        const data = await aiApi.session(
+          currentSession,
+          undefined,
+          false,
+          true
+        );
         if (
           generation !== streamGeneration ||
           username !== owner ||
@@ -1532,6 +1551,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     createSession,
     renameSession,
     deleteSession,
+    purgeSession,
     shareCode,
     sharing,
     setShare,

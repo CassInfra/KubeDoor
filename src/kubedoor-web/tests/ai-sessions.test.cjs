@@ -57,7 +57,7 @@ const history = id => ({
   ]
 });
 
-async function harness(t) {
+async function harness(t, seed = {}) {
   const oldWindow = global.window,
     oldStorage = global.localStorage;
   global.window = { setTimeout, clearTimeout };
@@ -69,7 +69,7 @@ async function harness(t) {
   };
   const state = {
     username: "alice",
-    details: new Map(),
+    details: new Map(Object.entries(seed.details || {})),
     delayed: new Map(),
     list: null,
     create: null,
@@ -83,7 +83,8 @@ async function harness(t) {
     summary: [],
     decision: [],
     rename: [],
-    delete: []
+    delete: [],
+    purge: []
   };
   const streams = [];
   let count = 0;
@@ -150,6 +151,10 @@ async function harness(t) {
     deleteSession: async id => {
       calls.delete.push(id);
       state.details.delete(id);
+    },
+    purgeSession: async id => {
+      calls.purge.push(id);
+      state.details.delete(id);
     }
   };
   const pinia = createPinia();
@@ -203,6 +208,22 @@ test("new chat becomes an editable memory draft immediately, without any HTTP re
   assert.equal(h.ai.sessionId, draft.id);
   assert.equal(h.ai.sessions.filter(item => item.draft).length, 1);
   assert.equal(h.storage.size, 1); // Only username-specific model settings.
+});
+
+test("purgeSession 彻底删除当前会话后清空本地记录并切到下一个会话", async t => {
+  const h = await harness(t, {
+    details: { first: history("first"), second: history("second") }
+  });
+  assert.equal(h.ai.sessionId, "first");
+  await h.ai.purgeSession("first");
+  assert.deepEqual(h.calls.purge, ["first"]);
+  assert.deepEqual(h.calls.delete, []);
+  assert.deepEqual(
+    h.ai.sessions.map(item => item.id),
+    ["second"]
+  );
+  assert.equal(h.ai.sessionId, "second");
+  assert.equal(h.ai.messages[0].content, "second history");
 });
 
 test("draft rename, list refresh, scope recovery and deletion stay in memory", async t => {

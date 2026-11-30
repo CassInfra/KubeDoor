@@ -51,6 +51,8 @@ const expandedToolGroups = ref(new Set<string>());
 // 全量列表和只读详情放在组件里，不经过 store：store 的会话操作（发送、分享、审批、删除）都只针对自己的会话
 const isAdmin = computed(() => ai.bootstrap?.is_admin === true);
 const allSessions = ref(false);
+/** 管理员在全量视图里的删除都是彻底删除（包括自己的会话）；没勾选时和普通用户一样软删除 */
+const purgeTarget = computed(() => isAdmin.value && allSessions.value);
 const allList = ref<AISession[]>([]);
 const allLoading = ref(false);
 const readOnlyActive = ref(false);
@@ -418,27 +420,26 @@ async function rename() {
   });
 }
 /**
- * 删除自己的会话：软删除。只从自己的列表隐藏、分享链接失效，管理员在全量视图里仍能看到（带「已删除」）
+ * 删除当前会话：普通用户和管理员未开全量视图时软删除；管理员在「查看所有用户的会话」下
+ * 删除（包括自己的会话）走 purge，彻底删除。
  */
 async function remove() {
   const session = selectedSession.value;
   if (!session || readOnlyLoading.value) return;
-  if (readOnlyActive.value) {
-    if (isAdmin.value) await purge(session);
+  if (purgeTarget.value) {
+    await purge(session);
     return;
   }
   await action(async () => {
-    await ElMessageBox.confirm(
-      `删除会话“${session.title}”？只会从你的列表隐藏，分享链接会失效，管理员仍可看到。`,
-      "删除会话",
-      { type: "warning", confirmButtonText: "删除" }
-    );
+    await ElMessageBox.confirm(`删除会话“${session.title}”？`, "删除会话", {
+      type: "warning",
+      confirmButtonText: "删除"
+    });
     await ai.deleteSession(session.id);
-    if (allSessions.value) await loadAllSessions();
   });
 }
 /**
- * 系统管理员在全量视图里删除：彻底删除，二次确认（第二层要输入会话标题）。
+ * 系统管理员在全量视图里删除（包括自己的会话）：彻底删除，二次确认（第二层要输入会话标题）。
  * 会话、消息、工具调用记录、运行记录都会从数据库删除，不可恢复
  */
 async function purge(session: AISession) {
@@ -450,7 +451,7 @@ async function purge(session: AISession) {
     );
     const title = (session.title || "新会话").trim();
     await ElMessageBox.prompt(
-      `这是真实删除：会话、消息、工具调用记录、运行记录都会从数据库删除，且不可恢复；普通用户的删除只是隐藏。请输入会话标题「${title}」确认。`,
+      `这是真实删除：会话、消息、工具调用记录、运行记录都会从数据库删除，且不可恢复。请输入会话标题「${title}」确认。`,
       "二次确认：不可恢复",
       {
         type: "warning",
@@ -461,17 +462,13 @@ async function purge(session: AISession) {
           (value || "").trim() === title || "输入的会话标题不一致，不会删除"
       }
     );
-    await aiApi.purgeSession(session.id);
+    await ai.purgeSession(session.id);
     allList.value = allList.value.filter(item => item.id !== session.id);
     if (searchResults.value)
       searchResults.value = searchResults.value.filter(
         item => item.id !== session.id
       );
-    if (ai.sessions.some(item => item.id === session.id))
-      ai.sessions = ai.sessions.filter(item => item.id !== session.id);
     if (readOnlySession.value?.id === session.id) closeReadOnly();
-    if (!ai.sessionId && ai.sessions.length && !ai.busy)
-      await ai.selectSession(ai.sessions[0].id).catch(() => undefined);
     ElMessage.success("会话已彻底删除。");
   });
 }
@@ -789,7 +786,7 @@ const canRename = computed(
     !ai.busy &&
     !operating.value
 );
-// 只读视图里只有系统管理员能删（彻底删除）；自己的会话软删除
+// 删除按钮：普通视图软删除；管理员全量视图里（自己的会话或只读的他人会话）彻底删除
 const canDelete = computed(
   () =>
     !!selectedSession.value &&
@@ -799,7 +796,6 @@ const canDelete = computed(
     !readOnlyLoading.value &&
     (!readOnlyActive.value || isAdmin.value)
 );
-const purgeTarget = computed(() => readOnlyActive.value && isAdmin.value);
 // 对话滚动跟着当前视图的消息走（只读会话用组件里的消息）
 watch(
   () => [
@@ -936,7 +932,7 @@ watch(
             v-model="allSessions"
             class="all-sessions"
             size="small"
-            title="系统管理员：列表显示所有用户的会话（含已删除的）。他人的会话只能查看和导出复盘包；删除是彻底删除，需要二次确认"
+            title="系统管理员：列表显示所有用户的会话（含已删除的）。他人的会话只能查看和导出复盘包；删除（包括自己的会话）是彻底删除，需要二次确认"
             >查看所有用户的会话</el-checkbox
           >
           <div v-loading="searching || allLoading" class="session-list">
@@ -1017,7 +1013,7 @@ watch(
               :title="
                 purgeTarget
                   ? '彻底删除：会话、消息、工具调用记录都从数据库删除，不可恢复（需要二次确认）'
-                  : '只从你的列表隐藏，分享链接失效，管理员仍可看到'
+                  : '删除当前会话'
               "
               @click="remove"
               >{{ purgeTarget ? "彻底删除" : "删除" }}</el-button
@@ -1026,7 +1022,7 @@ watch(
           <p class="sidebar-note">
             {{
               allSessions
-                ? "系统管理员视图：显示所有用户的会话（含已删除）。他人会话只能查看和导出；这里的删除是彻底删除。"
+                ? "系统管理员视图：显示所有用户的会话（含已删除）。他人会话只能查看和导出；这里删除（包括自己的会话）是彻底删除。"
                 : "历史保存在服务端，仅当前账号可见。"
             }}
           </p>
