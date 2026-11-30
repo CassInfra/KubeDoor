@@ -101,6 +101,8 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     }
   };
   const activeRun = ref<AIRun | null>(null);
+  /** 当前会话详情（含 tags / prompt_hash 等列表接口不返回的字段） */
+  const currentSession = ref<AISession | null>(null);
   /** 当前会话最近一轮的用量（会话详情和 done 事件带回），用来显示上下文占用 */
   const contextUsage = ref<AIUsage | null>(null);
   /** 页面上「问 AI」预填的问题，对话框取走后清空 */
@@ -596,6 +598,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   }
 
   function showHistory(data: AISession) {
+    currentSession.value = data;
     messages.value = data.messages || [];
     contextUsage.value = data.usage ?? null;
     const lastScope = [...messages.value]
@@ -618,6 +621,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     sessionId.value = id;
     selectedMemories.value = [];
     activeRun.value = null;
+    currentSession.value = null;
     contextUsage.value = null;
     shareCode.value = undefined;
     publicShareUrl.value = undefined;
@@ -661,7 +665,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     const controller = new AbortController();
     sessionController = controller;
     try {
-      const response = await aiApi.session(id, controller.signal);
+      const response = await aiApi.session(id, controller.signal, false, true);
       if (
         generation !== sessionGeneration ||
         username !== owner ||
@@ -671,6 +675,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       if (response.id !== id)
         throw new Error("会话返回的标识不匹配，请刷新后重试。");
       const data = normalizedSession(response);
+      currentSession.value = data;
       // 读取期间开关过分享：以开关的结果为准
       if (revision !== shareRevision && shareCode.value !== undefined)
         data.share_code = shareCode.value;
@@ -1207,7 +1212,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
         const currentSession = sessionId.value;
         const username = owner;
         const revision = shareRevision;
-        const data = await aiApi.session(currentSession);
+        const data = await aiApi.session(currentSession, undefined, false, true);
         if (
           generation !== streamGeneration ||
           username !== owner ||
@@ -1493,6 +1498,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     selectedMemories,
     summarizingMemory,
     activeRun,
+    currentSession,
     contextUsage,
     submitting,
     deciding,

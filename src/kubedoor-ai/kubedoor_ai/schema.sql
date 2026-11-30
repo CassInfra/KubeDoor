@@ -287,3 +287,47 @@ CREATE TABLE IF NOT EXISTS kubedoor_ai_im_approvals (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (bot_id, card_ref)
 );
+
+
+-- AI 自进化：会话软删除（普通用户删除只是隐藏，管理员仍可看到；管理员才能彻底删除）
+ALTER TABLE kubedoor_ai_sessions ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE kubedoor_ai_sessions ADD COLUMN IF NOT EXISTS deleted_by text;
+CREATE INDEX IF NOT EXISTS kubedoor_ai_sessions_deleted ON kubedoor_ai_sessions(deleted_at);
+
+-- AI 自进化：提示词版本（系统提示词 + 工具目录 + Skills 的快照，按 hash 去重）
+ALTER TABLE kubedoor_ai_runs ADD COLUMN IF NOT EXISTS prompt_hash text;
+CREATE INDEX IF NOT EXISTS kubedoor_ai_runs_prompt_hash ON kubedoor_ai_runs(prompt_hash);
+CREATE TABLE IF NOT EXISTS kubedoor_ai_prompt_snapshots (
+    hash text PRIMARY KEY,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    system_prompt text NOT NULL,
+    tool_catalog jsonb NOT NULL,
+    skills jsonb NOT NULL
+);
+
+-- AI 自进化：助手消息的 👍/👎 反馈（本人标注，分享页不显示）
+CREATE TABLE IF NOT EXISTS kubedoor_ai_feedback (
+    id uuid PRIMARY KEY,
+    session_id uuid NOT NULL REFERENCES kubedoor_ai_sessions(id) ON DELETE CASCADE,
+    message_id uuid NOT NULL REFERENCES kubedoor_ai_messages(id) ON DELETE CASCADE,
+    username text NOT NULL,
+    rating integer NOT NULL CHECK (rating IN (-1, 1)),
+    reason text CHECK (reason IS NULL OR reason IN
+        ('wrong_answer','wrong_tool','too_slow','not_useful','missing_tool','other')),
+    comment text CHECK (comment IS NULL OR char_length(comment) BETWEEN 1 AND 2000),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE(message_id, username)
+);
+CREATE INDEX IF NOT EXISTS kubedoor_ai_feedback_session ON kubedoor_ai_feedback(session_id);
+
+-- AI 自进化：会话故障类型标签（user 确认的进指标；model/rule 是建议）
+CREATE TABLE IF NOT EXISTS kubedoor_ai_session_tags (
+    session_id uuid NOT NULL REFERENCES kubedoor_ai_sessions(id) ON DELETE CASCADE,
+    tag text NOT NULL,
+    source text NOT NULL CHECK (source IN ('user','model','rule')),
+    confidence real CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_id, tag)
+);
+CREATE INDEX IF NOT EXISTS kubedoor_ai_session_tags_tag ON kubedoor_ai_session_tags(tag);

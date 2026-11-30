@@ -15,11 +15,12 @@ import openai
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from .domain import AIError, CredentialCipher, Provider, normalize_scope, redact, redact_tool_arguments, redact_tool_rows
+from .domain import AIError, CredentialCipher, Provider, beijing_now, normalize_scope, redact, redact_tool_arguments, redact_tool_rows
 from .gateway import Gateway, PendingAction, RunContext
 from .memories import MemoryLibrary
 from .models import without_thinking
 from .permissions import DATA_OPERATIONS
+from .prompting import build_prompt_snapshot
 from .public_share import (
     CONFIG_AAD, CloudflareShare, PublicShareConfig, build_public_snapshot, public_share_url, render_public_share,
 )
@@ -37,6 +38,25 @@ SHARED_MODEL_LIMITS = ("max_input_tokens", "max_output_tokens", "compression_rat
 # 会话分享码：token_urlsafe(16)，128 位随机数编码成 22 个字符
 SHARE_CODE = re.compile(r"[A-Za-z0-9_-]{22}")
 SHARE_NOT_FOUND = "分享链接无效或已关闭"
+# AI 自进化：故障类型标签（固定分类，避免同义词泛滥）
+SESSION_TAGS = ("dns", "network", "database", "cache", "istio", "ingress", "pod", "jvm", "config",
+                "certificate", "performance", "deployment", "log", "tracing", "other")
+# 👎 的原因
+FEEDBACK_REASONS = ("wrong_answer", "wrong_tool", "too_slow", "not_useful", "missing_tool", "other")
+# 工具 → 建议标签（只做建议，用户确认后才进指标）
+TAG_RULES = {
+    "net_resolve": {"dns"}, "net_tcp": {"network"},
+    "istio_routes": {"istio"}, "ingresses": {"ingress"}, "ingress_rules": {"ingress"},
+    "trace_services": {"tracing"}, "trace_operations": {"tracing"}, "trace_search": {"tracing"},
+    "trace_stats": {"tracing"}, "trace_get": {"tracing"}, "trace_spans": {"tracing"}, "trace_fields": {"tracing"},
+    "runtime_config": {"config"}, "mysql": {"database"}, "redis": {"cache"}, "elasticsearch": {"config"},
+    "jvm_configs": {"jvm"}, "jvm_mem": {"jvm"}, "jvm_dump": {"jvm"}, "jvm_jstack": {"jvm"}, "jvm_jfr": {"jvm"},
+    "events": {"pod"}, "event_history": {"pod"}, "pods": {"pod"}, "pod_list": {"pod"},
+    "deployment_metrics": {"performance"}, "metrics": {"performance"},
+    "log_sources": {"log"}, "log_search": {"log"}, "log_stats": {"log"}, "log_patterns": {"log"},
+    "log_context": {"log"}, "log_correlate": {"log"}, "log_query": {"log"},
+    "virtualservice": {"istio"}, "ingress": {"ingress"},
+}
 
 
 def _status_of(exc):
@@ -357,14 +377,22 @@ class Service:
         memories = await self.memory_library.resolve([] if memory_ids is None else memory_ids)
         # 用户在「MCP 管理」里启用的外部 MCP，只在网页提问里用；读的是缓存，过期的在后台刷新，不拖慢提问
         servers = await self.gateway.mcp.catalogue(identity) if origin == "chat" and channel == "web" else None
+        prompt_hash, prompt_snapshot = build_prompt_snapshot(skills, channel)
         try:
-            run = await self.store.one("INSERT INTO kubedoor_ai_runs(id,session_id,username,permission,status,scope,origin,skill_ids,idempotency_key,rewindable) VALUES($1::uuid,$2::uuid,$3,$4,'running',$5,$6,$7,$8,true) RETURNING *", str(uuid.uuid4()), session_id, identity.username, identity.permission_for(scope["env"]), scope, origin, skills, key)
+            run = await self.store.one("INSERT INTO kubedoor_ai_runs(id,session_id,username,permission,status,scope,origin,skill_ids,idempotency_key,rewindable,prompt_hash) VALUES($1::uuid,$2::uuid,$3,$4,'running',$5,$6,$7,$8,true,$9) RETURNING *", str(uuid.uuid4()), session_id, identity.username, identity.permission_for(scope["env"]), scope, origin, skills, key, prompt_hash)
         except asyncpg.UniqueViolationError:
             if key:
                 existing = await self.store.one("SELECT * FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND idempotency_key=$2", session_id, key)
                 if existing:
                     return existing, False
             raise AIError("该会话有正在运行或等待批准的任务", 409, "run_active") from None
+        try:
+            await self.store.execute(
+                "INSERT INTO kubedoor_ai_prompt_snapshots(hash,system_prompt,tool_catalog,skills) VALUES($1,$2,$3,$4) "
+                "ON CONFLICT (hash) DO NOTHING", prompt_hash, prompt_snapshot["system_prompt"],
+                prompt_snapshot["tool_catalog"], prompt_snapshot["skills"])
+        except Exception as exc:
+            LOGGER.warning("保存提示词快照失败: %s", type(exc).__name__)
         run["capabilities"] = self.capabilities(cluster)
         if memories:
             run["_memories"] = memories
@@ -372,20 +400,48 @@ class Service:
             run["_mcp"] = servers
         return run, True
 
-    async def search_sessions(self, identity, text):
-        """按标题和消息内容搜索本人的网页会话，附上最近一条命中消息的片段"""
+    async def search_sessions(self, identity, text, all=False):
+        """按标题和消息内容搜索网页会话，附上最近一条命中消息的片段；all=True 时管理员搜全部（含已删除）"""
+        if all:
+            identity.require_admin()
         pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        rows = await self.store.fetch(
-            "SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
-            "s.public_share_code IS NOT NULL AS public_shared,"
-            "(SELECT m.content FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2 "
-            "ORDER BY m.created_at DESC LIMIT 1) AS matched "
-            "FROM kubedoor_ai_sessions s WHERE s.username=$1 AND s.channel='web' AND (s.title ILIKE $2 OR EXISTS "
-            "(SELECT 1 FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2)) "
-            "ORDER BY s.updated_at DESC LIMIT 50", identity.username, pattern)
+        if all:
+            sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
+                   "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by,"
+                   "(SELECT m.content FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $1 "
+                   "ORDER BY m.created_at DESC LIMIT 1) AS matched "
+                   "FROM kubedoor_ai_sessions s WHERE s.channel='web' AND (s.title ILIKE $1 OR EXISTS "
+                   "(SELECT 1 FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $1)) "
+                   "ORDER BY s.updated_at DESC LIMIT 50")
+            params = [pattern]
+        else:
+            sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
+                   "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by,"
+                   "(SELECT m.content FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2 "
+                   "ORDER BY m.created_at DESC LIMIT 1) AS matched "
+                   "FROM kubedoor_ai_sessions s WHERE s.username=$1 AND s.channel='web' AND s.deleted_at IS NULL AND (s.title ILIKE $2 OR EXISTS "
+                   "(SELECT 1 FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2)) "
+                   "ORDER BY s.updated_at DESC LIMIT 50")
+            params = [identity.username, pattern]
+        rows = await self.store.fetch(sql, *params)
         for row in rows:
             row["snippet"] = search_snippet(row.pop("matched", None), text)
         return rows
+
+    async def list_sessions(self, identity, all=False, tag=None):
+        """会话列表；all=True 时管理员看全部用户（含已删除）"""
+        if all:
+            identity.require_admin()
+        sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
+               "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by "
+               "FROM kubedoor_ai_sessions s WHERE s.channel='web' "
+               + ("" if all else "AND s.username=$1 AND s.deleted_at IS NULL "))
+        params = [] if all else [identity.username]
+        if tag:
+            sql += f"AND EXISTS (SELECT 1 FROM kubedoor_ai_session_tags t WHERE t.session_id=s.id AND t.tag=${len(params) + 1}) "
+            params.append(tag)
+        sql += "ORDER BY s.updated_at DESC"
+        return await self.store.fetch(sql, *params)
 
     async def replaceable_turn(self, identity, sid):
         """重新生成 / 编辑后重发前的检查，返回被替换那一轮的 run id。
@@ -412,8 +468,11 @@ class Service:
             raise AIError("这一轮触发了上下文压缩，不能重新生成，请直接继续提问", 409, "turn_compacted")
         return last["run_id"]
 
-    async def session_detail(self, identity, sid):
-        session = await self.store.session(sid, identity)
+    async def session_detail(self, identity, sid, all=False, include_meta=False):
+        """会话详情。all=True 且是系统管理员时可以看任意会话（含已删除），他人/已删除的会话只读。"""
+        admin = bool(all and identity.is_admin)
+        session = await self.store.session(sid, identity, include_deleted=admin, admin=admin)
+        session["read_only"] = bool(admin and (session.get("username") != identity.username or session.get("deleted_at")))
 
         async def active_run():
             active = await self.store.one("SELECT id,status,scope,origin,event_seq FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') ORDER BY created_at DESC LIMIT 1", sid)
@@ -425,20 +484,34 @@ class Service:
         # History can load while the independent active-run/approval chain runs.
         messages_task = asyncio.create_task(self.store.fetch("SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid))
         active_task = asyncio.create_task(active_run())
-        # 最近一轮的用量：网页按「最近一次输入 ÷ 模型窗口」显示上下文占用
-        usage_task = asyncio.create_task(self.store.one("SELECT usage FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND usage IS NOT NULL ORDER BY created_at DESC LIMIT 1", sid))
+        # 最近一轮的用量、提示词版本和启用的 Skills
+        latest_task = asyncio.create_task(self.store.one("SELECT usage,prompt_hash,skill_ids FROM kubedoor_ai_runs WHERE session_id=$1::uuid ORDER BY created_at DESC LIMIT 1", sid))
         try:
-            messages, active, latest = await asyncio.gather(messages_task, active_task, usage_task)
+            messages, active, latest = await asyncio.gather(messages_task, active_task, latest_task)
         except BaseException:
-            # gather does not cancel a sibling when the other query fails.
-            # Finish cancellation so disconnected requests leave no DB work behind.
-            for task in (messages_task, active_task, usage_task):
+            for task in (messages_task, active_task, latest_task):
                 task.cancel()
-            await asyncio.gather(messages_task, active_task, usage_task, return_exceptions=True)
+            await asyncio.gather(messages_task, active_task, latest_task, return_exceptions=True)
             raise
         session["messages"] = messages
         session["active_run"] = active
         session["usage"] = (latest or {}).get("usage")
+        session["prompt_hash"] = (latest or {}).get("prompt_hash")
+        session["skill_ids"] = (latest or {}).get("skill_ids") or []
+        session["tags"] = []
+        session["tag_suggestions"] = []
+        for message in messages:
+            message["feedback"] = None
+        if include_meta:
+            session["tags"] = await self.session_tags(sid)
+            session["tag_suggestions"] = [] if session["read_only"] else await self.suggest_tags(sid)
+            if not session["read_only"]:
+                feedback = await self.store.fetch(
+                    "SELECT message_id,rating,reason,comment,updated_at FROM kubedoor_ai_feedback "
+                    "WHERE session_id=$1::uuid AND username=$2", sid, identity.username)
+                by_message = {row["message_id"]: row for row in feedback}
+                for message in messages:
+                    message["feedback"] = by_message.get(message["id"])
         return session
 
     async def audit(self, identity, action, target, detail=None):
@@ -662,6 +735,208 @@ class Service:
         except AIError:
             raise AIError("删除会话前清理公网分享失败，请先取消公网分享或稍后重试",
                           502, "public_share_cleanup_failed") from None
+
+    async def soft_delete_session(self, identity, sid):
+        """普通用户删除：只从自己的列表隐藏，分享立即失效，数据库保留；管理员全量视图仍可看到。"""
+        session = await self.store.session(sid, identity)
+        active = await self.store.one(
+            "SELECT id FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') "
+            "ORDER BY created_at DESC LIMIT 1", sid)
+        if active:
+            await self.runtime.cancel(await self.store.run(active["id"], identity), identity)
+        await self.discard_public_share(identity, sid, session)
+        row = await self.store.one(
+            "UPDATE kubedoor_ai_sessions SET deleted_at=now(),deleted_by=$2,share_code=NULL,shared_at=NULL,"
+            "public_share_code=NULL,public_shared_at=NULL,public_share_url=NULL,updated_at=now() "
+            "WHERE id=$1::uuid AND username=$2 AND deleted_at IS NULL RETURNING id,title", sid, identity.username)
+        if not row:
+            raise AIError("会话不存在", 404, "not_found")
+        await self.audit(identity, "ai.session.hide", row["title"], {"session_id": sid})
+        return {"id": sid, "deleted": True}
+
+    async def purge_session(self, identity, sid):
+        """系统管理员彻底删除：真实删除数据库行（级联消息/run/action/event）和 LangGraph thread。"""
+        identity.require_admin()
+        session = await self.store.session(sid, identity, include_deleted=True, admin=True)
+        active = await self.store.one(
+            "SELECT id FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') "
+            "ORDER BY created_at DESC LIMIT 1", sid)
+        if active:
+            run = await self.store.one("SELECT * FROM kubedoor_ai_runs WHERE id=$1::uuid", active["id"])
+            await self.runtime.cancel(run, identity)
+        await self.discard_public_share(identity, sid, session)
+        await self.store.execute("DELETE FROM kubedoor_ai_sessions WHERE id=$1::uuid", sid)
+        if hasattr(self.runtime.checkpointer, "adelete_thread"):
+            await self.runtime.checkpointer.adelete_thread(sid)
+        await self.audit(identity, "ai.session.purge", session["title"],
+                         {"session_id": sid, "username": session["username"]})
+        return {"success": True}
+
+    async def session_tags(self, sid):
+        return await self.store.fetch(
+            "SELECT tag,source,confidence,created_at FROM kubedoor_ai_session_tags "
+            "WHERE session_id=$1::uuid ORDER BY tag", sid)
+
+    async def suggest_tags(self, sid):
+        """按这次会话用过的工具给建议标签（source=rule），用户确认后才进指标。"""
+        rows = await self.store.fetch(
+            "SELECT tools FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL AND tools IS NOT NULL", sid)
+        names = set()
+        for row in rows:
+            for tool in row["tools"] or []:
+                name = tool.get("name")
+                if name:
+                    names.add(name)
+                argv = (tool.get("arguments") or {}).get("argv") or []
+                text = " ".join(map(str, argv)).lower()
+                if "virtualservice" in text:
+                    names.add("virtualservice")
+                if "ingress" in text:
+                    names.add("ingress")
+        suggested = set()
+        for name in names:
+            suggested |= TAG_RULES.get(name, set())
+        suggested &= set(SESSION_TAGS)
+        for tag in sorted(suggested):
+            await self.store.execute(
+                "INSERT INTO kubedoor_ai_session_tags(session_id,tag,source,confidence) VALUES($1::uuid,$2,'rule',0.6) "
+                "ON CONFLICT (session_id,tag) DO NOTHING", sid, tag)
+        return [row for row in await self.session_tags(sid) if row["source"] != "user"]
+
+    async def set_tags(self, identity, sid, tags):
+        await self.store.session(sid, identity)
+        if not isinstance(tags, list) or any(not isinstance(tag, str) or tag not in SESSION_TAGS for tag in tags):
+            raise AIError("tags 必须是允许的标签数组")
+        tags = list(dict.fromkeys(tags))
+        async with self.store.transaction() as tx:
+            await tx.execute("DELETE FROM kubedoor_ai_session_tags WHERE session_id=$1::uuid AND source='user'", sid)
+            for tag in tags:
+                await tx.execute(
+                    "INSERT INTO kubedoor_ai_session_tags(session_id,tag,source) VALUES($1::uuid,$2,'user') "
+                    "ON CONFLICT (session_id,tag) DO UPDATE SET source='user'", sid, tag)
+        return {"tags": await self.session_tags(sid)}
+
+    async def set_feedback(self, identity, mid, rating, reason=None, comment=None):
+        if type(rating) is not int or rating not in (1, -1):
+            raise AIError("rating 必须是 1 或 -1")
+        reason = (reason or "").strip() or None
+        comment = (comment or "").strip() or None
+        if reason is not None and reason not in FEEDBACK_REASONS:
+            raise AIError("反馈原因无效")
+        if comment is not None and len(comment) > 2000:
+            raise AIError("备注最多 2000 个字符")
+        message = await self.store.one(
+            "SELECT m.id,m.session_id,m.role,s.username FROM kubedoor_ai_messages m "
+            "JOIN kubedoor_ai_sessions s ON s.id=m.session_id WHERE m.id=$1::uuid AND s.deleted_at IS NULL", mid)
+        if not message or message["username"] != identity.username or message["role"] != "assistant":
+            raise AIError("消息不存在", 404, "not_found")
+        return await self.store.one(
+            "INSERT INTO kubedoor_ai_feedback(id,session_id,message_id,username,rating,reason,comment) "
+            "VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7) "
+            "ON CONFLICT (message_id,username) DO UPDATE SET rating=EXCLUDED.rating,reason=EXCLUDED.reason,"
+            "comment=EXCLUDED.comment,updated_at=now() RETURNING *",
+            str(uuid.uuid4()), message["session_id"], mid, identity.username, rating, reason, comment)
+
+    async def clear_feedback(self, identity, mid):
+        message = await self.store.one(
+            "SELECT m.id,m.session_id,s.username FROM kubedoor_ai_messages m "
+            "JOIN kubedoor_ai_sessions s ON s.id=m.session_id WHERE m.id=$1::uuid AND s.deleted_at IS NULL", mid)
+        if not message or message["username"] != identity.username:
+            raise AIError("消息不存在", 404, "not_found")
+        await self.store.execute(
+            "DELETE FROM kubedoor_ai_feedback WHERE message_id=$1::uuid AND username=$2", mid, identity.username)
+        return {"success": True}
+
+    async def export_session(self, identity, sid, options=None):
+        """单会话复盘包：会话 + 工具输出 + 当时的提示词/Skills/工具目录 + Linter。本人或管理员可用。"""
+        from .exporter import build_session_markdown
+        from .linter import lint_session
+        admin = bool(identity.is_admin)
+        session = await self.store.session(sid, identity, include_deleted=admin, admin=admin)
+        messages = await self.store.fetch(
+            "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
+            "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid)
+        runs = await self.store.fetch(
+            "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
+            "WHERE session_id=$1::uuid ORDER BY created_at", sid)
+        prompt_hash = next((run["prompt_hash"] for run in reversed(runs) if run.get("prompt_hash")), None)
+        snapshot = await self.store.one(
+            "SELECT system_prompt,tool_catalog,skills FROM kubedoor_ai_prompt_snapshots WHERE hash=$1", prompt_hash
+        ) if prompt_hash else None
+        opts = dict(options or {})
+        opts.setdefault("exported_at", beijing_now().isoformat())
+        if str(opts.get("range") or "all") == "recent":
+            try:
+                rounds = max(1, min(50, int(opts.get("rounds") or 5)))
+            except (TypeError, ValueError):
+                rounds = 5
+            user_indexes = [index for index, message in enumerate(messages) if message.get("role") == "user"]
+            if user_indexes:
+                messages = messages[user_indexes[-rounds] if len(user_indexes) >= rounds else 0:]
+        lints = lint_session(messages)
+        if opts.get("include"):
+            include = str(opts.get("include")).split(",")
+            opts["include"] = {key: key in include for key in ("tools", "prompt", "skills", "catalog")}
+        else:
+            opts.pop("include", None)
+        markdown = build_session_markdown(
+            redact(session), redact(messages), redact(runs),
+            prompt_snapshot=snapshot, lints=redact(lints), options=opts)
+        # Content-Disposition 头只能放 Latin-1/ASCII，文件名用 ASCII；中文标题在 Markdown 正文里
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", session.get("title") or "").strip("-")[:60] or "session"
+        await self.audit(identity, "ai.export", session["title"], {"session_id": sid, "format": "md"})
+        return {"filename": f"kubedoor-ai-{safe}-{beijing_now():%Y%m%d}.md", "content": markdown}
+
+    async def export_sessions(self, identity, body):
+        """多会话复盘包（ZIP）：索引 + 每个会话一份 Markdown + Linter。"""
+        from .exporter import build_index_markdown, build_session_markdown, build_zip
+        from .linter import lint_session
+        data = body if isinstance(body, dict) else {}
+        ids = data.get("session_ids") or []
+        filters = data.get("filters") if isinstance(data.get("filters"), dict) else {}
+        admin = bool(identity.is_admin)
+        if ids:
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 20:
+                raise AIError("一次最多导出 20 个会话")
+            rows = []
+            for sid in ids:
+                rows.append(await self.store.session(sid, identity, include_deleted=admin, admin=admin))
+        else:
+            rows = await self.list_sessions(identity, all=admin, tag=filters.get("tag") or None)
+            rows = rows[:20]
+        if not rows:
+            raise AIError("没有可导出的会话", 404, "not_found")
+        files, index_rows, lints_by_session = {}, [], {}
+        for session in rows:
+            messages = await self.store.fetch(
+                "SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages "
+                "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", session["id"])
+            runs = await self.store.fetch(
+                "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
+                "WHERE session_id=$1::uuid ORDER BY created_at", session["id"])
+            prompt_hash = next((run["prompt_hash"] for run in reversed(runs) if run.get("prompt_hash")), None)
+            snapshot = await self.store.one(
+                "SELECT system_prompt,tool_catalog,skills FROM kubedoor_ai_prompt_snapshots WHERE hash=$1",
+                prompt_hash) if prompt_hash else None
+            lints = lint_session(messages)
+            lints_by_session[session["id"]] = lints
+            files[f"sessions/{session['id']}.md"] = build_session_markdown(
+                redact(session), redact(messages), redact(runs), prompt_snapshot=snapshot,
+                lints=redact(lints), options={"include": {"tools": True, "prompt": True, "skills": True, "catalog": True}})
+            latest_scope = next((run.get("scope") or {} for run in reversed(runs) if run.get("scope")), {})
+            index_rows.append({**session, "cluster": latest_scope.get("env"),
+                               "tags": await self.session_tags(session["id"]),
+                               "turns": sum(1 for message in messages if message["role"] == "user"),
+                               "tool_calls": sum(len(message.get("tools") or []) for message in messages),
+                               "prompt_hash": prompt_hash})
+        files["index.md"] = build_index_markdown(index_rows, lints_by_session)
+        files["README.md"] = (
+            "# KubeDoor AI 多会话复盘包\n\n"
+            "先读 `index.md` 看会话清单和聚合问题，再按需打开 `sessions/<id>.md`。"
+            "每个会话文件的第 0 节是给编码 Agent 的分析任务说明。\n")
+        content = build_zip(files)
+        await self.audit(identity, "ai.export_bulk", f"{len(rows)} 个会话", {"count": len(rows)})
+        return {"filename": f"kubedoor-ai-sessions-{beijing_now():%Y%m%d}.zip", "content": content}
 
     async def decision(self, identity, rid, body):
         run = await self.store.run(rid, identity)

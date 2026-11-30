@@ -69,9 +69,18 @@ class Store:
         async with self.pool.acquire() as conn, conn.transaction():
             yield Transaction(conn)
 
-    async def session(self, sid: str, identity: Identity, channel="web"):
-        if channel == "web":
-            row = await self.one("SELECT * FROM kubedoor_ai_sessions WHERE id=$1::uuid AND username=$2 AND channel='web'", sid, identity.username)
+    async def session(self, sid: str, identity: Identity, channel="web", include_deleted=False, admin=False):
+        """admin=True 时不按用户名过滤（系统管理员查看所有会话）；include_deleted=True 时连软删除的也返回。"""
+        if admin:
+            sql = "SELECT * FROM kubedoor_ai_sessions WHERE id=$1::uuid AND channel='web'"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = await self.one(sql, sid)
+        elif channel == "web":
+            sql = "SELECT * FROM kubedoor_ai_sessions WHERE id=$1::uuid AND username=$2 AND channel='web'"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = await self.one(sql, sid, identity.username)
         else:
             row = await self.one("SELECT * FROM kubedoor_ai_sessions WHERE id=$1::uuid AND username=$2 AND channel=$3", sid, identity.username, channel)
         if not row:

@@ -136,6 +136,10 @@ const ACTION_LABELS: Record<string, string> = {
   "ai.agent_execute": "AI 执行修改",
   "ai.share": "开启 AI 会话分享",
   "ai.unshare": "关闭 AI 会话分享",
+  "ai.session.hide": "隐藏 AI 会话",
+  "ai.session.purge": "彻底删除 AI 会话",
+  "ai.export": "导出 AI 会话复盘",
+  "ai.export_bulk": "批量导出 AI 会话复盘",
   "ai.public_share.publish": "发布 AI 公网分享",
   "ai.public_share.unpublish": "取消 AI 公网分享",
   "ai.public_share_config.update": "修改 AI 公网分享配置"

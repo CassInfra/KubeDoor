@@ -177,6 +177,62 @@ export function shareLink(origin: string, pathname: string, code: string) {
   return `${origin}${pathname || "/"}#/ai-share/${encodeURIComponent(code)}`;
 }
 
+/**
+ * 复盘包文件名：kubedoor-ai-<标题>-<日期>.md。
+ * 标题里的路径分隔符、Windows 不允许的字符和控制字符换成 -，防止下载时被当成目录；空标题回退为 session
+ */
+export function exportFileName(title: string, date = new Date()): string {
+  const safe = (title || "")
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 60);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const stamp =
+    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
+    `-${pad(date.getHours())}${pad(date.getMinutes())}`;
+  return `kubedoor-ai-${safe || "session"}-${stamp}.md`;
+}
+
+/** 浏览器端下载文本文件：Blob + 临时链接，用完即释放 */
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mime = "text/markdown;charset=utf-8"
+): void {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // Safari 要等点击事件处理完才会读链接，稍后再释放
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * 从复盘包里取出第 0 节「给编码 Agent 的任务说明」：从 "## 0." 标题开始到下一个二级标题之前。
+ * 服务端把任务说明放在 ```text 代码块里，这里去掉围栏只留正文，粘给编码 Agent 时更干净。
+ * 服务端没带第 0 节时返回空串，由调用方用内置文案兜底
+ */
+export function extractAnalysisPrompt(markdown: string): string {
+  const lines = (markdown || "").split(/\r?\n/);
+  const start = lines.findIndex(line => /^##\s+0[.\s、:：]/.test(line));
+  if (start < 0) return "";
+  const end = lines.findIndex(
+    (line, index) => index > start && /^##\s/.test(line)
+  );
+  const section = lines
+    .slice(start, end < 0 ? undefined : end)
+    .join("\n")
+    .trim();
+  const fenced = /^##[^\n]*\n+```[\w-]*\s*\n([\s\S]*?)\n```$/.exec(section);
+  return fenced ? `${section.split("\n")[0]}\n\n${fenced[1].trim()}` : section;
+}
+
 /** 对话里的角色：分享页上提问的一方叫「提问人」（不显示是谁） */
 export function aiRoleLabel(role: string, shared = false) {
   if (role === "user") return { icon: "🧑", name: shared ? "提问人" : "你" };

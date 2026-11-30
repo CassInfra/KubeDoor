@@ -65,9 +65,10 @@ class QueryPool:
         if "FROM kubedoor_ai_sessions" in sql:
             await self.wait_query("owner", sql, args)
             return copy.deepcopy(SESSION) if args == ("session-1", self.owner) else None
-        if "usage IS NOT NULL" in sql:
+        if "SELECT usage,prompt_hash,skill_ids FROM kubedoor_ai_runs" in sql:
             await self.wait_query("usage", sql, args)
-            return {"usage": copy.deepcopy(self.usage)} if self.usage else None
+            return ({"usage": copy.deepcopy(self.usage), "prompt_hash": None, "skill_ids": []}
+                    if self.usage else None)
         if "FROM kubedoor_ai_runs" in sql:
             await self.wait_query("active", sql, args)
             return copy.deepcopy(self.active)
@@ -149,12 +150,18 @@ async def test_history_and_recovered_pending_approval_keep_existing_response_fie
     active = {**ACTIVE, "status": status}
     pool = QueryPool(active=active)
     result = await service_for(pool).session_detail(Identity("owner", "read"), "session-1")
-    assert set(result) == set(SESSION) | {"messages", "active_run", "usage"}
+    assert set(result) == set(SESSION) | {"messages", "active_run", "usage", "read_only", "prompt_hash",
+                                           "skill_ids", "tags", "tag_suggestions"}
     assert result["usage"] is None
+    assert result["read_only"] is False
+    assert result["prompt_hash"] is None
+    assert result["skill_ids"] == []
+    assert result["tags"] == [] and result["tag_suggestions"] == []
     assert result["id"] == SESSION["id"]
     assert result["username"] == "owner"
     assert result["created_at"] == NOW.isoformat()
-    assert result["messages"] == [{**message, "created_at": NOW.isoformat()} for message in MESSAGES]
+    assert result["messages"] == [
+        {**message, "created_at": NOW.isoformat(), "feedback": None} for message in MESSAGES]
     assert result["active_run"] == {
         **active,
         "pending_actions": [{
@@ -296,14 +303,15 @@ def test_real_http_owner_patch_keeps_title_update_and_single_ownership_check():
     assert [call[0] for call in pool.calls] == ["owner", "patch"]
 
 
-def test_real_http_owner_delete_keeps_cleanup_and_single_ownership_check():
+def test_real_http_owner_delete_soft_deletes_and_keeps_single_ownership_check():
     pool = QueryPool(active=None)
     service = http_service(pool)
     with TestClient(create_app(service, token="test-token")) as client:
         response = client.delete("/api/ai/sessions/session-1", headers=HTTP_HEADERS)
     assert response.status_code == 200
-    assert response.json() == {"success": True}
+    assert response.json() == {"id": "session-1", "deleted": True}
     assert [call[0] for call in pool.calls].count("owner") == 1
-    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "delete"}
-    assert next(call[2] for call in pool.calls if call[0] == "delete") == ("session-1",)
-    service.runtime.checkpointer.adelete_thread.assert_awaited_once_with("session-1")
+    assert set(call[0] for call in pool.calls) == {"owner", "active", "patch"}
+    assert next(call[2] for call in pool.calls if call[0] == "patch") == ("session-1", "owner")
+    service.runtime.cancel.assert_not_awaited()
+    service.runtime.checkpointer.adelete_thread.assert_not_awaited()

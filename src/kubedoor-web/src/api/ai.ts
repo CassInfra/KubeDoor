@@ -1,4 +1,5 @@
 import { createSseParser, type SseFrame } from "@/utils/ai";
+import type { AIFeedback, AITag } from "./aiQuality";
 import type {
   LogBindingCondition,
   LogColumnNote,
@@ -279,6 +280,8 @@ export interface AIMessage {
   memories?: AIMemoryAttachment[];
   /** 分享页：查看人对这条消息的集群没有只读权限，工具调用的参数和结果没有返回 */
   tools_hidden?: boolean;
+  /** 会话本人对这条助手消息的 👍/👎（meta=1 时返回；分享页不返回） */
+  feedback?: AIFeedback | null;
 }
 
 export interface AIMemoryAttachment {
@@ -341,6 +344,45 @@ export interface AISession {
   /** 会话详情：公网分享地址（Cloudflare Workers），null 表示没有发布 */
   public_share_url?: string | null;
   public_shared_at?: string | null;
+  /** 会话归属的用户名（管理员「查看所有用户的会话」时返回） */
+  username?: string;
+  /** 软删除时间：非空表示用户已从自己的列表删除，分享已失效，管理员仍可看到 */
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  /** 会话详情：管理员查看他人或已删除的会话时为 true，只能查看 */
+  read_only?: boolean;
+  /** 故障类型标签（user 确认的 + rule/model 建议） */
+  tags?: AITag[];
+  tag_suggestions?: AITag[];
+  /** 最近一轮的提示词版本 hash（prompt_hash + 快照） */
+  prompt_hash?: string | null;
+}
+
+/** 复盘包可以包含的附加内容 */
+export type AISessionExportInclude = "tools" | "prompt" | "skills" | "catalog";
+export const AISessionExportIncludes: AISessionExportInclude[] = [
+  "tools",
+  "prompt",
+  "skills",
+  "catalog"
+];
+/** 单个工具结果最多保留的字符数，超出按头尾截断 */
+export const DEFAULT_MAX_TOOL_RESULT = 65536;
+
+/** 复盘包导出选项 */
+export interface AISessionExportOptions {
+  format?: "md" | "json";
+  /** all 整个会话；recent 只取最近 rounds 轮 */
+  range?: "all" | "recent";
+  rounds?: number;
+  include?: AISessionExportInclude[];
+  maxToolResult?: number;
+}
+
+/** 导出结果：filename 是服务端建议的文件名，旧接口只返回 Markdown 文本时没有 */
+export interface AISessionExport {
+  filename?: string;
+  content: string;
 }
 
 /** 开关分享的结果 */
@@ -684,6 +726,90 @@ async function request<T>(
   }
 }
 
+/** 不按 JSON 解析的请求：复盘包这类大文本（服务端直接返回 text/markdown）。带上响应头，文件名在 Content-Disposition 里 */
+async function requestText(
+  path: string,
+  timeout = 180000
+): Promise<{ text: string; response: Response }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(`${prefix}${path}`, {
+      headers: {
+        Accept: "text/markdown, text/plain;q=0.9, application/json;q=0.8"
+      },
+      credentials: "same-origin",
+      signal: controller.signal
+    });
+    await assertResponse(response);
+    return { text: await response.text(), response };
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError")
+      throw new Error("导出超时，请缩小范围（减少轮数或去掉工具输出）后重试。");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * Content-Disposition 里的文件名：filename="..." 或 RFC 5987 的 filename*=UTF-8''...。
+ * 头里放不了中文时服务端可能给出空或不合法的名字，这时返回 undefined 让前端按标题生成
+ */
+function fileNameFromDisposition(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const encoded = /filename\*=([^;]+)/i.exec(header);
+  if (encoded) {
+    try {
+      // filename* 是显式 UTF-8 编码的，中文文件名也合法
+      // 格式是 charset'lang'value，去掉前两段
+      const decoded = decodeURIComponent(
+        encoded[1].replace(/^[\w-]*'[^']*'/, "")
+      );
+      if (decoded && !/[\u0000-\u001f]/.test(decoded)) return decoded;
+    } catch {
+      // 编码不对：按没有文件名处理
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(header);
+  const name = plain?.[1]?.trim();
+  return name && /^[\x20-\x7e]+$/.test(name) ? name : undefined;
+}
+
+/**
+ * 服务端返回 {filename, content} 的 JSON，或者直接返回 Markdown 文本（文件名在响应头里）；
+ * 两种都兼容，拿不到文件名就交给前端按会话标题生成
+ */
+function parseSessionExport(
+  text: string,
+  disposition?: string | null
+): AISessionExport {
+  const headerName = fileNameFromDisposition(disposition || null);
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.content === "string"
+      )
+        return exportResult(
+          parsed.content,
+          (typeof parsed.filename === "string" && parsed.filename) || headerName
+        );
+    } catch {
+      // 不是 JSON（比如正文本身以 { 开头）：按纯文本处理
+    }
+  }
+  return exportResult(text, headerName);
+}
+
+/** 没有文件名时不带这个字段，调用方按会话标题生成 */
+function exportResult(content: string, filename?: string): AISessionExport {
+  return filename ? { content, filename } : { content };
+}
+
 export const aiApi = {
   bootstrap: () => request<AIBootstrap>("/bootstrap"),
   resources: (
@@ -708,24 +834,89 @@ export const aiApi = {
       signal
     );
   },
-  /** query 非空时按标题和消息内容搜索本人的会话 */
-  sessions: (query = "") =>
-    request<{ sessions: AISession[] }>(
-      query ? `/sessions?q=${encodeURIComponent(query)}` : "/sessions"
-    ),
+  /**
+   * 会话列表；query 非空时按标题和消息内容搜索。
+   * all=true（仅管理员）返回所有用户的网页会话，含已软删除的，每条带 username / deleted_at
+   */
+  sessions: (query = "", all = false) => {
+    const params = new URLSearchParams();
+    if (query) params.set("q", query);
+    if (all) params.set("all", "1");
+    const suffix = params.toString();
+    return request<{ sessions: AISession[] }>(
+      suffix ? `/sessions?${suffix}` : "/sessions"
+    );
+  },
   createSession: (key: string, title = "新会话") =>
     request<AISession>("/sessions", "POST", { title }, key),
-  session: (id: string, signal?: AbortSignal) =>
-    request<AISession>(
-      `/sessions/${itemPath(id)}`,
+  /** 会话详情；all=true 时管理员可以打开他人和已删除的会话（服务端返回 read_only） */
+  session: (id: string, signal?: AbortSignal, all = false, meta = false) => {
+    const params = new URLSearchParams();
+    if (all) params.set("all", "1");
+    if (meta) params.set("meta", "1");
+    const suffix = params.toString();
+    return request<AISession>(
+      `/sessions/${itemPath(id)}${suffix ? `?${suffix}` : ""}`,
       "GET",
       undefined,
       undefined,
       signal
-    ),
+    );
+  },
+  /** 多会话复盘包（ZIP）：一次最多 20 个；管理员可导出他人/已删除会话 */
+  exportSessions: async (ids: string[]) => {
+    const response = await fetch("/api/ai/sessions/export", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_ids: ids, format: "zip" })
+    });
+    if (!response.ok)
+      throw new Error(`导出失败（HTTP ${response.status}）`);
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+    const filename = match
+      ? decodeURIComponent(match[1].replace(/"/g, ""))
+      : `kubedoor-ai-sessions-${new Date().toISOString().slice(0, 10)}.zip`;
+    return { blob, filename };
+  },
   renameSession: (id: string, title: string) =>
     request<AISession>(`/sessions/${itemPath(id)}`, "PATCH", { title }),
+  /** 软删除（本人）：只从自己的列表隐藏并让分享失效，数据库保留，管理员仍可看到 */
   deleteSession: (id: string) => request(`/sessions/${itemPath(id)}`, "DELETE"),
+  /** 彻底删除（管理员）：会话、消息、工具调用记录、运行记录都从数据库删除，不可恢复 */
+  purgeSession: (id: string) =>
+    request(`/sessions/${itemPath(id)}/purge`, "DELETE"),
+  /**
+   * 复盘包（Markdown）。服务端返回 {filename, content} 的 JSON 或直接返回 Markdown 文本都兼容；
+   * all=true 时管理员可以导出他人和已删除的会话
+   */
+  exportSession: async (
+    id: string,
+    options: AISessionExportOptions = {},
+    all = false
+  ): Promise<AISessionExport> => {
+    const params = new URLSearchParams();
+    params.set("format", options.format || "md");
+    params.set("range", options.range || "all");
+    if (options.range === "recent" && options.rounds)
+      params.set("rounds", String(Math.max(1, Math.round(options.rounds))));
+    if (options.include?.length)
+      params.set("include", options.include.join(","));
+    params.set(
+      "max_tool_result",
+      String(options.maxToolResult ?? DEFAULT_MAX_TOOL_RESULT)
+    );
+    if (all) params.set("all", "1");
+    const { text, response } = await requestText(
+      `/sessions/${itemPath(id)}/export?${params}`
+    );
+    return parseSessionExport(
+      text,
+      response.headers.get("content-disposition")
+    );
+  },
   /** 开启 / 关闭会话分享（只有会话本人）；已分享时再开启返回原来的分享码 */
   setShare: (id: string, enabled: boolean) =>
     request<AIShareState>(`/sessions/${itemPath(id)}/share`, "PUT", {

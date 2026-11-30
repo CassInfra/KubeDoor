@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, AsyncExitStack
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .domain import AIError, authenticate, normalize_scope, redact
@@ -162,10 +162,12 @@ def create_app(service=None, token=None):
             elif endpoint == "sessions":
                 if request.method == "GET":
                     text = (request.query_params.get("q") or "").strip()[:100]
+                    all_view = request.query_params.get("all") in ("1", "true", "True")
+                    tag = (request.query_params.get("tag") or "").strip() or None
                     if text:
-                        result = {"sessions": await svc.search_sessions(identity, text)}
+                        result = {"sessions": await svc.search_sessions(identity, text, all=all_view)}
                     else:
-                        result = {"sessions": await svc.store.fetch("SELECT id,title,created_at,updated_at,share_code IS NOT NULL AS shared,public_share_code IS NOT NULL AS public_shared FROM kubedoor_ai_sessions WHERE username=$1 AND channel='web' ORDER BY updated_at DESC", identity.username)}
+                        result = {"sessions": await svc.list_sessions(identity, all=all_view, tag=tag)}
                 else:
                     data = await body(request)
                     result = await svc.new_session(identity, data.get("title", "新会话"), request.headers.get("idempotency-key"))
@@ -210,7 +212,9 @@ def create_app(service=None, token=None):
                 result = await svc.test_public_share_config(identity, await body(request))
             elif endpoint == "session":
                 if request.method == "GET":
-                    result = await svc.session_detail(identity, sid)
+                    all_view = request.query_params.get("all") in ("1", "true", "True")
+                    include_meta = request.query_params.get("meta") in ("1", "true", "True")
+                    result = await svc.session_detail(identity, sid, all=all_view, include_meta=include_meta)
                 elif request.method == "PATCH":
                     await svc.store.session(sid, identity)
                     title = (await body(request)).get("title")
@@ -218,16 +222,26 @@ def create_app(service=None, token=None):
                         raise AIError("会话标题不能为空")
                     result = await svc.store.one("UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() WHERE id=$1::uuid RETURNING id,title,updated_at", sid, title.strip()[:200])
                 else:
-                    detail = await svc.session_detail(identity, sid)
-                    active = detail["active_run"]
-                    if active:
-                        await svc.runtime.cancel(await svc.store.run(active["id"], identity), identity)
-                    # 先删掉它在 Cloudflare 上的公网快照，删不掉就不删会话；复用详情里的会话行，不重复查归属
-                    await svc.discard_public_share(identity, sid, detail)
-                    await svc.store.execute("DELETE FROM kubedoor_ai_sessions WHERE id=$1::uuid", sid)
-                    if hasattr(svc.runtime.checkpointer, "adelete_thread"):
-                        await svc.runtime.checkpointer.adelete_thread(sid)
-                    result = {"success": True}
+                    result = await svc.soft_delete_session(identity, sid)
+            elif endpoint == "session-purge":
+                result = await svc.purge_session(identity, sid)
+            elif endpoint == "session-export":
+                exported = await svc.export_session(identity, sid, request.query_params)
+                return Response(exported["content"], media_type="text/markdown; charset=utf-8",
+                                headers={"Content-Disposition": f'attachment; filename="{exported["filename"]}"'})
+            elif endpoint == "session-tags":
+                result = await svc.set_tags(identity, sid, (await body(request)).get("tags"))
+            elif endpoint == "message-feedback":
+                mid = request.path_params["mid"]
+                if request.method == "POST":
+                    data = await body(request)
+                    result = await svc.set_feedback(identity, mid, data.get("rating"), data.get("reason"), data.get("comment"))
+                else:
+                    result = await svc.clear_feedback(identity, mid)
+            elif endpoint == "session-export-bulk":
+                exported = await svc.export_sessions(identity, await body(request))
+                return Response(exported["content"], media_type="application/zip",
+                                headers={"Content-Disposition": f'attachment; filename="{exported["filename"]}"'})
             elif endpoint == "runs":
                 data = await body(request)
                 message = data.get("message")
@@ -470,6 +484,11 @@ def create_app(service=None, token=None):
     route("/connections/{env}/test", "connection-test", ["POST"])
     route("/connections/{env}", "connection", ["PUT", "DELETE"])
     route("/sessions", "sessions", ["GET", "POST"])
+    route("/sessions/export", "session-export-bulk", ["POST"])
+    route("/sessions/{sid}/purge", "session-purge", ["DELETE"])
+    route("/sessions/{sid}/export", "session-export", ["GET"])
+    route("/sessions/{sid}/tags", "session-tags", ["PUT"])
+    route("/messages/{mid}/feedback", "message-feedback", ["POST", "DELETE"])
     route("/memories", "memories", ["GET", "POST"])
     route("/memories/{mid}", "memory", ["GET", "PATCH", "DELETE"])
     route("/sessions/{sid}/memory-summary", "memory-summary", ["POST"])
