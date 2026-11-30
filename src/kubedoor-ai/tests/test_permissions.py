@@ -477,6 +477,31 @@ async def test_decision_rechecks_ops_with_the_current_identity(permission_policy
         await gateway.close()
 
 
+@pytest.mark.asyncio
+async def test_decision_still_rejects_changed_kubeconfig_for_normal_direct_action(permission_policy):
+    store = DecisionStore({"id": "run-1", "session_id": "session-1", "username": "operator", "status": "waiting_approval",
+                           "cancel_requested": False, "origin": "wecom", "scope": {"env": ENV, "namespace": "demo"}})
+    store.actions["a-1"] = {"id": "a-1", "run_id": "run-1", "call_id": "run-1:c", "operation": "api", "source": "direct",
+                            "arguments": {"method": "POST", "path": "/api/v1/namespaces/default/pods", "body": {}},
+                            "preview": {"credential_fingerprint": "old"}, "read_only": False, "connection_revision": 1,
+                            "state": "pending", "interrupt_id": "interrupt-1", "result": None,
+                            "expires_at": "2099-01-01T00:00:00+00:00", "ops": ["ai.k8s_write"], "approval_fixed": False}
+    gateway = Gateway(store, CIPHER, "http://master", "internal")
+    gateway.store.connection = AsyncMock(return_value={"env": ENV, "revision": 2, "encrypted_config": b"new", "context": "ctx"})
+    runtime = SimpleNamespace(tasks={}, contexts={}, start=Mock())
+    service = Service(store, gateway, runtime)
+    service.ensure_env = AsyncMock(return_value={"env": ENV, "online": True, "ai_tools": True})
+    body = {"action_id": "a-1", "decision": "approve",
+            "provider": {"base_url": "http://model/v1", "api_key": "k", "model": "m"}}
+    try:
+        with pytest.raises(AIError) as changed:
+            await service.decision(identity(), "run-1", body)
+        assert changed.value.code == "connection_changed"
+        runtime.start.assert_not_called()
+    finally:
+        await gateway.close()
+
+
 # ---- 策略获取 ----
 
 def test_policy_normalization_forces_fixed_approvals_and_rejects_bad_shapes():

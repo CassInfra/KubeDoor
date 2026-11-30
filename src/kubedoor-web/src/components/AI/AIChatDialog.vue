@@ -819,7 +819,7 @@ watch(
   <el-dialog
     v-model="ai.visible"
     class="kubedoor-ai-dialog"
-    width="min(1500px, 96vw)"
+    width="90vw"
     top="2vh"
     :fullscreen="mobile"
     append-to-body

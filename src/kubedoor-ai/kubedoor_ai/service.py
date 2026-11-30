@@ -17,7 +17,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from .domain import AIError, CredentialCipher, Provider, beijing_now, normalize_scope, redact, redact_tool_arguments, redact_tool_rows
-from .gateway import Gateway, PendingAction, RunContext
+from .gateway import Gateway, PendingAction, RunContext, is_local_direct
 from .memories import MemoryLibrary
 from .models import without_thinking
 from .permissions import DATA_OPERATIONS
@@ -994,7 +994,9 @@ class Service:
         valid = await self.store.one("SELECT id FROM kubedoor_ai_actions WHERE id=$1::uuid AND expires_at>now()", action_id)
         if not valid:
             raise AIError("批准已过期，请停止本轮后重新生成操作", 409, "approval_expired")
-        if action["source"] == "direct" and action["operation"] not in DATA_OPERATIONS:   # 数据查询的 direct 不用 kubeconfig
+        # 数据查询、tccli、脚本的 direct 不用 kubeconfig；其余 direct 操作批准前确认 kubeconfig 没变
+        if (action["source"] == "direct" and action["operation"] not in DATA_OPERATIONS
+                and not is_local_direct(action["operation"], action["arguments"])):
             connection = await self.store.connection(run["scope"]["env"])
             if not connection or connection["revision"] != action["connection_revision"] or self.gateway.connection_fingerprint(connection) != action["preview"].get("credential_fingerprint"):
                 raise AIError("kubeconfig 已变更，请重新生成操作", 409, "connection_changed")

@@ -231,6 +231,11 @@ def _is_tccli(operation: str, arguments: dict) -> bool:
     return operation == "diagnostic" and isinstance(arguments, dict) and arguments.get("program") == "tccli"
 
 
+def is_local_direct(operation: str, arguments: dict) -> bool:
+    """tccli 和脚本固定在 kubedoor-ai 本地执行，不使用集群 kubeconfig。"""
+    return _is_tccli(operation, arguments) or operation == "script"
+
+
 # 写请求已经发出、但无法证明是否生效的错误：不能当作已知失败去重试
 UNKNOWN_ERRORS = frozenset({"timeout", "cancelled", "canceled", "execution_timeout", "connection_error", "transport_error",
                             "execution_error", "command_failed", "output_limit", "tool_error"})
@@ -544,7 +549,7 @@ class Gateway:
             # 已经请求切换集群：本轮剩下的只是告诉用户正在切换，不再访问当前集群（子 Agent 同样）
             raise AIError(f"已请求切换到集群 {ctx.switch_env}，本轮不能再调用工具，请用一句话告诉用户正在切换过去", 409, "switch_pending")
         args = copy.deepcopy(arguments)
-        if _is_tccli(operation, args) or operation == "script":
+        if is_local_direct(operation, args):
             if source not in ("auto", "direct"):
                 raise AIError("tccli 和脚本只能由 kubedoor-ai 本地执行", 400, "invalid_source")
             source = "direct"
@@ -614,7 +619,7 @@ class Gateway:
             guard_scope(scope, operation, args, read_only)
             binding = None
             if (source == "direct" and operation not in permissions.DATA_OPERATIONS
-                    and not _is_tccli(operation, args) and operation != "script"):   # 数据查询、tccli、脚本从这里发起，不用 kubeconfig
+                    and not is_local_direct(operation, args)):   # 数据查询、tccli、脚本从这里发起，不用 kubeconfig
                 binding = await self.executor_binding(ctx, source, prepared.get("credential_fingerprint"), prepared.get("connection_revision"))
             preview = redact(prepared.get("preview", {}), ctx.secrets)
             if binding:
@@ -702,7 +707,7 @@ class Gateway:
             if not valid:
                 raise AIError("批准已过期，请重新生成操作", 409, "approval_expired")
         if (action["source"] == "direct" and action["operation"] not in permissions.DATA_OPERATIONS
-                and not _is_tccli(action["operation"], action["arguments"]) and action["operation"] != "script"):
+                and not is_local_direct(action["operation"], action["arguments"])):
             await self.executor_binding(ctx, "direct", action["preview"].get("credential_fingerprint"), action["connection_revision"])
         # The compare-and-set is the durable dispatch ledger, including MCP.
         dispatched = await self.store.one("UPDATE kubedoor_ai_actions SET state='dispatching',updated_at=now() WHERE id=$1::uuid AND state IN ('ready','pending','approved') RETURNING id", action["id"])
@@ -1156,8 +1161,7 @@ class Gateway:
         for call_id, action in list(ctx.active_calls.items()):
             if action["source"] == "agent":
                 tasks.append(self.master(ctx.identity, "POST", "/api/ai/internal/agent-cancel", {"env": ctx.run["scope"]["env"]}, {"call_id": call_id}))
-            elif action["source"] == "direct" and (_is_tccli(action["operation"], action["arguments"])
-                                                    or action["operation"] == "script"):
+            elif action["source"] == "direct" and is_local_direct(action["operation"], action["arguments"]):
                 tasks.append(self._local_executor().cancel(call_id))
             elif action["source"] == "direct":
                 key = ("direct", action.get("preview", {}).get("credential_fingerprint"), action.get("connection_revision"))
