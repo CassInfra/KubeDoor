@@ -38,7 +38,7 @@ async function flush() {
   await nextTick();
 }
 
-function harness(t, initial = {}) {
+function harness(t, initial = {}, batch = false) {
   const calls = [];
   const state = reactive({
     scope: {
@@ -95,6 +95,7 @@ function harness(t, initial = {}) {
       h(selector, {
         modelValue: state.scope,
         clusters: state.clusters,
+        multiple: batch,
         "onUpdate:modelValue": scope => {
           state.scope = scope;
         }
@@ -280,4 +281,41 @@ test("unmount cancels in-flight resource requests", async t => {
   assert.equal(calls[0].signal.aborted, true);
   calls[0].resolve([{ name: "late" }]);
   await flush();
+});
+
+test("管理员多选 / 全选集群进入批量模式，命名空间等下级选择不加载", async t => {
+  const { state, view, calls } = harness(t, {}, true);
+  assert.equal(view.batchMode, false);
+
+  view.toggleAll(true);
+  await flush();
+  assert.deepEqual([...view.selected], ["cluster-a", "cluster-b"]);
+  assert.deepEqual([...state.scope.envs], ["cluster-a", "cluster-b"]);
+  assert.equal(state.scope.env, "cluster-a");
+  assert.equal(state.scope.namespace, null);
+  assert.equal(view.batchMode, true);
+  assert.equal(view.allSelected, true);
+  assert.equal(calls.length, 0);
+
+  view.toggleAll(false);
+  await flush();
+  assert.deepEqual([...view.selected], []);
+  assert.equal(state.scope.env, "");
+  assert.equal(view.batchMode, false);
+
+  view.changeCluster(["cluster-a", "cluster-b"]);
+  await flush();
+  assert.deepEqual([...view.selected], ["cluster-a", "cluster-b"]);
+  assert.deepEqual([...state.scope.envs], ["cluster-a", "cluster-b"]);
+  assert.equal(state.scope.env, "cluster-a");
+  assert.equal(view.batchMode, true);
+  assert.equal(calls.length, 0);
+
+  view.changeCluster(["cluster-a"]);
+  await flush();
+  assert.deepEqual([...view.selected], ["cluster-a"]);
+  assert.equal(state.scope.envs, undefined);
+  assert.equal(view.batchMode, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, "namespaces");
 });

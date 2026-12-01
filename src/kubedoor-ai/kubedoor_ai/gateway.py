@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from urllib.parse import unquote
 
@@ -258,6 +258,15 @@ def guard_scope(scope: dict, operation: str, arguments: dict, read_only: bool):
     # CLI kubeconfig/context/server override flags are checked by the executor.
 
 
+def action_env(scope, action):
+    if not scope.get("envs") or action["source"] == "mcp":
+        return scope["env"]
+    env = (action.get("preview") or {}).get("env")
+    if env not in scope["envs"]:
+        raise AIError("动作目标不在本轮所选集群范围内", 403, "scope_violation")
+    return env
+
+
 def _is_tccli(operation: str, arguments: dict) -> bool:
     """tccli 走 diagnostic 工具，但和集群无关：固定在 kubedoor-ai 本地执行，不需要 kubeconfig。"""
     return operation == "diagnostic" and isinstance(arguments, dict) and arguments.get("program") == "tccli"
@@ -301,6 +310,7 @@ class RunContext:
 # 这个问题。每一轮仍只在一个集群上执行，这个操作只校验和记录目标，不访问任何集群。
 # 请求之后本轮不再调用工具，模型用一句话收尾，本轮正常结束（检查点完整，下一轮只追加）。
 SWITCH_CLUSTER = "switch_cluster"
+REPEAT_ON_CLUSTERS = "repeat_on_clusters"
 IM_ORIGINS = frozenset({"wecom", "im", "feishu", "dingtalk", "slack"})
 
 
@@ -572,7 +582,41 @@ class Gateway:
                                           "timeout": spec["timeout"], "filter": spec["filter"],
                                           "save_as": spec["save_as"]}}}
 
-    async def invoke(self, ctx: RunContext, operation: str, arguments: dict, source="auto", call_id="", mcp=False):
+    async def repeat_on_clusters(self, ctx, args, source, call_id):
+        selected = ctx.run["scope"].get("envs")
+        if not selected:
+            raise AIError("请先选择多个集群并使用单一会话模式")
+        ctx.identity.require_admin()
+        operation, arguments = args.get("operation"), args.get("arguments", {})
+        if (not isinstance(operation, str) or not operation or not isinstance(arguments, dict)
+                or operation in (SWITCH_CLUSTER, REPEAT_ON_CLUSTERS) or is_local_direct(operation, arguments)):
+            raise AIError("请选择要复用的集群工具和对应参数；本地脚本和全局工具单独调用")
+        if any(key in arguments for key in ("env", "k8s")):
+            raise AIError("批量工具的目标请通过外层 envs 指定")
+        envs = args.get("envs", selected)
+        if not isinstance(envs, list) or not envs or any(not isinstance(env, str) or env not in selected for env in envs):
+            raise AIError("工具试图操作未选中的集群", 403, "scope_violation")
+        envs = list(dict.fromkeys(envs))
+        call_id = call_id or f"{ctx.run['id']}:{uuid.uuid4().hex}"
+        # 每个目标有自己的动作记录和调用 ID，审批恢复时按原顺序复用记录。
+        results = []
+        budget = max(256, min(8192, 48000 // len(envs)))
+        for index, env in enumerate(envs):
+            try:
+                result = await self.invoke(ctx, operation, {**arguments, "env": env}, source,
+                                           call_id=f"{call_id}:cluster:{index}", replay_approval=True)
+            except AIError as exc:
+                result = {"success": False, "error": {"code": exc.code, "message": str(exc)}}
+            # 完整结果已记录在各目标的工具卡片，控制一次批处理进入模型的输出量。
+            summary, truncated, _ = truncate_result(result, budget)
+            item = {"env": env, "success": result.get("success", True), "result": summary}
+            if truncated:
+                item["truncated"] = True
+            results.append(item)
+        return {"success": all(item["success"] for item in results), "clusters": results}
+
+    async def invoke(self, ctx: RunContext, operation: str, arguments: dict, source="auto", call_id="", mcp=False,
+                     *, replay_approval=False):
         if not isinstance(arguments, dict):
             raise AIError("工具 arguments 必须为对象")
         await self.check_cancel(ctx)
@@ -581,7 +625,31 @@ class Gateway:
         if ctx.switch_env:
             # 已经请求切换集群：本轮剩下的只是告诉用户正在切换，不再访问当前集群（子 Agent 同样）
             raise AIError(f"已请求切换到集群 {ctx.switch_env}，本轮不能再调用工具，请用一句话告诉用户正在切换过去", 409, "switch_pending")
+        if operation == REPEAT_ON_CLUSTERS and not mcp:
+            return await self.repeat_on_clusters(ctx, arguments, source, call_id)
+        call_id = call_id or f"{ctx.run['id']}:{uuid.uuid4().hex}"
         args = copy.deepcopy(arguments)
+        multi_scope = ctx.run["scope"].get("envs")
+        if multi_scope:
+            ctx.identity.require_admin()
+            local = is_local_direct(operation, args)
+            env = args.pop("env", None)
+            legacy_env = args.pop("k8s", None)
+            if env is None:
+                env = legacy_env
+            if local and env is None:
+                env = multi_scope[0]
+            if not isinstance(env, str) or env not in multi_scope or legacy_env not in (None, env):
+                raise AIError("多集群工具请明确指定本轮所选的 env", 403, "scope_violation")
+            scope = {key: value for key, value in ctx.run["scope"].items() if key != "envs"}
+            ctx = replace(ctx, run={**ctx.run, "scope": {**scope, "env": env},
+                                    "capabilities": (ctx.run.get("_cluster_capabilities") or {}).get(env, {})})
+            action = await self.store.one("SELECT * FROM kubedoor_ai_actions WHERE call_id=$1", call_id)
+            if action:
+                # 审批恢复时沿用原集群和执行计划。
+                if action.get("preview", {}).get("env") != env or action["operation"] != operation:
+                    raise AIError("工具调用与已记录的集群或操作不一致", 403, "scope_violation")
+                return await self.settle(ctx, action, mcp, replay_approval=replay_approval)
         if is_local_direct(operation, args):
             if source not in ("auto", "direct"):
                 raise AIError("tccli 和脚本只能由 kubedoor-ai 本地执行", 400, "invalid_source")
@@ -618,8 +686,7 @@ class Gateway:
             if operation == "update_deployment_image" and (not isinstance(args.get("image_tag"), str) or not args["image_tag"]):
                 raise AIError("image_tag 不能为空")
         guard_scope(scope, operation, args, read_only)
-        call_id = call_id or f"{ctx.run['id']}:{uuid.uuid4().hex}"
-        action = await self.store.one("SELECT * FROM kubedoor_ai_actions WHERE call_id=$1", call_id)
+        action = None if multi_scope else await self.store.one("SELECT * FROM kubedoor_ai_actions WHERE call_id=$1", call_id)
         if action:
             read_only = action["read_only"]
         else:
@@ -633,9 +700,7 @@ class Gateway:
                 raise AIError("查询没有通过只读检查，不能执行", 400, "invalid_query")
         if not read_only:
             # 用户自己的 MCP 结果未知和集群无关，不拦集群上的修改
-            unknown = await self.store.one("SELECT id FROM kubedoor_ai_actions WHERE run_id=$1::uuid AND state='unknown' AND read_only=false AND source<>'mcp' LIMIT 1", ctx.run["id"])
-            if unknown:
-                raise AIError("本轮已有写入结果未知，请查询实际状态并在新一轮重新提出操作，不能切换来源盲目重试", 409, "outcome_unknown")
+            await self.guard_unknown_write(ctx)
         if not action:
             # 不需要批准的修改也照样准备：参数校验、预览、执行计划、冻结 kubeconfig 指纹
             if not read_only:
@@ -655,14 +720,20 @@ class Gateway:
                     and not is_local_direct(operation, args)):   # 数据查询、tccli、脚本从这里发起，不用 kubeconfig
                 binding = await self.executor_binding(ctx, source, prepared.get("credential_fingerprint"), prepared.get("connection_revision"))
             preview = redact(prepared.get("preview", {}), ctx.secrets)
+            if multi_scope:
+                preview["env"] = scope["env"]
             if binding:
                 preview["credential_fingerprint"] = binding.fingerprint
             action = await self.store.one("INSERT INTO kubedoor_ai_actions(id,run_id,call_id,operation,source,arguments,preview,read_only,connection_revision,ops,approval_fixed,state) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(call_id) DO UPDATE SET call_id=EXCLUDED.call_id RETURNING *", str(uuid.uuid4()), ctx.run["id"], call_id, operation, source, args, preview, read_only, binding.revision if binding else None, decision["ops"], decision["approval_fixed"], "pending" if decision["approval"] else "ready")
-        return await self.settle(ctx, action, mcp)
+        return await self.settle(ctx, action, mcp, replay_approval=replay_approval)
 
-    async def settle(self, ctx, action, mcp=False):
+    async def settle(self, ctx, action, mcp=False, *, replay_approval=False):
         """已记账的动作：已有结果的直接返回，待批准的先中断等用户决定，然后派发"""
         if action["state"] in ("succeeded", "failed", "unknown", "rejected", "cancelled"):
+            if replay_approval and action.get("interrupt_id"):
+                # LangGraph 按调用顺序消费同一个工具节点里的审批决策。
+                # 恢复后先消费前面已完成的决策，实际动作直接返回旧结果。
+                interrupt({"kind": "approval", **self.action_preview(action, ctx.run["scope"])})
             return action["result"] or {"success": False, "error": {"code": action["state"], "message": "该操作不会重复执行"}}
         if action["state"] == "pending":
             preview = self.action_preview(action, ctx.run["scope"])
@@ -726,9 +797,17 @@ class Gateway:
         return redact({"action_id": action["id"], "name": action["operation"], "tool": action["operation"], "env": scope["env"], "source": action["source"], "arguments": redact_tool_arguments(action["operation"], action["arguments"]), "preview": preview, "diff": preview.get("diff"), "command": preview.get("command"), "expires_at": action.get("expires_at"),
                        "approval_fixed": bool(action.get("approval_fixed")), "ops": action.get("ops") or []})
 
+    async def guard_unknown_write(self, ctx):
+        unknown = await self.store.one("SELECT id FROM kubedoor_ai_actions WHERE run_id=$1::uuid AND state='unknown' AND read_only=false AND source<>'mcp' LIMIT 1", ctx.run["id"])
+        if unknown:
+            raise AIError("本轮已有写入结果未知，请查询实际状态并在新一轮重新提出操作，不能切换来源盲目重试", 409, "outcome_unknown")
+
     async def dispatch(self, ctx, action):
         await self.check_cancel(ctx)
         try:
+            if not action["read_only"] and action["source"] != "mcp" and "_cluster_capabilities" in ctx.run:
+                # 多集群待审批时，其他动作可能已变成未知状态。
+                await self.guard_unknown_write(ctx)
             await self.recheck(ctx.identity, ctx.run["scope"]["env"], action)
         except AIError as exc:
             # 还没执行：记成已知失败，重放这个调用直接返回同样的结果
@@ -1191,7 +1270,7 @@ class Gateway:
         tasks = []
         for call_id, action in list(ctx.active_calls.items()):
             if action["source"] == "agent":
-                tasks.append(self.master(ctx.identity, "POST", "/api/ai/internal/agent-cancel", {"env": ctx.run["scope"]["env"]}, {"call_id": call_id}))
+                tasks.append(self.master(ctx.identity, "POST", "/api/ai/internal/agent-cancel", {"env": action_env(ctx.run["scope"], action)}, {"call_id": call_id}))
             elif action["source"] == "direct" and is_local_direct(action["operation"], action["arguments"]):
                 tasks.append(self._local_executor().cancel(call_id))
             elif action["source"] == "direct":

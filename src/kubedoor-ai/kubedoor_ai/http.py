@@ -111,6 +111,7 @@ def create_app(service=None, token=None):
                 result = await svc.bootstrap(identity)
                 # 网页「模型设置」只读显示的企微专用模型（不含 API Key）；MCP 的集群列表不需要，只在这里加
                 result["shared_model"] = svc.shared_model()
+                result["multi_cluster_runs"] = True
             elif endpoint == "resources":
                 result = await svc.resources(identity, request.query_params)
             elif endpoint in ("connections-summary", "connections"):
@@ -279,6 +280,9 @@ def create_app(service=None, token=None):
                 result = {"run_id": run["id"], "status": run["status"]}
                 if saved_message:
                     result["message"] = saved_message
+            elif endpoint == "run-statuses":
+                data = await body(request)
+                result = {"runs": await svc.run_statuses(identity, data.get("run_ids"))}
             elif endpoint == "decisions":
                 result = await svc.decision(identity, rid, await body(request))
             elif endpoint == "cancel":
@@ -505,6 +509,7 @@ def create_app(service=None, token=None):
     route("/public-share-config/test", "public-share-config-test", ["POST"])
     route("/sessions/{sid}", "session", ["GET", "PATCH", "DELETE"])
     route("/sessions/{sid}/runs", "runs", ["POST"])
+    route("/runs/status", "run-statuses", ["POST"])
     route("/runs/{rid}/events", "events", ["GET"])
     route("/runs/{rid}/decisions", "decisions", ["POST"])
     route("/runs/{rid}/cancel", "cancel", ["POST"])

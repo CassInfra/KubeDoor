@@ -13,16 +13,21 @@ import {
 } from "@element-plus/icons-vue";
 import { useAIStoreHook } from "@/store/modules/ai";
 import {
+  AI_BATCH_DEFAULT_CONCURRENCY,
   CONTEXT_HINT_RATIO,
   aiRoleLabel,
   contextShare,
   formatAIStatus,
+  isTerminalRun,
   normalizeAIMessages,
   shareLink
 } from "@/utils/ai";
 import { copyText } from "@/utils/clipboard";
 import {
   aiApi,
+  type AIBatchMode,
+  type AIBatchItem,
+  type AIScope,
   type AIMessage,
   type AISession,
   type AIMemoryDraft
@@ -60,6 +65,31 @@ const expandedToolGroups = ref(new Set<string>());
 // —— 系统管理员「查看所有用户的会话」——
 // 全量列表和只读详情放在组件里，不经过 store：store 的会话操作（发送、分享、审批、删除）都只针对自己的会话
 const isAdmin = computed(() => ai.bootstrap?.is_admin === true);
+const canBatch = computed(
+  () => isAdmin.value && ai.bootstrap?.multi_cluster_runs === true
+);
+const executionMode = ref<AIBatchMode>("shared");
+const batchConcurrency = ref(AI_BATCH_DEFAULT_CONCURRENCY);
+const batchPanelExpanded = ref(true);
+const independentMode = computed(
+  () =>
+    canBatch.value &&
+    !!ai.scope.envs?.length &&
+    executionMode.value === "independent"
+);
+const targetsAvailable = computed(() =>
+  (ai.scope.envs ?? [ai.scope.env]).every(env =>
+    ai.bootstrap?.clusters.some(cluster => cluster.env === env)
+  )
+);
+const batchFinishedCount = computed(
+  () => ai.batchItems.filter(item => isTerminalRun(item.status)).length
+);
+const batchFailed = computed(() =>
+  ai.batchItems.some(item => item.status === "failed")
+);
+const scopeLabel = (scope?: AIScope) =>
+  scope?.envs?.length ? `${scope.envs.length} 个集群` : scope?.env;
 const allSessions = ref(false);
 /** 管理员在全量视图里的删除都是彻底删除（包括自己的会话）；没勾选时和普通用户一样软删除 */
 const purgeTarget = computed(() => isAdmin.value && allSessions.value);
@@ -222,7 +252,8 @@ const canSend = computed(
     !operating.value &&
     !readOnlyActive.value &&
     ai.configured &&
-    ai.clusterAvailable &&
+    (!independentMode.value || !ai.batchRunning) &&
+    targetsAvailable.value &&
     ai.bootstrap?.enabled
 );
 const runStatus = computed(() =>
@@ -485,8 +516,51 @@ async function purge(session: AISession) {
     ElMessage.success("会话已彻底删除。");
   });
 }
+async function openBatchSession(item: AIBatchItem) {
+  if (!item.sessionId) return;
+  try {
+    await ai.selectSession(item.sessionId);
+    followBottom.value = true;
+    await scrollToBottom(true);
+  } catch (reason) {
+    ElMessage.error(
+      redact(reason instanceof Error ? reason.message : "打开批量会话失败")
+    );
+  }
+}
+
+function batchTagType(status: string) {
+  if (status === "failed") return "danger";
+  if (status === "completed") return "success";
+  if (status === "waiting_approval") return "warning";
+  if (status === "running") return "primary";
+  return "info";
+}
+
+function batchStatusText(status: string) {
+  if (status === "queued") return "排队中";
+  if (status === "starting") return "提交中";
+  return formatAIStatus(status);
+}
+
 async function send() {
   if (!canSend.value) return;
+  if (independentMode.value && ai.scope.envs) {
+    batchPanelExpanded.value = true;
+    // 排队与状态刷新由 store 维护，界面可以继续切换会话处理审批。
+    const started = ai.startBatch(
+      ai.scope.envs,
+      input.value,
+      batchConcurrency.value
+    );
+    if (ai.batchRunning) input.value = "";
+    void started.catch(reason =>
+      ElMessage.error(
+        redact(reason instanceof Error ? reason.message : "提交批量任务失败")
+      )
+    );
+    return;
+  }
   await action(async () => {
     const message = input.value;
     await ai.send(message, editing.value ? { replaceLast: true } : {});
@@ -606,6 +680,7 @@ const canReplace = computed(
 );
 function startEdit() {
   if (!lastUser.value) return;
+  executionMode.value = "shared";
   editing.value = true;
   input.value = lastUser.value.content;
 }
@@ -624,6 +699,7 @@ async function regenerate() {
 watch(
   () => ai.sessionId,
   () => {
+    executionMode.value = "shared";
     editing.value = false;
   }
 );
@@ -1102,8 +1178,12 @@ watch(
           </el-alert>
           <div v-else class="context-section">
             <AIScopeSelector
+              v-model:execution-mode="executionMode"
+              v-model:concurrency="batchConcurrency"
               :model-value="ai.scope"
               :clusters="ai.bootstrap.clusters"
+              :multiple="canBatch"
+              :execution-mode-locked="editing"
               :disabled="ai.busy || operating || !ai.sessionReady"
               @update:model-value="ai.changeScope"
             >
@@ -1167,6 +1247,65 @@ watch(
             </AIScopeSelector>
           </div>
           <div
+            v-if="!readOnlyActive && ai.batchItems.length"
+            class="batch-panel"
+          >
+            <div class="batch-panel__head">
+              <span class="batch-panel__title">
+                独立会话 · {{ batchFinishedCount }}/{{ ai.batchItems.length }}
+                已结束
+                <el-tag v-if="ai.batchRunning" size="small" type="warning">
+                  执行中
+                </el-tag>
+                <el-tag v-else-if="batchFailed" size="small" type="danger">
+                  有失败
+                </el-tag>
+              </span>
+              <el-button
+                link
+                size="small"
+                :aria-expanded="batchPanelExpanded"
+                @click="batchPanelExpanded = !batchPanelExpanded"
+              >
+                {{ batchPanelExpanded ? "收起" : "展开" }}
+              </el-button>
+            </div>
+            <p v-if="ai.batchPollError" class="batch-panel__tip" role="status">
+              {{ ai.batchPollError }}
+            </p>
+            <div v-if="batchPanelExpanded" class="batch-list">
+              <div
+                v-for="item in ai.batchItems"
+                :key="item.env"
+                class="batch-row"
+              >
+                <el-tag
+                  :type="batchTagType(item.status)"
+                  size="small"
+                  effect="plain"
+                >
+                  {{ batchStatusText(item.status) }}
+                </el-tag>
+                <span class="batch-row__env">{{ item.env }}</span>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="!item.sessionId || item.status === 'starting'"
+                  @click="openBatchSession(item)"
+                >
+                  {{ item.status === "waiting_approval" ? "去审批" : "查看" }}
+                </el-button>
+                <span v-if="item.error" class="batch-row__error">
+                  {{ item.error }}
+                </span>
+                <span v-else-if="item.snippet" class="batch-row__snippet">
+                  {{ item.snippet }}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div
             ref="scrollRef"
             v-loading="viewLoading && !viewMessages.length"
             class="message-list"
@@ -1210,9 +1349,13 @@ watch(
                   }}</span
                   >{{ messageRoleName(message) }}</span
                 >
-                <el-tag v-if="message.scope?.env" size="small" effect="plain">{{
-                  message.scope.env
-                }}</el-tag>
+                <el-tag
+                  v-if="message.scope?.env"
+                  size="small"
+                  effect="plain"
+                  :title="message.scope.envs?.join('、')"
+                  >{{ scopeLabel(message.scope) }}</el-tag
+                >
                 <span v-if="message.scope?.namespace" class="message-scope">{{
                   message.scope.namespace
                 }}</span>
@@ -1335,7 +1478,8 @@ watch(
             </div>
             <div v-if="!readOnlyActive && ai.busy" class="run-notice">
               <span
-                >{{ ai.activeRun?.scope?.env || ai.scope.env }} · {{ runStatus
+                >{{ scopeLabel(ai.activeRun?.scope || ai.scope) }} ·
+                {{ runStatus
                 }}{{
                   ai.streamState === "reconnecting" ? " · 正在重连" : ""
                 }}</span
@@ -1858,6 +2002,73 @@ watch(
   }
 }
 
+// 系统管理员批量执行结果：每个集群一行，点「查看」切到那个会话
+.batch-panel {
+  padding: 10px 18px 12px;
+  background: var(--el-fill-color-lighter);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.batch-panel__head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.batch-panel__title {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-weight: 600;
+}
+
+.batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  margin-top: 8px;
+  overflow-y: auto;
+}
+
+.batch-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.batch-row__env {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-row__error,
+.batch-row__snippet {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-row__error {
+  color: var(--el-color-danger);
+}
+
+.batch-row__snippet {
+  color: var(--el-text-color-secondary);
+}
+
+.batch-panel__tip {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
 .message-list {
   flex: 1;
   min-height: 0;
@@ -2136,6 +2347,14 @@ watch(
 
   .session-sidebar.mobile-open {
     display: flex;
+  }
+
+  .batch-row {
+    flex-wrap: wrap;
+  }
+
+  .batch-panel {
+    padding: 10px 12px;
   }
 
   .context-section,

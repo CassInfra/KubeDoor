@@ -77,6 +77,9 @@ export function newAIId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export const AI_BATCH_DEFAULT_CONCURRENCY = 3;
+export const AI_BATCH_MAX_CONCURRENCY = 10;
+
 export const isTerminalRun = (status: string) =>
   [
     "completed",
@@ -349,7 +352,7 @@ export function normalizeAITool(value: Record<string, any>, env = "") {
     name: String(value.name || value.operation || value.tool || "工具调用"),
     status: statuses[state] || state,
     pending: value.pending ?? state === "pending",
-    env: value.env || value.scope?.env || env,
+    env: value.env || preview.env || value.scope?.env || env,
     source: value.source || meta.source,
     observed_at: value.observed_at || meta.observed_at || meta.collected_at,
     freshness: value.freshness || meta.freshness,

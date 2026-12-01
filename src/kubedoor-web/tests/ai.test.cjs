@@ -541,3 +541,143 @@ test("ask-AI entries preselect the resource and prefill a question with the sour
     /^检查 Deployment demo\/order/
   );
 });
+
+test("independent batch holds slots through approval and status errors", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const previousWindow = global.window;
+  const previousStorage = global.localStorage;
+  global.window = { setTimeout, clearTimeout };
+  const saved = new Map();
+  global.localStorage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key)
+  };
+  const created = [];
+  const runs = [];
+  const polls = [];
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const api = {
+    bootstrap: async () => ({
+      enabled: true,
+      username: "alice",
+      permission: "admin",
+      is_admin: true,
+      multi_cluster_runs: true,
+      skills: [],
+      clusters: ["a", "b", "c"].map(env => ({ env, online: true }))
+    }),
+    sessions: async () => ({ sessions: [] }),
+    createSession: async (key, title) => {
+      const item = { id: `s-${created.length + 1}`, title };
+      created.push(item);
+      return item;
+    },
+    run: async (id, body) => {
+      runs.push({ id, body });
+      return { run_id: `r-${runs.length}`, status: "running" };
+    },
+    runStatuses: ids =>
+      new Promise((resolve, reject) => polls.push({ ids, resolve, reject }))
+  };
+  try {
+    const ai = loadStore(api, new Map());
+    await ai.open();
+    ai.saveProvider({
+      base_url: "https://example.test/v1",
+      api_key: "key-alice",
+      model: "batch-model"
+    });
+    await assert.rejects(
+      () => ai.startBatch(["a", "missing"], "检查", 2),
+      /已登记/
+    );
+    await assert.rejects(() => ai.startBatch(["a", "b"], "检查", 11), /并发数/);
+    const queue = ai.startBatch(["a", "b", "c", "c"], "检查所有集群", 2);
+    await tick();
+    assert.deepEqual(polls[0].ids, ["r-1", "r-2"]);
+    assert.deepEqual(
+      ai.batchItems.map(item => item.status),
+      ["running", "running", "queued"]
+    );
+    assert.equal(ai.busy, false);
+    polls[0].reject(new Error("temporary"));
+    await tick();
+    assert.ok(ai.batchPollError);
+    assert.equal(runs.length, 2);
+    t.mock.timers.tick(3000);
+    await tick();
+    polls[1].resolve({
+      runs: [
+        { run_id: "r-1", status: "completed", snippet: "OK" },
+        { run_id: "r-2", status: "waiting_approval" }
+      ]
+    });
+    await tick();
+    assert.equal(ai.batchPollError, "");
+    assert.deepEqual(polls[2].ids, ["r-2", "r-3"]);
+    assert.deepEqual(
+      ai.batchItems.map(item => item.status),
+      ["completed", "waiting_approval", "running"]
+    );
+    polls[2].resolve({
+      runs: [
+        { run_id: "r-2", status: "cancelled" },
+        { run_id: "r-3", status: "failed", error: "超时" }
+      ]
+    });
+    const items = await queue;
+    assert.equal(created.length, 3);
+    assert.deepEqual(
+      runs.map(run => run.body.scope.env),
+      ["a", "b", "c"]
+    );
+    assert.equal(runs[0].body.message, "检查所有集群");
+    assert.equal(items[0].sessionId, "s-1");
+    assert.equal(items[0].snippet, "OK");
+    assert.equal(items[2].error, "超时");
+    assert.equal(ai.batchRunning, false);
+  } finally {
+    global.window = previousWindow;
+    global.localStorage = previousStorage;
+  }
+});
+
+test("startBatch is limited to system administrators", async () => {
+  const previousWindow = global.window;
+  const previousStorage = global.localStorage;
+  global.window = { setTimeout, clearTimeout };
+  global.localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {}
+  };
+  const api = {
+    bootstrap: async () => ({
+      enabled: true,
+      username: "alice",
+      permission: "rw",
+      is_admin: false,
+      skills: [],
+      clusters: [{ env: "a", online: true }]
+    }),
+    sessions: async () => ({ sessions: [] }),
+    createSession: async () => ({ id: "s-1", title: "新会话" }),
+    run: async () => ({ run_id: "r-1", status: "running" }),
+    session: async () => ({ id: "s-1", messages: [], active_run: null }),
+    cancel: async () => ({})
+  };
+  try {
+    const ai = loadStore(api, new Map());
+    await ai.open();
+    ai.saveProvider({
+      base_url: "https://example.test/v1",
+      api_key: "key-alice",
+      model: "batch-model"
+    });
+    await assert.rejects(() => ai.startBatch(["a"], "检查"), /只有系统管理员/);
+  } finally {
+    global.window = previousWindow;
+    global.localStorage = previousStorage;
+  }
+});

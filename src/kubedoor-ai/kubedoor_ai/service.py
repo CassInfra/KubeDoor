@@ -17,7 +17,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from .domain import AIError, CredentialCipher, Provider, beijing_now, normalize_scope, redact, redact_tool_arguments, redact_tool_rows
-from .gateway import Gateway, PendingAction, RunContext, is_local_direct
+from .gateway import Gateway, PendingAction, RunContext, action_env, is_local_direct
 from .memories import MemoryLibrary
 from .models import without_thinking
 from .permissions import DATA_OPERATIONS
@@ -264,6 +264,18 @@ class Service:
                 "agent": {"available": online and upgraded, "online": online, "ai_tools": upgraded, "data_tools": bool(cluster.get("data_tools"))},
                 "direct": {"configured": bool(cluster.get("configured")), "context": cluster.get("context"), "test_status": cluster.get("test_status")}}
 
+    async def scope_context(self, identity, scope):
+        if not scope.get("envs"):
+            cluster = await self.ensure_env(identity, scope["env"])
+            return {"capabilities": self.capabilities(cluster),
+                    "_architecture_summary": cluster.get("architecture_summary") or ""}
+        identity.require_admin()
+        clusters = {row["env"]: row for row in (await self.bootstrap(identity))["clusters"]}
+        for env in scope["envs"]:
+            if env not in clusters:
+                raise AIError(f"集群 {env} 未登记或无法确认集群身份", 404, "cluster_not_found")
+        return {"_cluster_capabilities": {env: self.capabilities(clusters[env]) for env in scope["envs"]}}
+
     def provider(self, raw):
         """解析请求里的模型参数。{"source": "shared"} 或 {"source": "wecom"} 用公共默认模型（机器人停用也能用，没配置好 409），
         其余按浏览器里的自定义模型解析。发送、审批后继续、会话标题、总结记忆、测试连接都经过这里"""
@@ -401,8 +413,8 @@ class Service:
             await self.store.session(session_id, identity)
         else:
             await self.store.session(session_id, identity, channel=channel)
-        scope = normalize_scope(scope)
-        cluster = await self.ensure_env(identity, scope["env"])
+        scope = normalize_scope(scope, allow_multiple=channel == "web" and origin == "chat" and identity.is_admin)
+        scope_context = await self.scope_context(identity, scope)
         # 省略 / None：默认全选当前可用的 Skill（腾讯云未开启时不在里面）；[]：一个都不选，只剩内置 visual；
         # 非空：每一项都必须可用
         available = self.available_skill_ids()
@@ -438,9 +450,7 @@ class Service:
                 prompt_snapshot["tool_catalog"], prompt_snapshot["skills"])
         except Exception as exc:
             LOGGER.warning("保存提示词快照失败: %s", type(exc).__name__)
-        run["capabilities"] = self.capabilities(cluster)
-        # 网络架构说明的短摘要：每轮放进上下文；全文由 cluster_architecture 工具按需取
-        run["_architecture_summary"] = cluster.get("architecture_summary") or ""
+        run.update(scope_context)
         if memories:
             run["_memories"] = memories
         if servers is not None:
@@ -622,8 +632,8 @@ class Service:
         for row in rows:
             origin = row.pop("origin", None)
             scope = row.get("scope")
-            env = scope.get("env") if isinstance(scope, dict) else None
-            readable = isinstance(env, str) and bool(env) and identity.can_read(env)
+            envs = (scope.get("envs") or [scope.get("env")]) if isinstance(scope, dict) else []
+            readable = bool(envs) and all(isinstance(env, str) and env and identity.can_read(env) for env in envs)
             if not readable and (row.get("tools") or origin == "mcp"):
                 row.update(tools=[], tools_hidden=True)
                 if origin == "mcp":
@@ -1005,7 +1015,7 @@ class Service:
                 lints=redact(lints), options={"include": {"tools": True, "prompt": True, "skills": True,
                                                           "catalog": True, "reasoning": True}})
             latest_scope = next((run.get("scope") or {} for run in reversed(runs) if run.get("scope")), {})
-            index_rows.append({**session, "cluster": latest_scope.get("env"),
+            index_rows.append({**session, "cluster": "、".join(latest_scope.get("envs") or []) or latest_scope.get("env"),
                                "tags": await self.session_tags(session["id"]),
                                "turns": sum(1 for message in messages if message["role"] == "user"),
                                "tool_calls": sum(len(message.get("tools") or []) for message in messages),
@@ -1019,6 +1029,29 @@ class Service:
         await self.audit(identity, "ai.export_bulk", f"{len(rows)} 个会话", {"count": len(rows)})
         return {"filename": f"kubedoor-ai-sessions-{beijing_now():%Y%m%d}.zip", "content": content}
 
+    async def run_statuses(self, identity, run_ids):
+        identity.require_admin()
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 10:
+            raise AIError("每次可查询 1 至 10 个任务的状态")
+        try:
+            ids = [uuid.UUID(item) for item in run_ids if isinstance(item, str)]
+        except ValueError:
+            raise AIError("任务 ID 无效") from None
+        if len(ids) != len(run_ids):
+            raise AIError("任务 ID 无效")
+        return await self.store.fetch("""
+            SELECT r.id AS run_id, r.status, left(r.error, 300) AS error, reply.snippet
+            FROM kubedoor_ai_runs r
+            JOIN kubedoor_ai_sessions s ON s.id=r.session_id AND s.channel='web'
+            LEFT JOIN LATERAL (
+                SELECT left(m.content, 160) AS snippet FROM kubedoor_ai_messages m
+                WHERE m.session_id=r.session_id AND m.run_id=r.id
+                    AND m.role='assistant' AND m.replaced_at IS NULL
+                ORDER BY m.created_at DESC LIMIT 1
+            ) reply ON r.status IN ('completed','failed','cancelled')
+            WHERE r.id=ANY($1::uuid[]) AND r.username=$2
+        """, ids, identity.username)
+
     async def decision(self, identity, rid, body):
         run = await self.store.run(rid, identity)
         decision, action_id = body.get("decision"), body.get("action_id")
@@ -1029,8 +1062,11 @@ class Service:
             raise AIError("批准操作不存在", 404, "not_found")
         # 批准：按动作记下的 ops 用当前身份复核权限（网页、企微一样；用户自己接入的 MCP 和集群权限无关）。
         # 拒绝只要求是提问人本人，store.run 已经按用户名匹配
+        env = action_env(run["scope"], action)
         if decision == "approve":
-            await self.gateway.recheck(identity, run["scope"]["env"], action)
+            if run["scope"].get("envs"):
+                identity.require_admin()
+            await self.gateway.recheck(identity, env, action)
         if action["state"] != "pending":
             return {"run_id": rid, "status": run["status"], "action_status": action["state"]}
         if run["status"] != "waiting_approval" or run["cancel_requested"]:
@@ -1041,7 +1077,7 @@ class Service:
         # 数据查询、tccli、脚本的 direct 不用 kubeconfig；其余 direct 操作批准前确认 kubeconfig 没变
         if (action["source"] == "direct" and action["operation"] not in DATA_OPERATIONS
                 and not is_local_direct(action["operation"], action["arguments"])):
-            connection = await self.store.connection(run["scope"]["env"])
+            connection = await self.store.connection(env)
             if not connection or connection["revision"] != action["connection_revision"] or self.gateway.connection_fingerprint(connection) != action["preview"].get("credential_fingerprint"):
                 raise AIError("kubeconfig 已变更，请重新生成操作", 409, "connection_changed")
         if action["source"] == "mcp" and decision == "approve":
@@ -1067,7 +1103,7 @@ class Service:
                 raise AIError("批准点尚未写入，请稍后重试", 409, "checkpoint_pending")
             if rid in self.runtime.tasks:
                 raise AIError("任务正在恢复，请稍后重试", 409, "run_active")
-            run["capabilities"] = self.capabilities(await self.ensure_env(identity, run["scope"]["env"]))
+            run.update(await self.scope_context(identity, run["scope"]))
             # 从库里读回的 run 没有 _effective_skill_ids：按 skill_ids 补上，恢复的这一轮和提问时看到同一份 Skills
             with_effective_skills(run)
             self.runtime.start(run, identity, provider, resume={action["interrupt_id"]: {"decision": decision, "action_id": action_id}})

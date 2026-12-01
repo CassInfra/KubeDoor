@@ -215,6 +215,8 @@ export interface AIResource {
 
 export interface AIScope {
   env: string;
+  /** 单一会话模式的集群范围，首项对应 env */
+  envs?: string[];
   namespace: string | null;
   deployment: AIResource | null;
   pod: AIResource | null;
@@ -243,6 +245,8 @@ export interface AIBootstrap {
   permission: string;
   /** 是否系统管理员 */
   is_admin?: boolean;
+  /** 后端已支持单轮多集群范围及独立会话状态查询 */
+  multi_cluster_runs?: boolean;
   clusters: AICluster[];
   skills: AISkill[];
   /** 企微专用模型；旧版 AI 服务没有这个字段 */
@@ -458,6 +462,20 @@ export interface AIRun {
   pending_actions?: Record<string, unknown>[];
   /** chat 网页对话；mcp 外部 MCP 客户端发起（在浏览器链接里等待批准） */
   origin?: string;
+}
+
+export type AIBatchMode = "shared" | "independent";
+
+/** 独立会话模式下每个集群的排队和运行状态 */
+export interface AIBatchItem {
+  env: string;
+  /** 这个集群对应的会话；创建失败时为空 */
+  sessionId: string;
+  runId: string;
+  status: string;
+  error?: string;
+  /** 最近一条助手回答的前几十个字，批量面板里快速看结果 */
+  snippet?: string;
 }
 
 export interface AIEvent {
@@ -986,6 +1004,15 @@ export const aiApi = {
       body,
       key
     ),
+  runStatuses: (runIds: string[], signal?: AbortSignal) =>
+    request<{
+      runs: {
+        run_id: string;
+        status: string;
+        error?: string | null;
+        snippet?: string | null;
+      }[];
+    }>("/runs/status", "POST", { run_ids: runIds }, undefined, signal),
   listMemories: (
     params: { search?: string; page?: number; page_size?: number } = {},
     signal?: AbortSignal

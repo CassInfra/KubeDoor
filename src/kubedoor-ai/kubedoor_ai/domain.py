@@ -170,12 +170,27 @@ def normalize_provider_url(raw: Any) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
-def normalize_scope(raw: dict) -> dict:
+def normalize_scope(raw: dict, *, allow_multiple=False) -> dict:
     if not isinstance(raw, dict) or not isinstance(raw.get("env"), str) or not raw["env"].strip():
         raise AIError("请选择一个 K8S 集群")
     scope = {"env": raw["env"], "namespace": raw.get("namespace"), "deployment": raw.get("deployment"), "pod": raw.get("pod")}
     if len(scope["env"]) > 253 or any(ord(c) < 32 for c in scope["env"]):
         raise AIError("集群名称无效")
+    if "envs" in raw:
+        if not allow_multiple:
+            raise AIError("只有系统管理员可以在网页对话里选择多个集群", 403, "permission_denied")
+        envs = raw["envs"]
+        if not isinstance(envs, list) or any(
+            not isinstance(env, str) or not env.strip() or len(env) > 253 or any(ord(c) < 32 for c in env)
+            for env in envs
+        ):
+            raise AIError("集群列表无效")
+        envs = list(dict.fromkeys(envs))
+        if len(envs) < 2 or envs[0] != scope["env"]:
+            raise AIError("请选择至少两个集群，且首项须与当前集群一致")
+        if any(scope[key] is not None for key in ("namespace", "deployment", "pod")):
+            raise AIError("多集群任务请在操作参数里指定资源，不使用资源选择器")
+        scope["envs"] = envs
     ns = scope["namespace"]
     if ns is not None and (not isinstance(ns, str) or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", ns)):
         raise AIError("命名空间无效")

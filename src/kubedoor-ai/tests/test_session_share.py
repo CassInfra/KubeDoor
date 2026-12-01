@@ -150,6 +150,20 @@ async def test_viewer_with_cluster_permission_sees_everything():
         assert by_id["m7"]["tools"] == []
 
 
+@pytest.mark.asyncio
+async def test_shared_batch_tools_require_read_access_to_the_entire_scope():
+    row = {**ROWS[1], "scope": {"env": "a", "envs": ["a", "b"]},
+           "tools": [{"name": "events", "preview": {"env": "b"}, "result": "b-log"}]}
+    store = ShareStore([row])
+    store.code = CODE
+    limited = Identity("carol", "none", MappingProxyType({"a": "read"}))
+    denied = await service(store).shared_session(limited, CODE)
+    assert denied["messages"][0]["tools_hidden"] is True
+    assert denied["messages"][0]["tools"] == []
+    allowed = await service(store).shared_session(Identity("admin", "admin"), CODE)
+    assert allowed["messages"][0]["tools"] == row["tools"]
+
+
 def test_public_share_snapshot_never_exposes_reasoning():
     from kubedoor_ai.public_share import build_public_snapshot
 

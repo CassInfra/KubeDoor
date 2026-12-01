@@ -1,14 +1,34 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
-import { aiApi, type AICluster, type AIResource, type AIScope } from "@/api/ai";
-import { parseResourceKey, resourceKey } from "@/utils/ai";
+import {
+  aiApi,
+  type AIBatchMode,
+  type AICluster,
+  type AIResource,
+  type AIScope
+} from "@/api/ai";
+import {
+  AI_BATCH_DEFAULT_CONCURRENCY,
+  AI_BATCH_MAX_CONCURRENCY,
+  parseResourceKey,
+  resourceKey
+} from "@/utils/ai";
 
 const props = defineProps<{
   modelValue: AIScope;
   clusters: AICluster[];
   disabled?: boolean;
+  /** 系统管理员批量模式：K8S 下拉可多选 */
+  multiple?: boolean;
+  executionMode?: AIBatchMode;
+  executionModeLocked?: boolean;
+  concurrency?: number;
 }>();
-const emit = defineEmits<{ "update:modelValue": [value: AIScope] }>();
+const emit = defineEmits<{
+  "update:modelValue": [value: AIScope];
+  "update:executionMode": [value: AIBatchMode];
+  "update:concurrency": [value: number];
+}>();
 const namespaces = ref<AIResource[]>([]);
 const deployments = ref<AIResource[]>([]);
 const pods = ref<AIResource[]>([]);
@@ -30,21 +50,46 @@ const available = computed(() => {
   );
   return !!(cluster?.online || cluster?.configured);
 });
+const selected = computed(
+  () =>
+    props.modelValue.envs ??
+    (props.modelValue.env ? [props.modelValue.env] : [])
+);
+const allSelected = computed(
+  () =>
+    props.clusters.length > 0 &&
+    props.clusters.every(cluster => selected.value.includes(cluster.env))
+);
+const someSelected = computed(
+  () => selected.value.length > 0 && !allSelected.value
+);
+const batchMode = computed(() => !!props.multiple && selected.value.length > 1);
 const deployment = computed(() => resourceKey(props.modelValue.deployment));
 const pod = computed(() => resourceKey(props.modelValue.pod));
 const namespace = computed(() => props.modelValue.namespace || "");
 const label = (resource: AIResource) =>
   resource.namespace ? `${resource.namespace}/${resource.name}` : resource.name;
 
-function changeCluster(env: string) {
+function changeCluster(value: string | string[]) {
+  const envs = Array.isArray(value)
+    ? [...new Set(value)]
+    : value
+      ? [value]
+      : [];
   emit("update:modelValue", {
-    env,
+    env: envs[0] || "",
+    ...(props.multiple && envs.length > 1 ? { envs } : {}),
     namespace: null,
     deployment: null,
     pod: null
   });
 }
+function toggleAll(checked: string | number | boolean) {
+  if (props.multiple)
+    changeCluster(checked ? props.clusters.map(cluster => cluster.env) : []);
+}
 function changeNamespace(value: string) {
+  if (batchMode.value) return;
   emit("update:modelValue", {
     ...props.modelValue,
     namespace: value || null,
@@ -53,6 +98,7 @@ function changeNamespace(value: string) {
   });
 }
 function changeDeployment(value: string) {
+  if (batchMode.value) return;
   emit("update:modelValue", {
     ...props.modelValue,
     deployment: parseResourceKey(value),
@@ -60,6 +106,7 @@ function changeDeployment(value: string) {
   });
 }
 function changePod(value: string) {
+  if (batchMode.value) return;
   emit("update:modelValue", {
     ...props.modelValue,
     pod: parseResourceKey(value)
@@ -73,7 +120,7 @@ async function loadLevel(kind: ResourceKind) {
   lists[kind].value = [];
   errors[kind] = "";
   loading[kind] = false;
-  if (!snapshot.env || !available.value) return;
+  if (!snapshot.env || !available.value || batchMode.value) return;
   if (kind !== "namespaces" && !snapshot.namespace) return;
   if (kind === "pods" && !snapshot.deployment) return;
   const controller = new AbortController();
@@ -103,17 +150,17 @@ function retry() {
 }
 
 watch(
-  [() => props.modelValue.env, available],
+  [() => props.modelValue.env, available, batchMode],
   () => void loadLevel("namespaces"),
   { immediate: true }
 );
 watch(
-  [() => props.modelValue.env, namespace, available],
+  [() => props.modelValue.env, namespace, available, batchMode],
   () => void loadLevel("deployments"),
   { immediate: true }
 );
 watch(
-  [() => props.modelValue.env, namespace, deployment, available],
+  [() => props.modelValue.env, namespace, deployment, available, batchMode],
   () => void loadLevel("pods"),
   { immediate: true }
 );
@@ -126,98 +173,154 @@ onBeforeUnmount(() => {
 <template>
   <div class="scope-panel">
     <div class="scope-controls">
-      <label class="scope-field field-short">
+      <label class="scope-field field-short field-cluster">
         <span>K8S 集群</span>
-        <el-select
-          :model-value="modelValue.env"
-          :disabled="disabled"
-          filterable
-          placeholder="选择集群"
-          @change="changeCluster"
-        >
-          <el-option
-            v-for="cluster in clusters"
-            :key="cluster.env"
-            :value="cluster.env"
-            :label="cluster.env"
+        <div class="cluster-select">
+          <el-select
+            :model-value="multiple ? selected : modelValue.env"
+            :multiple="multiple"
+            :collapse-tags="multiple"
+            :collapse-tags-tooltip="multiple"
+            :disabled="disabled"
+            filterable
+            placeholder="选择集群"
+            @change="changeCluster"
           >
-            <span>{{ cluster.env }}</span>
-            <small class="cluster-state">{{
-              cluster.online
-                ? "Agent 在线"
-                : cluster.configured
-                  ? "已配置直连"
-                  : "仅指标 / 历史"
-            }}</small>
-          </el-option>
-        </el-select>
+            <el-option
+              v-for="cluster in clusters"
+              :key="cluster.env"
+              :value="cluster.env"
+              :label="cluster.env"
+            >
+              <span>{{ cluster.env }}</span>
+              <small class="cluster-state">{{
+                cluster.online
+                  ? "Agent 在线"
+                  : cluster.configured
+                    ? "已配置直连"
+                    : "仅指标 / 历史"
+              }}</small>
+            </el-option>
+          </el-select>
+          <el-checkbox
+            v-if="multiple"
+            class="cluster-check-all"
+            :model-value="allSelected"
+            :indeterminate="someSelected"
+            :disabled="disabled"
+            @change="toggleAll"
+            >全选</el-checkbox
+          >
+        </div>
       </label>
-      <label class="scope-field field-short">
-        <span>命名空间</span>
-        <el-select
-          :model-value="namespace"
-          :empty-values="[null, undefined]"
-          :disabled="disabled || !modelValue.env"
-          :loading="loading.namespaces"
-          filterable
-          @change="changeNamespace"
+      <template v-if="batchMode">
+        <label class="scope-field field-execution">
+          <span>执行模式</span>
+          <el-select
+            :model-value="executionMode ?? 'shared'"
+            :disabled="disabled || executionModeLocked"
+            aria-label="执行模式"
+            @change="emit('update:executionMode', $event)"
+          >
+            <el-option label="单一会话" value="shared" />
+            <el-option label="独立会话" value="independent" />
+          </el-select>
+        </label>
+        <label
+          v-if="executionMode === 'independent'"
+          class="scope-field field-concurrency"
         >
-          <el-option label="全部" value="" />
-          <el-option
-            v-for="item in namespaces"
-            :key="item.name"
-            :label="item.name"
-            :value="item.name"
+          <span>任务并发数</span>
+          <el-input-number
+            :model-value="concurrency ?? AI_BATCH_DEFAULT_CONCURRENCY"
+            :min="1"
+            :max="AI_BATCH_MAX_CONCURRENCY"
+            :precision="0"
+            :value-on-clear="AI_BATCH_DEFAULT_CONCURRENCY"
+            :disabled="disabled"
+            controls-position="right"
+            aria-label="任务并发数"
+            @change="
+              emit('update:concurrency', $event ?? AI_BATCH_DEFAULT_CONCURRENCY)
+            "
           />
-        </el-select>
-      </label>
-      <label class="scope-field field-long">
-        <span>Deployment</span>
-        <el-select
-          :model-value="deployment"
-          :empty-values="[null, undefined]"
-          :disabled="disabled || !modelValue.env || !modelValue.namespace"
-          :loading="loading.deployments"
-          filterable
-          @change="changeDeployment"
-        >
-          <el-option label="全部" value="" />
-          <el-option
-            v-for="item in deployments"
-            :key="resourceKey(item)"
-            :label="label(item)"
-            :value="resourceKey(item)"
-          />
-        </el-select>
-      </label>
-      <label class="scope-field field-long field-pod">
-        <span>Pod</span>
-        <el-select
-          :model-value="pod"
-          :empty-values="[null, undefined]"
-          :disabled="
-            disabled ||
-            !modelValue.env ||
-            !modelValue.namespace ||
-            !modelValue.deployment
-          "
-          :loading="loading.pods"
-          filterable
-          @change="changePod"
-        >
-          <el-option label="全部" value="" />
-          <el-option
-            v-for="item in pods"
-            :key="resourceKey(item)"
-            :label="label(item)"
-            :value="resourceKey(item)"
-          />
-        </el-select>
-      </label>
+        </label>
+      </template>
+      <template v-else>
+        <label class="scope-field field-short">
+          <span>命名空间</span>
+          <el-select
+            :model-value="namespace"
+            :empty-values="[null, undefined]"
+            :disabled="disabled || !modelValue.env"
+            :loading="loading.namespaces"
+            filterable
+            @change="changeNamespace"
+          >
+            <el-option label="全部" value="" />
+            <el-option
+              v-for="item in namespaces"
+              :key="item.name"
+              :label="item.name"
+              :value="item.name"
+            />
+          </el-select>
+        </label>
+        <label class="scope-field field-long">
+          <span>Deployment</span>
+          <el-select
+            :model-value="deployment"
+            :empty-values="[null, undefined]"
+            :disabled="disabled || !modelValue.env || !modelValue.namespace"
+            :loading="loading.deployments"
+            filterable
+            @change="changeDeployment"
+          >
+            <el-option label="全部" value="" />
+            <el-option
+              v-for="item in deployments"
+              :key="resourceKey(item)"
+              :label="label(item)"
+              :value="resourceKey(item)"
+            />
+          </el-select>
+        </label>
+        <label class="scope-field field-long field-pod">
+          <span>Pod</span>
+          <el-select
+            :model-value="pod"
+            :empty-values="[null, undefined]"
+            :disabled="
+              disabled ||
+              !modelValue.env ||
+              !modelValue.namespace ||
+              !modelValue.deployment
+            "
+            :loading="loading.pods"
+            filterable
+            @change="changePod"
+          >
+            <el-option label="全部" value="" />
+            <el-option
+              v-for="item in pods"
+              :key="resourceKey(item)"
+              :label="label(item)"
+              :value="resourceKey(item)"
+            />
+          </el-select>
+        </label>
+      </template>
       <!-- 调用方追加的选择（AI 对话框放 Skills），和资源选择排在同一行 -->
       <slot />
     </div>
-    <div v-if="error" class="scope-error">
+    <div v-if="batchMode" class="batch-hint">
+      已选 {{ selected.length }} 个集群<span
+        v-if="executionMode === 'independent'"
+      >
+        · 每个集群单独运行，待审批的任务也占用并发名额</span
+      ><span v-else> · 复用同一操作逐集群执行，结果汇总到当前会话</span>
+    </div>
+    <div v-else-if="error" class="scope-error">
       <span>部分资源列表不可用：{{ error }}</span>
       <el-button
         link
@@ -255,9 +358,50 @@ onBeforeUnmount(() => {
   }
 }
 
+.cluster-select {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+
+  .el-select {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
+
+.cluster-check-all {
+  flex-shrink: 0;
+  margin-right: 0;
+}
+
+.batch-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+
+.field-execution {
+  flex: 1 1 136px;
+  max-width: 190px;
+}
+
+.field-concurrency {
+  flex: 0 0 112px;
+
+  .el-input-number {
+    width: 100%;
+  }
+}
+
 .field-short {
   flex: 1 1 140px;
   max-width: 220px;
+}
+.field-cluster {
+  flex-basis: 220px;
+  max-width: 320px;
 }
 
 .field-long {

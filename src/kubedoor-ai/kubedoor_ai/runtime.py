@@ -167,13 +167,23 @@ def build_turn_context(run, question: str = "") -> str:
     # Menu option lists and unselected fields are not model context. Keep
     # the canonical nullable scope in the gateway for cluster-wide tools.
     scope = {key: run["scope"][key] for key in ("env", "namespace", "deployment", "pod") if run["scope"].get(key) is not None}
+    envs = run["scope"].get("envs")
+    if envs:
+        scope = {"envs": envs}
     for key in ("deployment", "pod"):
         if key in scope:
             scope[key] = {name: scope[key][name] for name in ("namespace", "name")}
     lines = [TURN_CONTEXT_OPEN,
              f"北京时间：{now.isoformat(timespec='seconds')}；UTC：{now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}；定时与周期任务的 run_at、Cron 均按北京时间",
-             "本轮范围：" + _compact_json(scope),
-             "来源能力：" + _compact_json(run.get("capabilities") or {})]
+             "本轮范围：" + _compact_json(scope)]
+    if envs:
+        lines.append("执行模式：单一会话。逐集群执行同一个操作时，只调用一次 kubedoor_tool，"
+                     "operation=repeat_on_clusters，arguments={\"operation\":\"集群工具名\",\"arguments\":{工具参数},\"envs\":[可选的集群子集]}。"
+                     "省略 envs 则遍历本轮所有已选集群。单独操作某个集群时，在工具参数里明确传 env。"
+                     "优先使用 source=auto，由网关为每个集群选择可用通道。汇总各集群的结果和失败原因。"
+                     "使用网关执行集群操作，本地脚本可用于处理数据。")
+    else:
+        lines.append("来源能力：" + _compact_json(run.get("capabilities") or {}))
     if run.get("origin", "chat") in CHANNELS:
         lines.append("对话渠道：" + CHANNELS[run.get("origin", "chat")])
     # IM 提问带上用户可访问的集群和别名，AI 据此判断用户说的是哪个集群；切换过一次的轮次不再列出
@@ -189,7 +199,7 @@ def build_turn_context(run, question: str = "") -> str:
     architecture_summary = run.get("_architecture_summary") or ""
     if architecture_summary:
         lines.append("网络架构摘要：" + architecture_summary + "（全文用 cluster_architecture 查看）")
-    elif (run.get("scope") or {}).get("env"):
+    elif not envs and (run.get("scope") or {}).get("env"):
         lines.append("网络架构：当前集群未配置说明；排查域名/入口用 istio_routes / ingresses 查实时路由。")
     if question and NETWORK_HINT.search(question):
         lines.append("本轮涉及域名/入口/路由：先调用 cluster_architecture 看当前集群的网络架构说明，"
@@ -538,7 +548,9 @@ class Runtime:
             (direct sends them from KubeDoor itself, without kubeconfig).
             Mutations are prepared exactly first; whether mutations and
             database queries pause for a human decision is configured by the
-            administrator.
+            administrator. In single-session multi-cluster mode use the
+            repeat_on_clusters operation described in the turn context to
+            reuse one set of arguments on the selected clusters.
             """
             try:
                 result = await self.gateway.invoke(ctx, operation, arguments, source,

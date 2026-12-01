@@ -164,3 +164,17 @@ def test_invalid_provider_address_is_controlled_and_does_not_echo_input(entered)
     assert failed.value.status == 400
     assert "private-query" not in str(failed.value)
     assert "private-password" not in str(failed.value)
+
+
+def test_multi_cluster_scope_requires_opt_in_and_has_no_default_resource():
+    selected = {"env": "a", "envs": ["a", "b", "a"]}
+    with pytest.raises(AIError) as denied:
+        normalize_scope(selected)
+    assert denied.value.status == 403
+    assert normalize_scope(selected, allow_multiple=True) == {
+        "env": "a", "envs": ["a", "b"], "namespace": None, "deployment": None, "pod": None,
+    }
+    with pytest.raises(AIError, match="选择至少两个集群"):
+        normalize_scope({**selected, "envs": ["a", "a"]}, allow_multiple=True)
+    with pytest.raises(AIError, match="资源选择器"):
+        normalize_scope({**selected, "namespace": "ops"}, allow_multiple=True)

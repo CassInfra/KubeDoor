@@ -139,6 +139,55 @@ async def test_parallel_interrupt_decisions_restore_only_selected_action():
 
 
 @pytest.mark.asyncio
+async def test_multi_cluster_repeat_resumes_each_approval_without_redispatch():
+    call = AIMessage(content="", tool_calls=[{
+        "name": "kubedoor_tool", "id": "repeat", "type": "tool_call", "args": {
+            "operation": "repeat_on_clusters", "arguments": {
+                "operation": "delete_pod", "arguments": {"namespace": "default", "pod": "test-pod"},
+            },
+        },
+    }])
+    runtime, ctx, provider = setup([call, AIMessage(content="各集群已处理。")])
+    ctx.identity = Identity("admin", "admin")
+    ctx.run["scope"].update(envs=["cluster-a", "cluster-b", "cluster-c"], namespace=None)
+
+    await runtime.run_graph(ctx, provider, "在所选集群处理同一个测试 Pod", None)
+    for env, decision in (("cluster-a", "approve"), ("cluster-b", "reject"), ("cluster-c", "approve")):
+        assert runtime.store.statuses[-1] == "waiting_approval"
+        pending = [action for action in runtime.store.actions.values() if action["state"] == "pending"]
+        assert len(pending) == 1 and pending[0]["preview"]["env"] == env
+        action = pending[0]
+        await runtime.run_graph(ctx, provider, None, {
+            action["interrupt_id"]: {"action_id": action["id"], "decision": decision},
+        })
+
+    assert runtime.store.statuses[-1] == "completed"
+    assert [call.args[0].run["scope"]["env"] for call in runtime.gateway.execute_action.await_args_list] == ["cluster-a", "cluster-c"]
+    assert ctx.run["scope"]["envs"] == ["cluster-a", "cluster-b", "cluster-c"]
+    assert [event["data"]["env"] for event in runtime.store.events if event["type"] == "approval"] == ctx.run["scope"]["envs"]
+    await runtime.gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_cluster_tool_rejects_unselected_targets_before_any_dispatch():
+    runtime, ctx, _ = setup([])
+    ctx.identity = Identity("admin", "admin")
+    ctx.run["scope"].update(envs=["cluster-a", "cluster-b"], namespace=None)
+    with pytest.raises(AIError) as denied:
+        await runtime.gateway.invoke(ctx, "repeat_on_clusters", {
+            "operation": "events", "envs": ["cluster-a", "outside"],
+        })
+    assert denied.value.code == "scope_violation"
+    with pytest.raises(AIError, match="明确指定"):
+        await runtime.gateway.invoke(ctx, "events", {})
+    runtime.gateway.execute_action.assert_not_awaited()
+    result = await runtime.gateway.invoke(ctx, "repeat_on_clusters", {"operation": "events"})
+    assert [row["env"] for row in result["clusters"]] == ["cluster-a", "cluster-b"]
+    assert runtime.gateway.execute_action.await_count == 2
+    await runtime.gateway.close()
+
+
+@pytest.mark.asyncio
 async def test_subagent_mutation_uses_same_approval_gateway():
     delegation = AIMessage(content="", tool_calls=[{"name": "task", "args": {"description": "删除目标 Pod", "subagent_type": "general-purpose"}, "id": "delegate", "type": "tool_call"}])
     mutation = AIMessage(content="", tool_calls=[{"name": "kubedoor_tool", "args": {"operation": "delete_pod", "source": "kubedoor", "arguments": {"namespace": "default", "pod": "p"}}, "id": "child-call", "type": "tool_call"}])

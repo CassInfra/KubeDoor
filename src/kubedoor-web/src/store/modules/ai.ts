@@ -13,6 +13,7 @@ import {
   type AIProvider,
   type AIProviderMode,
   type AIProviderRequest,
+  type AIBatchItem,
   type AIReasoningEffort,
   type AIRun,
   type AIScope,
@@ -21,6 +22,8 @@ import {
   type AIUsage
 } from "@/api/ai";
 import {
+  AI_BATCH_DEFAULT_CONCURRENCY,
+  AI_BATCH_MAX_CONCURRENCY,
   autoApproveStorageKey,
   effectiveProviderMode,
   isTerminalRun,
@@ -221,6 +224,10 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   // Keep an asynchronously generated title visible while an older session
   // list response still contains the server's previous default title.
   const autoTitleOverrides = new Map<string, string>();
+  const batchItems = ref<AIBatchItem[]>([]);
+  const batchRunning = ref(false);
+  const batchPollError = ref("");
+  let batchController: AbortController | null = null;
   let owner = "";
   let assistantId = "";
   const approvalReady = ref(false);
@@ -339,6 +346,11 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   }
 
   function resetForUser() {
+    batchController?.abort();
+    batchController = null;
+    batchItems.value = [];
+    batchRunning.value = false;
+    batchPollError.value = "";
     sessionController?.abort();
     sessionGeneration++;
     listGeneration++;
@@ -1285,6 +1297,154 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   }
 
   /**
+   * 系统管理员批量执行：每个集群新建一个会话、发同一句提示词，各自跑各自的 run。
+   * 不占用当前会话的 activeRun，所以批量跑的时候还能继续看当前会话。
+   * 返回每个集群的会话 / run，页面轮询状态并提供「查看」入口。
+   */
+  /** 排队槽位从提交开始占用，到任务完成、失败或取消时释放。 */
+  async function startBatch(
+    envs: string[],
+    message: string,
+    concurrency = AI_BATCH_DEFAULT_CONCURRENCY
+  ) {
+    if (!bootstrap.value?.is_admin)
+      throw new Error("只有系统管理员可以批量执行。");
+    if (!bootstrap.value.multi_cluster_runs)
+      throw new Error("请先更新 AI 服务以启用批量执行。");
+    if (batchRunning.value) throw new Error("已有一批独立会话正在执行。");
+    if (!configured.value) throw new Error(modelHint.value);
+    const prompt = message.trim();
+    if (!prompt) return [];
+    if (
+      !Number.isInteger(concurrency) ||
+      concurrency < 1 ||
+      concurrency > AI_BATCH_MAX_CONCURRENCY
+    )
+      throw new Error(`并发数须为 1 至 ${AI_BATCH_MAX_CONCURRENCY} 的整数。`);
+    const targets = [...new Set(envs)];
+    if (
+      !targets.length ||
+      targets.some(
+        env => !bootstrap.value?.clusters.some(cluster => cluster.env === env)
+      )
+    )
+      throw new Error("请选择已登记的 K8S 集群。");
+
+    const controller = new AbortController();
+    batchController = controller;
+    const { signal } = controller;
+    const provider = requestProvider();
+    const skills = [...skillIds.value];
+    const memories = selectedMemories.value.map(item => item.id);
+    selectedMemories.value = [];
+    batchItems.value = targets.map(env => ({
+      env,
+      sessionId: "",
+      runId: "",
+      status: "queued"
+    }));
+    const items = batchItems.value;
+    batchRunning.value = true;
+    batchPollError.value = "";
+
+    async function launch(item: AIBatchItem) {
+      item.status = "starting";
+      try {
+        const session = await aiApi.createSession(
+          newAIId(),
+          `批量 · ${item.env}：${prompt.slice(0, 24)}`
+        );
+        if (signal.aborted) return;
+        item.sessionId = session.id;
+        const run = await aiApi.run(
+          session.id,
+          {
+            message: prompt,
+            scope: { ...emptyScope(), env: item.env },
+            provider,
+            skill_ids: skills,
+            memory_ids: memories
+          },
+          newAIId()
+        );
+        item.runId = run.run_id;
+        item.status = run.status;
+      } catch (reason) {
+        item.status = "failed";
+        item.error = errorText(reason);
+      }
+    }
+
+    try {
+      while (
+        !signal.aborted &&
+        items.some(item => !isTerminalRun(item.status))
+      ) {
+        const active = items.filter(
+          item => item.runId && !isTerminalRun(item.status)
+        );
+        const next = items
+          .filter(item => item.status === "queued")
+          .slice(0, concurrency - active.length);
+        if (next.length) {
+          await Promise.all(next.map(launch));
+          if (signal.aborted) break;
+          void refreshSessions().catch(() => undefined);
+        }
+        const pending = items.filter(
+          item => item.runId && !isTerminalRun(item.status)
+        );
+        if (!pending.length) continue;
+        try {
+          const { runs } = await aiApi.runStatuses(
+            pending.map(item => item.runId),
+            signal
+          );
+          if (signal.aborted) break;
+          batchPollError.value = "";
+          const byId = new Map(runs.map(run => [run.run_id, run]));
+          for (const item of pending) {
+            const status = byId.get(item.runId);
+            item.status = status?.status ?? "failed";
+            item.error = status
+              ? status.error || undefined
+              : "任务已不存在或无权查看。";
+            item.snippet = status?.snippet || undefined;
+          }
+        } catch {
+          if (signal.aborted) break;
+          // 状态请求失败不释放槽位，避免把还在运行的任务当成失败并启动更多任务。
+          batchPollError.value = "暂时无法刷新状态，将自动重试。";
+        }
+        const remaining = pending.filter(
+          item => !isTerminalRun(item.status)
+        ).length;
+        if (
+          remaining &&
+          (remaining === concurrency ||
+            !items.some(item => item.status === "queued"))
+        ) {
+          await new Promise<void>(resolve => {
+            function finish() {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            }
+            const timer = setTimeout(finish, 3000);
+            signal.addEventListener("abort", finish, { once: true });
+          });
+        }
+      }
+      return items;
+    } finally {
+      if (batchController === controller) {
+        batchController = null;
+        batchRunning.value = false;
+      }
+    }
+  }
+
+  /**
    * replaceLast：重新生成 / 编辑后重发，服务端替换最后一轮；
    * scope / memoryIds 不传时用当前选择（重新生成时沿用原来那一轮的）
    */
@@ -1301,9 +1461,18 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       throw new Error("正在核验会话状态，请稍后发送；可以继续输入或切换会话。");
     if (!configured.value) throw new Error(modelHint.value);
     const target = options.scope ?? scope.value;
+    const targets = target.envs ?? [target.env];
+    if (target.envs) {
+      if (!bootstrap.value?.is_admin)
+        throw new Error("只有系统管理员可以批量执行。");
+      if (!bootstrap.value.multi_cluster_runs)
+        throw new Error("请先更新 AI 服务以启用批量执行。");
+    }
     if (
       !target.env ||
-      !bootstrap.value?.clusters.some(cluster => cluster.env === target.env)
+      targets.some(
+        env => !bootstrap.value?.clusters.some(cluster => cluster.env === env)
+      )
     )
       throw new Error("请选择已登记的 K8S 集群。");
     error.value = "";
@@ -1593,6 +1762,10 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     removeSelectedMemory,
     summarizeMemory,
     send,
+    startBatch,
+    batchItems,
+    batchRunning,
+    batchPollError,
     regenerate,
     ask,
     pendingInput,
