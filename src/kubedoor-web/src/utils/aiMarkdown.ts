@@ -255,6 +255,8 @@ export interface NetworkPathSpec {
   type: "network-path";
   title?: unknown;
   summary?: unknown;
+  /** VPC / 集群 / 命名空间这类容器，画成外框，不占路径上的一跳 */
+  scope?: unknown;
   source?: unknown;
   hops?: unknown;
   target?: unknown;
@@ -452,11 +454,19 @@ export function isNetworkPathSpec(spec: unknown): spec is NetworkPathSpec {
  * Fixed left-to-right network path template. The model supplies labels only;
  * coordinates, colors and truncation are decided here so web and share page agree.
  */
+function pathScope(value: unknown): { label: string; sub: string } | null {
+  const record = asRecord(value);
+  const label = clipText(record.label, 40);
+  if (!label) return null;
+  return { label, sub: clipText(record.sub, 60) };
+}
+
 export function renderNetworkPathSvg(spec: unknown): string | null {
   if (!isNetworkPathSpec(spec)) return null;
   const raw = spec;
   const title = clipText(raw.title, 34) || "网络路径";
   const summary = clipText(raw.summary, 46);
+  const scope = pathScope(raw.scope);
   const nodes: PathNode[] = [pathNode(raw.source, "起点")];
   if (Array.isArray(raw.hops)) {
     for (const hop of raw.hops) nodes.push(pathNode(hop, "节点"));
@@ -471,8 +481,10 @@ export function renderNetworkPathSvg(spec: unknown): string | null {
   );
   const total = count * width + gap * (count - 1);
   const startX = 40 + (600 - total) / 2;
-  const top = 92;
-  const height = 274;
+  // 有 scope 时节点整体下移，外面套一层容器；结论条跟着下移
+  const top = scope ? 116 : 92;
+  const verdictTop = scope ? 222 : 186;
+  const height = scope ? 310 : 274;
 
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 ${height}" width="100%" role="img">`,
@@ -484,6 +496,20 @@ export function renderNetworkPathSvg(spec: unknown): string | null {
     parts.push(
       `<text x="40" y="56" style="${textStyle(12, 400, "#5F5E5A")}">${text(summary, 80)}</text>`
     );
+  }
+
+  if (scope) {
+    parts.push(
+      `<rect x="40" y="70" width="600" height="134" rx="14" fill="#E6F1FB" stroke="#85B7EB" stroke-width="0.5"/>`
+    );
+    parts.push(
+      `<text x="56" y="88" style="${textStyle(13, 500, "#0C447C")}">${escapeHtml(scope.label)}</text>`
+    );
+    if (scope.sub) {
+      parts.push(
+        `<text x="56" y="106" style="${textStyle(12, 400, "#185FA5")}">${escapeHtml(scope.sub)}</text>`
+      );
+    }
   }
 
   shown.forEach((node, index) => {
@@ -542,14 +568,14 @@ export function renderNetworkPathSvg(spec: unknown): string | null {
   const verdictText = clipText(verdictRaw.text, 88);
   const lines = splitLines(verdictText, 44);
   parts.push(
-    `<rect x="40" y="186" width="600" height="68" rx="8" fill="${verdictColors.fill}" stroke="${verdictColors.stroke}" stroke-width="0.5"/>`
+    `<rect x="40" y="${verdictTop}" width="600" height="68" rx="8" fill="${verdictColors.fill}" stroke="${verdictColors.stroke}" stroke-width="0.5"/>`
   );
   parts.push(
-    `<text x="56" y="210" style="${textStyle(12, 500, verdictColors.text)}">${VERDICT_LABELS[verdict]}</text>`
+    `<text x="56" y="${verdictTop + 24}" style="${textStyle(12, 500, verdictColors.text)}">${VERDICT_LABELS[verdict]}</text>`
   );
   (lines.length ? lines : [""]).forEach((line, index) => {
     parts.push(
-      `<text x="56" y="${232 + index * 18}" style="${textStyle(13, 400, "#2C2C2A")}">${text(line, 48)}</text>`
+      `<text x="56" y="${verdictTop + 46 + index * 18}" style="${textStyle(13, 400, "#2C2C2A")}">${text(line, 48)}</text>`
     );
   });
   parts.push("</svg>");

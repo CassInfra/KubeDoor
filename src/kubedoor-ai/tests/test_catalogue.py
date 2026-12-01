@@ -30,6 +30,7 @@ CONTRACTS = [
     ("net_resolve", {"names": ["a.example.com", "b.example.com"], "family": "4"}, "GET", "/api/agent/net/resolve", {"names": "a.example.com,b.example.com", "family": "4"}, None),
     ("net_tcp", {"host": "db.example.com", "port": 5432}, "GET", "/api/agent/net/tcp", {"host": "db.example.com", "port": "5432"}, None),
     ("istio_routes", {"host": "beta-wms.casstime.com", "namespace": "istio-system"}, "GET", "/api/agent/istio-routes", {"host": "beta-wms.casstime.com", "namespace": "istio-system"}, None),
+    ("cluster_architecture", {}, "GET", "/api/ai/internal/cluster-architecture", {}, None),
     ("resource_content", {"namespace": "ops", "resource_type": "CronJob", "resource_name": "backup"}, "GET", "/api/agent/res/content", {"namespace": "ops", "resource_type": "cronjob", "resource_name": "backup"}, None),
     ("resource_apply", {"yaml_content": YAML, "method": "apply"}, "POST", "/api/agent/res/ops", {"method": "apply"}, {"yaml_content": YAML}),
     ("resource_delete", {"namespace": "ops", "resource_type": "persistentvolumeclaim", "resource_name": "data"}, "DELETE", "/api/agent/res/delete", {"namespace": "ops", "resource_type": "pvc", "resource_name": "data"}, None),

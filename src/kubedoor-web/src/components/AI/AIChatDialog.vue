@@ -2,6 +2,14 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { useMediaQuery } from "@vueuse/core";
 import { ElMessage, ElMessageBox } from "element-plus";
+import {
+  ArrowDown,
+  Close,
+  FullScreen,
+  InfoFilled,
+  ScaleToOriginal,
+  Share
+} from "@element-plus/icons-vue";
 import { useAIStoreHook } from "@/store/modules/ai";
 import {
   CONTEXT_HINT_RATIO,
@@ -30,6 +38,7 @@ import AIBrandAvatar from "./AIBrandAvatar.vue";
 import AISessionExportDialog from "./AISessionExportDialog.vue";
 import AIMessageFeedback from "./AIMessageFeedback.vue";
 import AISessionTags from "./AISessionTags.vue";
+import AIShareDialog from "./AIShareDialog.vue";
 import type { AITag } from "@/api/aiQuality";
 import { getUsers } from "@/api/system";
 
@@ -116,6 +125,8 @@ const baseList = computed(() =>
 );
 const exportVisible = ref(false);
 const exportingList = ref(false);
+const shareVisible = ref(false);
+const maximized = ref(false);
 const currentTags = computed<AITag[]>(
   () =>
     (readOnlyActive.value
@@ -164,6 +175,9 @@ const canExport = computed(
 const skillLabel = (name: string) =>
   ai.bootstrap?.skills.find(skill => (skill.id || skill.name) === name)?.name ||
   name;
+const skillDescription = (name: string) =>
+  ai.bootstrap?.skills.find(skill => (skill.id || skill.name) === name)
+    ?.description || "使用此 Skill";
 const role = (message: AIMessage) => aiRoleLabel(message.role);
 // 普通用户自己的会话保持「你」；管理员全量视图和只读视图显示「姓名（工号）」
 const messageRoleName = (message: AIMessage) => {
@@ -233,6 +247,7 @@ watch(
     summaryGeneration++;
     memoryEditorVisible.value = false;
     memoryVisible.value = false;
+    shareVisible.value = false;
     memoryDraft.value = { title: "", content: "" };
   }
 );
@@ -269,6 +284,10 @@ async function summarize() {
   }
 }
 
+function handleMemoryCommand(command: string) {
+  if (command === "summarize") void summarize();
+  else if (command === "import") memoryVisible.value = true;
+}
 function toolGroupKeys(message: AIMessage) {
   // Cards retain their ID when later events add approval/action metadata.
   // Keep every card as an anchor so parallel history reordering is harmless.
@@ -405,18 +424,20 @@ async function newSession() {
     showSessions.value = false;
   });
 }
-async function rename() {
+/** 按会话里第一条用户提问用 AI 重新生成名称 */
+async function updateTitle() {
   const session = selectedSession.value;
   if (!session || readOnlyActive.value) return;
   await action(async () => {
-    const { value } = await ElMessageBox.prompt("输入会话名称", "重命名会话", {
-      inputValue: session.title,
-      inputPattern: /\S/,
-      inputErrorMessage: "名称不能为空"
-    });
-    await ai.renameSession(session.id, value);
+    const title = await ai.regenerateSessionTitle(session.id);
+    if (!title) return;
     const listed = allList.value.find(item => item.id === session.id);
-    if (listed) listed.title = value.trim();
+    if (listed) listed.title = title;
+    if (searchResults.value) {
+      const found = searchResults.value.find(item => item.id === session.id);
+      if (found) found.title = title;
+    }
+    ElMessage.success("会话名称已更新。");
   });
 }
 /**
@@ -439,27 +460,18 @@ async function remove() {
   });
 }
 /**
- * 系统管理员在全量视图里删除（包括自己的会话）：彻底删除，二次确认（第二层要输入会话标题）。
+ * 系统管理员在全量视图里删除（包括自己的会话）：彻底删除，一次确认。
  * 会话、消息、工具调用记录、运行记录都会从数据库删除，不可恢复
  */
 async function purge(session: AISession) {
   await action(async () => {
     await ElMessageBox.confirm(
-      `确定彻底删除会话“${session.title}”？`,
+      `确定彻底删除会话“${session.title}”？会话、消息、工具调用记录、运行记录都会从数据库删除，且不可恢复。`,
       "彻底删除会话",
-      { type: "warning", confirmButtonText: "继续", cancelButtonText: "取消" }
-    );
-    const title = (session.title || "新会话").trim();
-    await ElMessageBox.prompt(
-      `这是真实删除：会话、消息、工具调用记录、运行记录都会从数据库删除，且不可恢复。请输入会话标题「${title}」确认。`,
-      "二次确认：不可恢复",
       {
         type: "warning",
         confirmButtonText: "彻底删除",
-        cancelButtonText: "取消",
-        inputPlaceholder: title,
-        inputValidator: value =>
-          (value || "").trim() === title || "输入的会话标题不一致，不会删除"
+        cancelButtonText: "取消"
       }
     );
     await ai.purgeSession(session.id);
@@ -555,6 +567,9 @@ watch(
     if (readOnlyActive.value && id && id !== previous) closeReadOnly();
   }
 );
+watch(readOnlyActive, value => {
+  if (value) shareVisible.value = false;
+});
 const listedSessions = computed(() => searchResults.value ?? baseList.value);
 const sessionTitle = (session: AISession) =>
   `${session.title || "新会话"}${
@@ -669,6 +684,20 @@ const canPublicShare = computed(
     !ai.publishingPublic &&
     !operating.value
 );
+const publicShared = computed(() =>
+  ai.publicShareUrl !== undefined
+    ? !!ai.publicShareUrl
+    : !!selectedSession.value?.public_shared
+);
+const anyShared = computed(() => shareChecked.value || publicShared.value);
+const shareButtonDisabled = computed(
+  () => !selectedSession.value || !!selectedSession.value.draft
+);
+const loginShareLink = computed(() =>
+  ai.shareCode
+    ? shareLink(window.location.origin, window.location.pathname, ai.shareCode)
+    : ""
+);
 /** 全量列表和搜索结果不在 store 里，分享标记变了要在这里同步 */
 function patchListed(id: string, patch: Partial<AISession>) {
   for (const list of [allList.value, searchResults.value]) {
@@ -719,8 +748,8 @@ async function toggleShare(value: string | number | boolean) {
     const code = await ai.setShare(!!value);
     // 自己的列表由 store 更新；全量列表 / 搜索结果在这里跟着改
     patchListed(id, { shared: !!code });
-    if (code) await copyShareLink(code);
-    else if (!value) ElMessage.success("已关闭分享，原链接已失效。");
+    if (code) ElMessage.success("登录分享已开启，链接已生成。");
+    else ElMessage.success("已关闭登录分享，原链接已失效。");
   });
 }
 async function copyPublicShareLink(url = ai.publicShareUrl) {
@@ -747,9 +776,9 @@ async function publishPublicShare() {
         cancelButtonText: "取消"
       }
     );
-    const result = await ai.publishPublicShare();
+    await ai.publishPublicShare();
     patchListed(ai.sessionId, { public_shared: true });
-    await copyPublicShareLink(result.public_url);
+    ElMessage.success("公网分享已开启，链接已生成。");
   });
 }
 async function unpublishPublicShare() {
@@ -779,12 +808,14 @@ const decide = (id: string, decision: "approve" | "reject") => {
   if (readOnlyActive.value) return Promise.resolve();
   return action(() => ai.decide(id, decision));
 };
-const canRename = computed(
+const canUpdateTitle = computed(
   () =>
     !!selectedSession.value &&
+    !selectedSession.value.draft &&
     !readOnlyActive.value &&
     !ai.busy &&
-    !operating.value
+    !operating.value &&
+    ai.messages.some(item => item.role === "user")
 );
 // 删除按钮：普通视图软删除；管理员全量视图里（自己的会话或只读的他人会话）彻底删除
 const canDelete = computed(
@@ -810,7 +841,8 @@ watch(
 watch(
   () => ai.visible,
   value => {
-    if (value && allSessions.value) void loadAllSessions();
+    if (!value) maximized.value = false;
+    else if (allSessions.value) void loadAllSessions();
   }
 );
 </script>
@@ -821,7 +853,8 @@ watch(
     class="kubedoor-ai-dialog"
     width="90vw"
     top="2vh"
-    :fullscreen="mobile"
+    :fullscreen="mobile || maximized"
+    :show-close="false"
     append-to-body
     :close-on-click-modal="false"
     :close-on-press-escape="false"
@@ -889,6 +922,25 @@ watch(
           >
         </div>
       </div>
+      <div class="dialog-tools">
+        <el-button
+          class="dialog-tool"
+          link
+          :icon="Close"
+          title="关闭"
+          aria-label="关闭"
+          @click="ai.visible = false"
+        />
+        <el-button
+          v-if="!mobile"
+          class="dialog-tool"
+          link
+          :icon="maximized ? ScaleToOriginal : FullScreen"
+          :title="maximized ? '还原' : '最大化'"
+          :aria-label="maximized ? '还原' : '最大化'"
+          @click="maximized = !maximized"
+        />
+      </div>
     </template>
 
     <div v-loading="ai.loading && !ai.bootstrap" class="ai-body">
@@ -907,7 +959,10 @@ watch(
         :closable="false"
         show-icon
       />
-      <div v-if="ai.bootstrap?.enabled" class="ai-workspace">
+      <div
+        v-if="ai.bootstrap?.enabled"
+        :class="['ai-workspace', { 'is-maximized': maximized && !mobile }]"
+      >
         <aside :class="['session-sidebar', { 'mobile-open': showSessions }]">
           <el-button
             type="primary"
@@ -926,15 +981,6 @@ watch(
             placeholder="搜索标题或消息内容"
             aria-label="搜索会话"
           />
-          <!-- 系统管理员：查看所有用户的会话（含已软删除的），他人会话只能查看和导出 -->
-          <el-checkbox
-            v-if="isAdmin"
-            v-model="allSessions"
-            class="all-sessions"
-            size="small"
-            title="系统管理员：列表显示所有用户的会话（含已删除的）。他人的会话只能查看和导出复盘包；删除（包括自己的会话）是彻底删除，需要二次确认"
-            >查看所有用户的会话</el-checkbox
-          >
           <div v-loading="searching || allLoading" class="session-list">
             <button
               v-for="session in listedSessions"
@@ -995,8 +1041,12 @@ watch(
             </p>
           </div>
           <div class="session-actions">
-            <el-button link :disabled="!canRename" @click="rename"
-              >重命名</el-button
+            <el-button
+              link
+              :disabled="!canUpdateTitle"
+              title="根据第一条提问用 AI 重新生成名称"
+              @click="updateTitle"
+              >更新名称</el-button
             >
             <el-button
               link
@@ -1012,19 +1062,24 @@ watch(
               :disabled="!canDelete"
               :title="
                 purgeTarget
-                  ? '彻底删除：会话、消息、工具调用记录都从数据库删除，不可恢复（需要二次确认）'
+                  ? '彻底删除：会话、消息、工具调用记录都从数据库删除，不可恢复'
                   : '删除当前会话'
               "
               @click="remove"
               >{{ purgeTarget ? "彻底删除" : "删除" }}</el-button
             >
           </div>
-          <p class="sidebar-note">
-            {{
-              allSessions
-                ? "系统管理员视图：显示所有用户的会话（含已删除）。他人会话只能查看和导出；这里删除（包括自己的会话）是彻底删除。"
-                : "历史保存在服务端，仅当前账号可见。"
-            }}
+          <!-- 系统管理员：查看所有用户的会话（含已软删除的），他人会话只能查看和导出 -->
+          <el-checkbox
+            v-if="isAdmin"
+            v-model="allSessions"
+            class="all-sessions"
+            size="small"
+            title="显示所有用户的会话（含已删除）"
+            >查看所有用户的会话</el-checkbox
+          >
+          <p v-if="allSessions" class="sidebar-note admin-view">
+            系统管理员视图
           </p>
         </aside>
 
@@ -1053,7 +1108,32 @@ watch(
             >
               <!-- Skills 和资源选择排在同一行 -->
               <label v-if="ai.bootstrap.skills.length" class="skill-field">
-                <span>Skills</span>
+                <span class="skill-label">
+                  Skills
+                  <el-tooltip
+                    v-if="ai.skillIds.length"
+                    placement="top"
+                    :show-after="200"
+                  >
+                    <template #content>
+                      <div class="skill-tooltip-list">
+                        <div
+                          v-for="id in ai.skillIds"
+                          :key="id"
+                          class="skill-tooltip-item"
+                        >
+                          <strong>{{ skillLabel(id) }}</strong>
+                          <span>{{ skillDescription(id) }}</span>
+                        </div>
+                      </div>
+                    </template>
+                    <el-icon
+                      class="skill-info"
+                      aria-label="查看已选 Skills 说明"
+                      ><InfoFilled
+                    /></el-icon>
+                  </el-tooltip>
+                </span>
                 <el-select
                   v-model="ai.skillIds"
                   multiple
@@ -1075,26 +1155,7 @@ watch(
                 </el-select>
               </label>
             </AIScopeSelector>
-            <div v-if="ai.skillIds.length" class="skill-descriptions">
-              <span v-for="id in ai.skillIds" :key="id"
-                >{{ skillLabel(id) }}：{{
-                  ai.bootstrap.skills.find(
-                    skill => (skill.id || skill.name) === id
-                  )?.description || "使用此 Skill"
-                }}</span
-              >
-            </div>
           </div>
-          <AISessionTags
-            v-if="selectedSession?.id && !selectedSession.draft"
-            class="session-tags"
-            :session-id="selectedSession.id"
-            :tags="currentTags"
-            :suggestions="currentTagSuggestions"
-            :disabled="readOnlyActive"
-            @update="updateTags"
-          />
-
           <div
             ref="scrollRef"
             v-loading="viewLoading && !viewMessages.length"
@@ -1306,65 +1367,19 @@ watch(
               <span v-else class="readonly-composer-hint"
                 >只读查看中 · 可以导出复盘包</span
               >
+              <AISessionTags
+                v-if="selectedSession?.id && !selectedSession.draft"
+                class="session-tags"
+                :session-id="selectedSession.id"
+                :tags="currentTags"
+                :suggestions="currentTagSuggestions"
+                :disabled="readOnlyActive"
+                @update="updateTags"
+              />
               <div class="memory-actions">
-                <template v-if="!readOnlyActive">
-                  <el-checkbox
-                    :model-value="shareChecked"
-                    :disabled="!canShare"
-                    class="share-toggle"
-                    title="开启后生成分享链接，登录用户凭链接查看这个会话"
-                    @change="toggleShare"
-                    >分享</el-checkbox
-                  >
-                  <el-button
-                    v-if="shareChecked && ai.shareCode"
-                    link
-                    type="primary"
-                    title="复制这个会话的分享链接"
-                    @click="copyShareLink()"
-                    >复制链接</el-button
-                  >
-                  <el-button
-                    v-if="ai.publicShareUrl"
-                    link
-                    type="success"
-                    title="复制公网分享链接"
-                    @click="copyPublicShareLink()"
-                    >公网链接</el-button
-                  >
-                  <el-button
-                    v-if="ai.publicShareUrl"
-                    link
-                    type="primary"
-                    :loading="ai.publishingPublic"
-                    :disabled="!canPublicShare"
-                    title="用当前内容重新发布快照，生成新链接"
-                    @click="publishPublicShare"
-                    >更新快照</el-button
-                  >
-                  <el-button
-                    v-if="ai.publicShareUrl"
-                    link
-                    type="danger"
-                    title="取消公网分享，删除 Cloudflare 上的快照"
-                    @click="unpublishPublicShare"
-                    >取消公网</el-button
-                  >
-                  <el-button
-                    v-else
-                    link
-                    type="primary"
-                    :loading="ai.publishingPublic"
-                    :disabled="!canPublicShare"
-                    title="发布成不需要登录的公网快照"
-                    @click="publishPublicShare"
-                    >公网分享</el-button
-                  >
-                </template>
                 <!-- 复盘：导出这次会话（含工具输出 / 提示词 / Skills / 工具目录）给编码 Agent 分析，所有者和管理员都能用 -->
                 <el-button
-                  link
-                  type="primary"
+                  class="review-button"
                   :disabled="!canExport"
                   title="导出会话复盘包（Markdown）：包含工具调用、当时的系统提示词、Skills 和工具目录，交给编码 Agent 分析并改进"
                   @click="exportVisible = true"
@@ -1372,14 +1387,37 @@ watch(
                 >
                 <template v-if="!readOnlyActive">
                   <el-button
-                    :loading="ai.summarizingMemory"
-                    :disabled="!canSummarize"
-                    @click="summarize"
-                    >总结为记忆</el-button
+                    :class="['share-trigger', { 'is-shared': anyShared }]"
+                    :disabled="shareButtonDisabled"
+                    title="管理登录分享和公网分享"
+                    @click="shareVisible = true"
                   >
-                  <el-button @click="memoryVisible = true"
-                    >引入记忆（{{ ai.selectedMemories.length }}）</el-button
+                    <el-icon class="share-trigger-icon"><Share /></el-icon>
+                    {{ anyShared ? "已分享" : "分享" }}
+                  </el-button>
+                  <el-dropdown
+                    trigger="click"
+                    placement="top"
+                    @command="handleMemoryCommand"
                   >
+                    <el-button class="memory-trigger">
+                      记忆
+                      <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                    </el-button>
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item
+                          command="summarize"
+                          :disabled="!canSummarize"
+                        >
+                          {{ ai.summarizingMemory ? "总结中…" : "总结为记忆" }}
+                        </el-dropdown-item>
+                        <el-dropdown-item command="import">
+                          引入记忆（{{ ai.selectedMemories.length }}）
+                        </el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
                   <el-button
                     v-if="ai.busy"
                     type="danger"
@@ -1424,6 +1462,24 @@ watch(
       :secret="ai.provider.api_key"
       @saved="ElMessage.success('记忆已保存，可通过引入记忆选择。')"
     />
+    <AIShareDialog
+      v-model="shareVisible"
+      :login-shared="shareChecked"
+      :login-link="loginShareLink"
+      :login-busy="ai.sharing"
+      :login-disabled="!canShare"
+      :public-shared="publicShared"
+      :public-link="ai.publicShareUrl || ''"
+      :public-busy="ai.publishingPublic"
+      :public-disabled="!canPublicShare"
+      @update:login-shared="toggleShare"
+      @update:public-shared="
+        value => (value ? publishPublicShare() : unpublishPublicShare())
+      "
+      @copy-login="copyShareLink()"
+      @copy-public="copyPublicShareLink()"
+      @update-public="publishPublicShare"
+    />
     <AISessionExportDialog
       v-model="exportVisible"
       :session="selectedSession || null"
@@ -1439,6 +1495,7 @@ watch(
   display: flex;
   flex-direction: column;
   max-height: 96dvh;
+  padding: 0 20px 12px;
   margin-bottom: 2vh;
 
   .el-dialog__body {
@@ -1451,7 +1508,7 @@ watch(
 
   .el-dialog__header {
     flex-shrink: 0;
-    padding-right: 32px;
+    padding: 6px 28px 6px 0;
     margin-right: 0;
   }
 
@@ -1469,6 +1526,34 @@ watch(
   gap: 10px;
   align-items: center;
   min-height: 34px;
+}
+
+.dialog-tools {
+  position: absolute;
+  top: 2px;
+  right: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.dialog-tool {
+  --el-button-hover-text-color: var(--el-text-color-secondary);
+  --el-button-active-text-color: var(--el-text-color-secondary);
+
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  font-size: 16px;
+  color: var(--el-text-color-secondary);
+  border: none;
+
+  &:hover,
+  &:focus {
+    color: var(--el-text-color-secondary);
+    background: var(--el-fill-color-light);
+  }
 }
 
 // 标题用和头像同一套颜色的渐变字，颜色缓慢流动
@@ -1545,6 +1630,10 @@ watch(
   height: min(85dvh, 1000px);
   min-height: 0;
   border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.ai-workspace.is-maximized {
+  height: calc(100dvh - 62px);
 }
 
 .session-sidebar {
@@ -1656,9 +1745,14 @@ watch(
 
 .session-actions {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding-top: 10px;
   border-top: 1px solid var(--el-border-color-lighter);
+
+  .el-button + .el-button {
+    margin-left: 0;
+  }
 }
 
 .sidebar-note,
@@ -1667,6 +1761,11 @@ watch(
   font-size: 12px;
   line-height: 1.6;
   color: var(--el-text-color-secondary);
+}
+
+.admin-view {
+  font-weight: 600;
+  color: var(--el-color-primary);
 }
 
 .conversation {
@@ -1703,8 +1802,10 @@ watch(
   min-width: 0;
   max-width: 260px;
 
-  > span {
-    display: block;
+  .skill-label {
+    display: flex;
+    gap: 4px;
+    align-items: center;
     margin-bottom: 6px;
     font-size: 12px;
     color: var(--el-text-color-regular);
@@ -1715,13 +1816,35 @@ watch(
   }
 }
 
-.skill-descriptions {
+.skill-info {
+  color: var(--el-color-info);
+  cursor: help;
+
+  &:hover {
+    color: var(--el-color-primary);
+  }
+}
+
+.skill-tooltip-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 8px;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
+  gap: 8px;
+  max-width: 320px;
+}
+
+.skill-tooltip-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  strong {
+    font-weight: 600;
+  }
+
+  span {
+    line-height: 1.5;
+    opacity: 0.75;
+  }
 }
 
 .message-list {
@@ -1850,6 +1973,10 @@ watch(
   margin-top: 10px;
 }
 
+.session-tags {
+  min-width: 0;
+}
+
 .memory-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1862,9 +1989,25 @@ watch(
   margin-left: 0;
 }
 
-.share-toggle {
-  height: 32px;
-  margin-right: 0;
+.share-trigger {
+  font-weight: 500;
+
+  &.is-shared {
+    color: var(--el-color-primary);
+    background: var(--el-color-primary-light-9);
+    border-color: var(--el-color-primary-light-5);
+
+    &:hover,
+    &:focus {
+      color: var(--el-color-primary);
+      background: var(--el-color-primary-light-8);
+      border-color: var(--el-color-primary);
+    }
+  }
+}
+
+.share-trigger-icon {
+  margin-right: 4px;
 }
 
 .model-missing {

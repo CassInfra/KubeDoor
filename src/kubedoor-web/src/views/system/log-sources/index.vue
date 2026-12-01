@@ -16,7 +16,6 @@ import {
   getLogSourcesConfig,
   saveLogSourcesConfig
 } from "@/api/system";
-import ArchitectureCard from "./components/ArchitectureCard.vue";
 import ClustersCard from "./components/ClustersCard.vue";
 import ConnectionsCard from "./components/ConnectionsCard.vue";
 import CorrelationsCard from "./components/CorrelationsCard.vue";
@@ -349,7 +348,11 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           :scans="scans"
         />
         <CorrelationsCard id="log-sources-correlations" v-model:form="form" />
-        <ArchitectureCard id="log-sources-architecture" v-model:form="form" />
+        <el-alert type="info" show-icon :closable="false" class="architecture-moved">
+          <template #title>
+            网络架构说明已移到「AI助手 → 网络架构」页签；这里只负责历史日志源。
+          </template>
+        </el-alert>
 
         <!-- 保存：内容超过一屏时固定在底部 -->
         <el-affix position="bottom" :offset="0">
@@ -376,6 +379,10 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 .system-log-sources {
   max-width: 1280px;
   padding: 16px 16px 0;
+
+  .architecture-moved {
+    margin-top: 12px;
+  }
 
   @media (width <= 640px) {
     padding: 8px 8px 0;

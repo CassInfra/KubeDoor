@@ -29,6 +29,7 @@ from auth import audit, permissions
 from auth.context import client_ip
 from func_manager.deployment_control import deployment_control as control_status, valid_target
 from general_settings.probe import basic_auth_header
+import cluster_architecture as cluster_arch_config
 
 # AI 只读查询 MySQL / Redis / ES(kubedoor-tools 的 data.py);参数里有服务端填入的明文密码,请求体不能写进日志
 DATA_OPERATIONS = ("mysql", "redis", "elasticsearch")
@@ -153,6 +154,11 @@ def register_routes(app, clients, utils):
         # 集群别名在 Web 的 Agent 管理页维护,AI 助手按别名识别用户说的是哪个集群;库里还没有的集群给空列表
         aliases = await utils.get_k8s_aliases()
         envs = sorted(set(aliases) | set(clients))
+        # 每轮只给模型一个短摘要；全文由 cluster_architecture 工具按需取。读失败不影响集群列表
+        try:
+            arch_cfg = await cluster_arch_config.load_config()
+        except Exception:
+            arch_cfg = cluster_arch_config.merged({})
         return web.json_response({
             "enabled": True,
             "username": principal.username, "permission": principal.role, "role": principal.role,
@@ -165,7 +171,8 @@ def register_routes(app, clients, utils):
                           "data_tools": bool(clients.get(env, {}).get("data_tools")),
                           "ver": clients.get(env, {}).get("ver", ""),
                           "permission": principal.permission(env),
-                          "aliases": aliases.get(env, [])}
+                          "aliases": aliases.get(env, []),
+                          "architecture_summary": cluster_arch_config.summary_for(arch_cfg, env)}
                          for env in envs if principal.can_read(env)],
             # 时序库类型和集群标签 key 取通用配置的当前值
             "prom_type": utils.prom_type(), "prom_label_key": utils.tag_key(),

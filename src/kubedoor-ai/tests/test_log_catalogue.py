@@ -641,7 +641,7 @@ def test_unknown_parameters_without_a_hint_are_rejected_too():
 
 SKILL = SKILLS_ROOT / "kubedoor-logs" / "SKILL.md"
 SKILL_DESCRIPTION = ("查容器标准输出之外的历史日志：按管理员登记的 ClickHouse / Elasticsearch 日志源（访问日志、网关日志、业务日志）"
-                     "按时间、服务、关键字查明细和统计，归纳报错模式，按请求 ID 跨入口、网关、服务串起一次请求，结合网络架构说明定位问题。")
+                     "按时间、服务、关键字查明细和统计，归纳报错模式，按请求 ID 跨入口、网关、服务串起一次请求，结合 `cluster_architecture` 网络架构说明定位问题。")
 
 
 def test_logs_skill_is_registered_with_a_valid_frontmatter():

@@ -306,17 +306,8 @@ class Service:
         title = str(title).strip()[:200] or "新会话"
         return await self.store.one("INSERT INTO kubedoor_ai_sessions(id,username,title,idempotency_key) VALUES($1::uuid,$2,$3,$4) ON CONFLICT(username,idempotency_key) DO UPDATE SET username=EXCLUDED.username RETURNING *", str(uuid.uuid4()), identity.username, title, key)
 
-    async def generate_session_title(self, identity, session_id, message, provider_raw):
-        """Generate a short title independently of the active conversation run.
-
-        This endpoint is deliberately best-effort: the chat request has already
-        been accepted before this method is called, and a title failure must not
-        affect the run or its stream. The conditional update also preserves a
-        title that the user renamed while the model was responding.
-        """
-        if not isinstance(message, str) or not message.strip() or len(message) > 100000:
-            raise AIError("首条消息不能为空", 400, "invalid_title_request")
-        session = await self.store.session(session_id, identity)
+    async def _title_from_message(self, message, provider_raw):
+        """用一条消息生成 4~5 个字的标题；模型失败返回 None。"""
         provider = self.provider(provider_raw)
         prompt = (
             "使用四到五个字直接返回这句话的简要主题，不要解释、不要标点、"
@@ -332,7 +323,7 @@ class Service:
                 timeout=20,
             )
         except Exception:
-            return {"id": session_id, "title": session["title"], "generated": False}
+            return None
         value = getattr(response, "content", "")
         if isinstance(value, list):
             value = "".join(
@@ -340,7 +331,7 @@ class Service:
                 if isinstance(item, dict) and isinstance(item.get("text"), str)
             )
         if not isinstance(value, str):
-            return {"id": session_id, "title": session["title"], "generated": False}
+            return None
         # Keep the model's requested plain-text shape even when a provider adds
         # quotes, Markdown fences, punctuation, or a short explanation.
         title = value.replace("```", "").strip().splitlines()[0].strip()
@@ -349,7 +340,22 @@ class Service:
         title = re.sub(r"[\s，。！？；：:,.!?;、]+", "", title)
         if not title:
             title = "闲聊"
-        title = title[:20]
+        return title[:20]
+
+    async def generate_session_title(self, identity, session_id, message, provider_raw):
+        """Generate a short title independently of the active conversation run.
+
+        This endpoint is deliberately best-effort: the chat request has already
+        been accepted before this method is called, and a title failure must not
+        affect the run or its stream. The conditional update also preserves a
+        title that the user renamed while the model was responding.
+        """
+        if not isinstance(message, str) or not message.strip() or len(message) > 100000:
+            raise AIError("首条消息不能为空", 400, "invalid_title_request")
+        session = await self.store.session(session_id, identity)
+        title = await self._title_from_message(message, provider_raw)
+        if title is None:
+            return {"id": session_id, "title": session["title"], "generated": False}
         row = await self.store.one(
             "UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() "
             "WHERE id=$1::uuid AND username=$3 AND title='新会话' "
@@ -360,6 +366,24 @@ class Service:
             current = await self.store.session(session_id, identity)
             return {"id": session_id, "title": current["title"], "generated": False}
         return {**row, "generated": True}
+
+    async def regenerate_session_title(self, identity, session_id, provider_raw):
+        """按会话里第一条用户提问重新生成标题，覆盖当前标题。"""
+        await self.store.session(session_id, identity)
+        row = await self.store.one(
+            "SELECT content FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND role='user' "
+            "AND replaced_at IS NULL ORDER BY created_at,id LIMIT 1", session_id)
+        message = (row or {}).get("content")
+        if not isinstance(message, str) or not message.strip():
+            raise AIError("会话还没有用户提问，无法生成标题", 400, "invalid_title_request")
+        title = await self._title_from_message(message, provider_raw)
+        if title is None:
+            raise AIError("标题生成失败，请稍后重试", 502, "title_generation_failed")
+        updated = await self.store.one(
+            "UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() "
+            "WHERE id=$1::uuid AND username=$3 RETURNING id,title,updated_at",
+            session_id, title, identity.username)
+        return {**updated, "generated": True}
 
     async def new_run(self, identity, session_id, scope, origin="chat", skill_ids=None, key=None, memory_ids=None, channel="web"):
         if channel == "web":
@@ -398,6 +422,8 @@ class Service:
         except Exception as exc:
             LOGGER.warning("保存提示词快照失败: %s", type(exc).__name__)
         run["capabilities"] = self.capabilities(cluster)
+        # 网络架构说明的短摘要：每轮放进上下文；全文由 cluster_architecture 工具按需取
+        run["_architecture_summary"] = cluster.get("architecture_summary") or ""
         if memories:
             run["_memories"] = memories
         if servers is not None:

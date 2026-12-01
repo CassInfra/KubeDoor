@@ -84,7 +84,8 @@ async function harness(t, seed = {}) {
     decision: [],
     rename: [],
     delete: [],
-    purge: []
+    purge: [],
+    regenerate: []
   };
   const streams = [];
   let count = 0;
@@ -155,6 +156,12 @@ async function harness(t, seed = {}) {
     purgeSession: async id => {
       calls.purge.push(id);
       state.details.delete(id);
+    },
+    regenerateSessionTitle: async (id, provider) => {
+      calls.regenerate.push({ id, provider });
+      const session = state.details.get(id);
+      if (session) session.title = "AI 新标题";
+      return { id, title: "AI 新标题", generated: true };
     }
   };
   const pinia = createPinia();
@@ -224,6 +231,18 @@ test("purgeSession 彻底删除当前会话后清空本地记录并切到下一�
   );
   assert.equal(h.ai.sessionId, "second");
   assert.equal(h.ai.messages[0].content, "second history");
+});
+
+test("regenerateSessionTitle 覆盖标题并同步当前会话缓存", async t => {
+  const h = await harness(t, {
+    details: { first: history("first") }
+  });
+  assert.equal(h.ai.sessionId, "first");
+  await h.ai.regenerateSessionTitle("first");
+  assert.equal(h.calls.regenerate.length, 1);
+  assert.equal(h.calls.regenerate[0].id, "first");
+  assert.equal(h.ai.sessions[0].title, "AI 新标题");
+  assert.equal(h.ai.currentSession.title, "AI 新标题");
 });
 
 test("draft rename, list refresh, scope recovery and deletion stay in memory", async t => {

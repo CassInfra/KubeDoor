@@ -992,6 +992,24 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     }
   }
 
+  /** 按会话里第一条用户提问用 AI 重新生成标题，覆盖当前名称 */
+  async function regenerateSessionTitle(id: string) {
+    const username = owner;
+    // 取消可能还在路上的自动起名，避免它晚到后覆盖这次结果
+    titleGenerations.set(id, (titleGenerations.get(id) || 0) + 1);
+    const result = await aiApi.regenerateSessionTitle(id, requestProvider());
+    if (username !== owner || !result.generated) return null;
+    autoTitleOverrides.delete(id);
+    const session = sessions.value.find(item => item.id === id);
+    if (session) session.title = result.title;
+    const cached = sessionCache.get(id);
+    if (cached) cached.data.title = result.title;
+    if (sessionId.value === id && currentSession.value)
+      currentSession.value.title = result.title;
+    listGeneration++;
+    return result.title;
+  }
+
   function assistantMessage(): AIMessage {
     let message = messages.value.find(item => item.id === assistantId);
     if (!message) {
@@ -1550,6 +1568,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     selectSession,
     createSession,
     renameSession,
+    regenerateSessionTitle,
     deleteSession,
     purgeSession,
     shareCode,

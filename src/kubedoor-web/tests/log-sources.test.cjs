@@ -2039,11 +2039,6 @@ test("草稿对话框的分类和默认勾选：已有的不覆盖、原来为�
       ["prod-b", false]
     ]
   );
-  assert.deepEqual(view.architecture, {
-    text: "- 新的网络架构说明",
-    overwrite: true
-  });
-
   const picks = utils.defaultPicks(form, aiDraft(), settings().clusters_known);
   assert.deepEqual(picks, {
     sources: ["gateway", "gateway", "app", "ingress"],
@@ -2053,20 +2048,14 @@ test("草稿对话框的分类和默认勾选：已有的不覆盖、原来为�
       utils.bindingKey("prod-c", "gateway")
     ],
     keys: ["span_id", "biz_id"],
-    notes: ["prod-b"],
-    architecture: false
+    notes: ["prod-b"]
   });
-  // 网络架构原来为空：默认勾选
-  const blank = validForm();
-  blank.architecture = "";
-  assert.equal(utils.defaultPicks(blank, aiDraft()).architecture, true);
 });
 
 test("草稿合并进表单：新增去重 ID，已有日志源只补空的说明和字段说明，绑定不覆盖，关联字段按 key 去重", () => {
   const form = validForm();
   const draft = aiDraft();
   const picks = utils.defaultPicks(form, draft);
-  picks.architecture = true;
   picks.notes.push("prod-a");
   const { form: next, summary } = utils.mergeDraft(form, draft, picks);
   assert.deepEqual(summary, [
@@ -2074,8 +2063,7 @@ test("草稿合并进表单：新增去重 ID，已有日志源只补空的说�
     "补充已有日志源 2 个",
     "新增绑定 3 个",
     "新增关联字段 2 个",
-    "填写集群说明 2 个",
-    "填写网络架构说明"
+    "填写集群说明 2 个"
   ]);
   assert.deepEqual(
     next.sources.map(item => item.id),
@@ -2143,7 +2131,6 @@ test("草稿合并进表单：新增去重 ID，已有日志源只补空的说�
     findCluster(next, "prod-c").bindings.map(item => item.source),
     ["gateway"]
   );
-  assert.equal(next.architecture, "- 新的网络架构说明");
   // 合并后的表单能通过校验（新集群的表名、条件都合法）
   assert.deepEqual(
     utils.validateForm(next).filter(item => item.section !== "sources"),
@@ -2172,8 +2159,7 @@ test("草稿合并：没勾选的不动；新日志源没勾选时它的绑定�
       utils.bindingKey("prod-b", "ingress")
     ],
     keys: [],
-    notes: [],
-    architecture: false
+    notes: []
   });
   assert.deepEqual(summary, ["新增日志源 2 个", "新增绑定 2 个"]);
   // 两个草稿日志源的 ID 都是 gateway，勾选同一个 ID 时两个都算
@@ -2199,8 +2185,7 @@ test("草稿合并：没勾选的不动；新日志源没勾选时它的绑定�
     sources: [],
     bindings: [utils.bindingKey("prod-c", "gateway")],
     keys: ["biz_id"],
-    notes: [],
-    architecture: false
+    notes: []
   });
   assert.equal(findCluster(skipped.form, "prod-c"), undefined);
   assert.deepEqual(skipped.summary, ["新增关联字段 1 个"]);
@@ -2212,8 +2197,7 @@ test("草稿合并：没勾选的不动；新日志源没勾选时它的绑定�
     sources: ["gateway"],
     bindings: [],
     keys: [],
-    notes: [],
-    architecture: false
+    notes: []
   }).form;
   assert.deepEqual(
     findSource(merged, "gateway").correlations.map(item => item.key),
@@ -2414,15 +2398,7 @@ test("测试连接结果、预览结果、错误提示的显示", () => {
   assert.equal(utils.requestTimeoutMs(500, 1), 135000);
 });
 
-test("网络架构说明的示例模板用当前日志源的 ID；认证方式的显示", () => {
-  const template = utils.architectureTemplate(validForm());
-  assert.match(template, /日志源 `ingress`/);
-  assert.match(template, /日志源 `app`/);
-  assert.match(template, /关联字段 `trace_id`/);
-  assert.match(template, /`request_id`/);
-  const blank = utils.architectureTemplate(utils.emptyForm());
-  assert.match(blank, /日志源 `gateway`/);
-
+test("认证方式的显示", () => {
   const [ck, es] = validForm().connections;
   assert.equal(utils.authText(ck), "用户名密码（kubedoor_ro）");
   assert.equal(utils.authText(es), "API Key");

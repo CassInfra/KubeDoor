@@ -185,8 +185,13 @@ async def sources(ctx, body):
         'unbound': [{'id': source['id'], 'name': source['name']} for source in ctx.cfg['sources']
                     if source['enabled'] and source['id'] not in bound_ids],
     }
+    notes = []
     if not items:
-        data['notes'] = [f'集群 {ctx.env} 还没有绑定日志源（系统管理 → 历史日志 → 集群）']
+        notes.append(f'集群 {ctx.env} 还没有绑定日志源（系统管理 → 历史日志 → 集群）')
+    if ctx.cfg['architecture']:
+        notes.append('网络架构说明已移到 cluster_architecture；log_sources 只负责历史日志源')
+    if notes:
+        data['notes'] = notes
     return fit_rows(data, 'sources', '日志源太多，后面的没有列出：用 source 参数看单个日志源')
 
 

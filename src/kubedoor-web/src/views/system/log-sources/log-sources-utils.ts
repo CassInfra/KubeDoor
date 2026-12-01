@@ -2247,39 +2247,6 @@ export function requestTimeoutMs(seconds: number, calls: number): number {
   return (timeout * calls + 15) * 1000;
 }
 
-/** 网络架构说明的示例模板：入口 → 网关 → 服务，每层写日志源 ID（有日志源时用实际的 ID） */
-export function architectureTemplate(form: LogSourcesForm): string {
-  const access = form.sources
-    .filter(item => item.kind === "access")
-    .map(item => item.id);
-  const app = form.sources
-    .filter(item => item.kind === "app")
-    .map(item => item.id);
-  const entry = access[0] || "ingress";
-  const gateway = access[1] || "gateway";
-  const service = app[0] || "app";
-  const trace =
-    form.correlation_keys.find(item => item.trace)?.key || "trace_id";
-  const request =
-    form.correlation_keys.find(item => !item.trace)?.key || "request_id";
-  return [
-    "## 请求链路",
-    "",
-    `1. 入口：客户端 → 入口网关（日志源 \`${entry}\`），按域名和路径路由`,
-    `2. 网关：入口网关 → 内部网关（日志源 \`${gateway}\`），转发到各服务的 Service`,
-    `3. 服务：各服务的 Pod（日志源 \`${service}\`）处理请求，再调用下游服务和数据库`,
-    "",
-    "## 串联",
-    "",
-    `- 入口网关生成 \`${request}\`，一路透传到服务日志`,
-    `- 服务日志里有链路 ID（关联字段 \`${trace}\`），可以接着查链路`,
-    "",
-    "## 例外",
-    "",
-    "- 测试环境没有内部网关，入口直接到服务"
-  ].join("\n");
-}
-
 // ---------------------------------------------------------------------------
 // 扫描结果：字段、表 / 索引、取值的候选
 // ---------------------------------------------------------------------------
@@ -3028,7 +2995,6 @@ export interface DraftView {
   bindings: { env: string; registered: boolean; rows: DraftBindingRow[] }[];
   keys: (LogCorrelationKey & { exists: boolean })[];
   notes: { env: string; note: string; overwrite: boolean }[];
-  architecture: { text: string; overwrite: boolean } | null;
 }
 
 /** 已有日志源能从草稿里补充的内容：空的说明、还没有说明的字段 */
@@ -3051,7 +3017,7 @@ function sourceAdditions(current: SourceForm, item: LogDraftSource): string[] {
   return adds;
 }
 
-/** 草稿对话框里的分类：将新增的日志源、将补充说明的已有日志源、绑定（按集群）、关联字段、集群说明、网络架构 */
+/** 草稿对话框里的分类：将新增的日志源、将补充说明的已有日志源、绑定（按集群）、关联字段、集群说明 */
 export function draftView(
   form: LogSourcesForm,
   draft: DraftState,
@@ -3149,13 +3115,7 @@ export function draftView(
       overwrite: !!form.clusters
         .find(cluster => cluster.env === item.env)
         ?.note.trim()
-    })),
-    architecture: draft.architecture.trim()
-      ? {
-          text: draft.architecture.trim(),
-          overwrite: !!form.architecture.trim()
-        }
-      : null
+    }))
   };
 }
 
@@ -3168,10 +3128,9 @@ export interface DraftPicks {
   keys: string[];
   /** 集群说明：集群名 */
   notes: string[];
-  architecture: boolean;
 }
 
-/** 默认勾选：新日志源、有可补充内容的已有日志源、不冲突的绑定、新的关联字段；集群说明、网络架构原来为空的才勾选 */
+/** 默认勾选：新日志源、有可补充内容的已有日志源、不冲突的绑定、新的关联字段；集群说明原来为空的才勾选 */
 export function defaultPicks(
   form: LogSourcesForm,
   draft: DraftState,
@@ -3190,8 +3149,7 @@ export function defaultPicks(
       .filter(item => !item.exists)
       .map(item => item.key),
     keys: view.keys.filter(item => !item.exists).map(item => item.key),
-    notes: view.notes.filter(item => !item.overwrite).map(item => item.env),
-    architecture: !!view.architecture && !view.architecture.overwrite
+    notes: view.notes.filter(item => !item.overwrite).map(item => item.env)
   };
 }
 
@@ -3207,7 +3165,7 @@ export interface MergeResult {
  * - 已有日志源（ID 相同）：只补空的说明和还没有说明的字段说明，不改其他配置
  * - 绑定：这个集群已经绑定了这个日志源的不覆盖；引用的新日志源没勾选时跳过
  * - 关联字段：按 key 去重，已有的不覆盖；链路 ID 最多一个
- * - 集群说明、网络架构：勾选了就写入（覆盖原来的）
+ * - 集群说明：勾选了就写入（覆盖原来的）
  */
 export function mergeDraft(
   form: LogSourcesForm,
@@ -3228,8 +3186,7 @@ export function mergeDraft(
     updated: 0,
     bindings: 0,
     keys: 0,
-    notes: 0,
-    architecture: false
+    notes: 0
   };
 
   const keys = new Set(next.correlation_keys.map(item => item.key));
@@ -3334,18 +3291,12 @@ export function mergeDraft(
     count.notes++;
   }
 
-  if (picks.architecture && draft.architecture.trim()) {
-    next.architecture = draft.architecture.trim();
-    count.architecture = true;
-  }
-
   const summary = [
     count.added ? `新增日志源 ${count.added} 个` : "",
     count.updated ? `补充已有日志源 ${count.updated} 个` : "",
     count.bindings ? `新增绑定 ${count.bindings} 个` : "",
     count.keys ? `新增关联字段 ${count.keys} 个` : "",
-    count.notes ? `填写集群说明 ${count.notes} 个` : "",
-    count.architecture ? "填写网络架构说明" : ""
+    count.notes ? `填写集群说明 ${count.notes} 个` : ""
   ].filter(Boolean);
   return { form: next, summary };
 }

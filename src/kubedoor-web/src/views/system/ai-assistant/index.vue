@@ -16,12 +16,16 @@ const Tracing = defineAsyncComponent(
 const LogSources = defineAsyncComponent(
   () => import("@/views/system/log-sources/index.vue")
 );
+const NetworkArchitecture = defineAsyncComponent(
+  () => import("./network-architecture.vue")
+);
 const TencentCloud = defineAsyncComponent(() => import("./tencent-cloud.vue"));
 
 const TABS = [
   "bots",
   "public-share",
   "tracing",
+  "network",
   "logs",
   "tencentcloud"
 ] as const;
@@ -53,7 +57,7 @@ watch(
         <h2>AI助手</h2>
         <p>
           统一管理 AI
-          助手的机器人与公共模型、公网分享、链路追踪、历史日志，以及腾讯云数据库排障凭证。
+          助手的机器人与公共模型、公网分享、链路追踪、网络架构、历史日志，以及腾讯云数据库排障凭证。
         </p>
       </div>
     </div>
@@ -67,6 +71,9 @@ watch(
       </el-tab-pane>
       <el-tab-pane label="链路追踪" name="tracing" lazy>
         <Tracing />
+      </el-tab-pane>
+      <el-tab-pane label="网络架构" name="network" lazy>
+        <NetworkArchitecture />
       </el-tab-pane>
       <el-tab-pane label="历史日志" name="logs" lazy>
         <LogSources />

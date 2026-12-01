@@ -886,8 +886,7 @@ export const aiApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_ids: ids, format: "zip" })
     });
-    if (!response.ok)
-      throw new Error(`导出失败（HTTP ${response.status}）`);
+    if (!response.ok) throw new Error(`导出失败（HTTP ${response.status}）`);
     const blob = await response.blob();
     const disposition = response.headers.get("Content-Disposition") || "";
     const match = disposition.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
@@ -1042,6 +1041,16 @@ export const aiApi = {
       `/sessions/${itemPath(id)}/title`,
       "POST",
       { message, provider },
+      undefined,
+      undefined,
+      25000
+    ),
+  /** 按会话第一条用户提问重新生成标题，覆盖当前名称 */
+  regenerateSessionTitle: (id: string, provider: AIProviderRequest) =>
+    request<{ id: string; title: string; generated: boolean }>(
+      `/sessions/${itemPath(id)}/title/regenerate`,
+      "POST",
+      { provider },
       undefined,
       undefined,
       25000

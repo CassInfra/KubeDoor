@@ -34,6 +34,7 @@ from func_manager import code_info
 from func_manager import runtime_config
 from tracing import api as tracing_api
 from logsearch import api as logsearch_api
+import cluster_architecture as cluster_architecture_api
 from func_manager.workload_relay import WorkloadRelay
 from func_manager.pod_exec_relay import PodExecRelay
 from func_manager.pod_log_relay import PodLogRelay
@@ -1102,6 +1103,8 @@ runtime_config.register_routes(app)
 tracing_api.register_routes(app)
 # ==================== 历史日志(AI 助手查 ClickHouse / ES 日志;配置在 /api/admin/log-sources,AI 走 /api/ai/internal/logs/*,见 logsearch/) ====================
 logsearch_api.register_routes(app, clients)
+# ==================== 集群网络架构说明(AI 助手排障;配置在 /api/admin/cluster-architecture,AI 走 /api/ai/internal/cluster-architecture) ====================
+cluster_architecture_api.register_routes(app, clients)
 # 网页安装 / 修复 Agent(/api/admin/agent-installations/*,修复弹框的检查 /api/admin/agent-health)
 agent_install_api.register_routes(app, clients, call_agent_api)
 

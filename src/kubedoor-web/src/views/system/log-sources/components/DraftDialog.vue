@@ -1,9 +1,8 @@
 <script setup lang="ts">
-// 草稿对话框：列出将新增的日志源、将补充说明的已有日志源、建议绑定（按集群）、关联字段、集群说明、网络架构；
+// 草稿对话框：列出将新增的日志源、将补充说明的已有日志源、建议绑定（按集群）、关联字段、集群说明；
 // 每项可勾选，「应用到表单」只改页面上的表单，保存还要点页面底部的「保存」
 import { computed, reactive, watch } from "vue";
 import type { LogKnownCluster } from "@/api/system";
-import AIMarkdown from "@/components/AI/AIMarkdown.vue";
 import {
   type DraftBindingRow,
   type DraftPicks,
@@ -30,8 +29,7 @@ const picks = reactive<DraftPicks>({
   sources: [],
   bindings: [],
   keys: [],
-  notes: [],
-  architecture: false
+  notes: []
 });
 
 const view = computed(() =>
@@ -56,8 +54,7 @@ const total = computed(
         )
     ).length +
     picks.keys.length +
-    picks.notes.length +
-    (picks.architecture ? 1 : 0)
+    picks.notes.length
 );
 
 watch(visible, open => {
@@ -84,8 +81,7 @@ function apply() {
     sources: [...picks.sources],
     bindings: [...picks.bindings],
     keys: [...picks.keys],
-    notes: [...picks.notes],
-    architecture: picks.architecture
+    notes: [...picks.notes]
   });
 }
 </script>
@@ -313,32 +309,13 @@ function apply() {
         </div>
       </section>
 
-      <section v-if="view.architecture">
-        <div class="section-title">网络架构说明</div>
-        <div class="draft-row">
-          <el-checkbox v-model="picks.architecture" />
-          <div class="draft-main">
-            <div class="draft-line">
-              <span>采用</span>
-              <span v-if="view.architecture.overwrite" class="warn-text">
-                勾选会覆盖原来的网络架构说明
-              </span>
-            </div>
-            <div class="architecture-preview">
-              <AIMarkdown :content="view.architecture.text" />
-            </div>
-          </div>
-        </div>
-      </section>
-
       <el-empty
         v-if="
           !view.newSources.length &&
           !view.updateSources.length &&
           !view.bindings.length &&
           !view.keys.length &&
-          !view.notes.length &&
-          !view.architecture
+          !view.notes.length
         "
         description="草稿是空的：换几个组再试"
       />
@@ -437,15 +414,6 @@ function apply() {
   -webkit-line-clamp: 3;
   white-space: pre-wrap;
   -webkit-box-orient: vertical;
-}
-
-.architecture-preview {
-  max-height: 260px;
-  padding: 8px 12px;
-  margin-top: 4px;
-  overflow: auto;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 4px;
 }
 
 .warn-text {

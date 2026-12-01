@@ -173,7 +173,7 @@ async function copyBlock(block: AIBlock): Promise<void> {
           v-else-if="visualDocument(block.spec)"
           class="ai-visual-frame"
           :srcdoc="visualDocument(block.spec) || ''"
-          :style="{ aspectRatio: '680 / 274' }"
+          :style="frameStyle(visualDocument(block.spec) || '')"
           sandbox=""
           title="结构化图表"
         />
@@ -363,6 +363,8 @@ async function copyBlock(block: AIBlock): Promise<void> {
 
 .ai-visual {
   position: relative;
+  /* 设计系统的画布固定 680 宽：容器不限宽会把 SVG 拉到整条消息那么宽 */
+  max-width: 680px;
   margin: 12px 0;
   overflow: hidden;
   background: #fff;

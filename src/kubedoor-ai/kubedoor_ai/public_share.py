@@ -380,9 +380,21 @@ def _path_node(value: Any, fallback: str) -> dict:
     }
 
 
+def _path_scope(value: Any) -> dict | None:
+    """VPC / 集群 / 命名空间这类"容器"：画成外框，不要当成路径上的一跳"""
+    raw = value if isinstance(value, dict) else None
+    if not raw:
+        return None
+    label = _visual_text(raw.get("label"), 40)
+    if not label:
+        return None
+    return {"label": label, "sub": _visual_text(raw.get("sub"), 60)}
+
+
 def _render_network_path_svg(spec: dict) -> str:
     title = _visual_text(spec.get("title"), 34) or "网络路径"
     summary = _visual_text(spec.get("summary"), 46)
+    scope = _path_scope(spec.get("scope"))
     nodes = [_path_node(spec.get("source"), "起点")]
     hops = spec.get("hops")
     if isinstance(hops, list):
@@ -394,8 +406,10 @@ def _render_network_path_svg(spec: dict) -> str:
     width = max(48, min(150, (600 - gap * (count - 1)) // count))
     total = count * width + gap * (count - 1)
     start_x = 40 + (600 - total) / 2
-    top = 92
-    height = 274
+    # 有 scope 时节点整体下移，外面套一层容器；结论条跟着下移
+    top = 116 if scope else 92
+    verdict_top = 222 if scope else 186
+    height = 310 if scope else 274
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 {height}" width="100%" role="img">',
         f"<title>{html.escape(_visual_text(title, 60), quote=False)}</title>",
@@ -408,6 +422,20 @@ def _render_network_path_svg(spec: dict) -> str:
             f'<text x="40" y="56" style="{_text_style(12, 400, '#5F5E5A')}">'
             f"{html.escape(_visual_text(summary, 80), quote=False)}</text>"
         )
+    if scope:
+        parts.append(
+            '<rect x="40" y="70" width="600" height="134" rx="14" '
+            'fill="#E6F1FB" stroke="#85B7EB" stroke-width="0.5"/>'
+        )
+        parts.append(
+            f'<text x="56" y="88" style="{_text_style(13, 500, "#0C447C")}">'
+            f"{html.escape(scope['label'], quote=False)}</text>"
+        )
+        if scope["sub"]:
+            parts.append(
+                f'<text x="56" y="106" style="{_text_style(12, 400, "#185FA5")}">'
+                f"{html.escape(scope['sub'], quote=False)}</text>"
+            )
     for index, node in enumerate(nodes):
         x = start_x + index * (width + gap)
         colors = _TONES[node["tone"]]
@@ -461,16 +489,16 @@ def _render_network_path_svg(spec: dict) -> str:
     verdict_text = _visual_text(verdict_raw.get("text"), 88)
     lines = [verdict_text[i:i + 44] for i in range(0, len(verdict_text), 44)][:2]
     parts.append(
-        f'<rect x="40" y="186" width="600" height="68" rx="8" fill="{verdict_colors["fill"]}" '
+        f'<rect x="40" y="{verdict_top}" width="600" height="68" rx="8" fill="{verdict_colors["fill"]}" '
         f'stroke="{verdict_colors["stroke"]}" stroke-width="0.5"/>'
     )
     parts.append(
-        f'<text x="56" y="210" style="{_text_style(12, 500, verdict_colors["text"])}">'
+        f'<text x="56" y="{verdict_top + 24}" style="{_text_style(12, 500, verdict_colors["text"])}">'
         f"{_VERDICT_LABELS[state]}</text>"
     )
     for index, line in enumerate(lines or [""]):
         parts.append(
-            f'<text x="56" y="{232 + index * 18}" style="{_text_style(13, 400, '#2C2C2A')}">'
+            f'<text x="56" y="{verdict_top + 46 + index * 18}" style="{_text_style(13, 400, '#2C2C2A')}">'
             f"{html.escape(line, quote=False)}</text>"
         )
     parts.append("</svg>")
@@ -689,7 +717,7 @@ h1 { margin: 0; font-size: 22px; line-height: 1.35; overflow-wrap: anywhere; }
 .markdown th, .markdown td { padding: 6px 10px; text-align: left; border: 1px solid var(--line); }
 .markdown th { background: #f8fafc; }
 .img-alt { color: var(--muted); font-size: 12px; }
-.visual { margin: 10px 0; padding: 10px; background: #fff; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.visual { max-width: 680px; margin: 10px 0; padding: 10px; background: #fff; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .visual svg { display: block; width: 100%; height: auto; }
 .visual-frame { display: block; width: 100%; background: #fff; border: 0; border-radius: 8px; }
 .visual-limit { margin: 10px 0; padding: 10px 12px; color: #92400e; font-size: 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }

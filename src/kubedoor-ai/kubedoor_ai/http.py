@@ -190,6 +190,10 @@ def create_app(service=None, token=None):
                 result = await svc.generate_session_title(
                     identity, sid, data.get("message"), data.get("provider")
                 )
+            elif endpoint == "title-regenerate":
+                result = await svc.regenerate_session_title(
+                    identity, sid, (await body(request)).get("provider")
+                )
             # 会话分享：开关只有会话本人；分享页任何登录用户凭分享码查看（工具结果按查看人的集群权限）
             elif endpoint == "session-share":
                 result = await svc.set_share(identity, sid, (await body(request)).get("enabled"))
@@ -492,6 +496,7 @@ def create_app(service=None, token=None):
     route("/memories", "memories", ["GET", "POST"])
     route("/memories/{mid}", "memory", ["GET", "PATCH", "DELETE"])
     route("/sessions/{sid}/memory-summary", "memory-summary", ["POST"])
+    route("/sessions/{sid}/title/regenerate", "title-regenerate", ["POST"])
     route("/sessions/{sid}/title", "title", ["POST"])
     route("/sessions/{sid}/share", "session-share", ["PUT"])
     route("/sessions/{sid}/public-share", "session-public-share", ["POST", "DELETE"])

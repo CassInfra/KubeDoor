@@ -491,6 +491,25 @@ def test_public_share_renders_network_path_visual_as_svg():
     assert "<script>" not in page
 
 
+def test_public_share_scope_is_drawn_as_an_outer_container_not_a_hop():
+    spec = {
+        "type": "network-path",
+        "title": "访问链路",
+        "scope": {"label": "VPC vpc-frxurxfx", "sub": "10.112.0.0/14"},
+        "source": {"label": "10.114.25.22", "tone": "neutral"},
+        "hops": [{"label": "安全组", "tone": "danger", "verdict": "blocked"}],
+        "target": {"label": "CDB 只读库", "tone": "ok"},
+    }
+    page = _share_page("```kubedoor-visual\n" + json.dumps(spec, ensure_ascii=False) + "\n```")
+    assert "VPC vpc-frxurxfx" in page
+    # 容器画成 600x134 的外框，节点在它里面（y=116 起），结论条下移
+    assert 'x="40" y="70" width="600" height="134"' in page
+    assert 'y="116"' in page
+    assert 'y="222"' in page
+    # 节点数不含 scope：source + 1 hop + target = 3 个节点框
+    assert page.count('height="76"') == 3
+
+
 def test_public_share_unknown_visual_type_shows_raw_json():
     page = _share_page('```kubedoor-visual\n{"type":"radar","title":"x"}\n```')
     assert "暂不支持的图表类型" in page

@@ -34,6 +34,7 @@ function mount(t, { admin = false } = {}) {
   const prompts = [];
   const deleted = [];
   const purged = [];
+  const regenerated = [];
   const errors = [];
   const session = {
     id: "s1",
@@ -70,6 +71,10 @@ function mount(t, { admin = false } = {}) {
     },
     purgeSession: async id => {
       purged.push(id);
+    },
+    regenerateSessionTitle: async id => {
+      regenerated.push(id);
+      return "AI 新标题";
     },
     refreshBootstrap: async () => {},
     refreshSessions: async () => {},
@@ -130,7 +135,8 @@ function mount(t, { admin = false } = {}) {
     "./AIBrandAvatar.vue": { render: () => null },
     "./AISessionExportDialog.vue": { render: () => null },
     "./AIMessageFeedback.vue": { render: () => null },
-    "./AISessionTags.vue": { render: () => null }
+    "./AISessionTags.vue": { render: () => null },
+    "./AIShareDialog.vue": { render: () => null }
   }).default;
   component.render = () => null;
   const renderer = createRenderer({
@@ -150,7 +156,16 @@ function mount(t, { admin = false } = {}) {
   app.mount(root);
   const view = root._vnode.component.subTree.component.setupState;
   t.after(() => app.unmount());
-  return { ai, view, confirms, prompts, deleted, purged, errors };
+  return {
+    ai,
+    view,
+    confirms,
+    prompts,
+    deleted,
+    purged,
+    regenerated,
+    errors
+  };
 }
 
 test("普通用户删除自己的会话：确认框只说删除，走软删除", async t => {
@@ -191,11 +206,22 @@ test("管理员勾选全量视图后：删除自己的会话走彻底删除", as
   await flush();
   assert.deepEqual(
     h.confirms.map(item => item.message),
-    ["确定彻底删除会话“测试会话”？"]
+    [
+      "确定彻底删除会话“测试会话”？会话、消息、工具调用记录、运行记录都会从数据库删除，且不可恢复。"
+    ]
   );
-  assert.equal(h.prompts.length, 1);
+  assert.deepEqual(h.prompts, []);
   assert.deepEqual(h.deleted, []);
   assert.deepEqual(h.purged, ["s1"]);
+});
+
+test("更新名称：调用 AI 重新生成标题并同步全量列表", async t => {
+  const h = mount(t);
+  h.view.allList = [{ id: "s1", title: "测试会话", username: "alice" }];
+  await h.view.updateTitle();
+  await flush();
+  assert.deepEqual(h.regenerated, ["s1"]);
+  assert.equal(h.view.allList[0].title, "AI 新标题");
 });
 
 test("管理员在全量视图里删除他人的会话仍然彻底删除", async t => {

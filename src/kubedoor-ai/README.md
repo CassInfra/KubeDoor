@@ -260,13 +260,21 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 - 按 K8S 过滤的参数带 `k8s_` 前缀：`Gateway.invoke` 会给 kubedoor 来源的操作填上页面选中的命名空间，链路追踪操作跳过这一步（选中的命名空间不是链路的条件），动作记录里也就不会有它。
 - 工具描述是静态文本（缓存不变量 I2）：是否启用、有没有 ClickHouse 加速都不进系统提示，由结果的 `source` 和错误码体现（`not_configured`、`version_unsupported`、`not_supported`、`jaeger_unavailable` / `clickhouse_unavailable` 等）。结果原样返回，照常经过 `domain.redact`。
 
+### 集群网络架构说明（`cluster_architecture`）
+
+基于「系统管理 → AI助手 → 网络架构」（master `cluster_architecture.py`）：管理员按集群维护入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源、域名归属 / 例外。一套说明可以绑定多个集群（同一业务的生产 / 测试环境架构一样时共用），一个集群只能属于一套说明。
+
+- 工具 `cluster_architecture` 是只读操作（`GET /api/ai/internal/cluster-architecture?env=`，集群只读及以上，不进「权限与审批」表），返回当前集群的 `summary` + `architecture` + `updated_by/at`；没配置或没启用返回 `not_configured`。
+- 每轮上下文只放 `summary`（master `/api/ai/internal/bootstrap` 的 `architecture_summary`），全文由工具按需取；系统提示和 `kubedoor-k8s` / `kubedoor-logs` Skill 会提醒模型：排查域名 / 路由时先看它，再用 `istio_routes` / `ingresses` 核对实时路由。说明可能过时，以实时查询为准。
+- 管理接口：`GET/PUT /api/admin/cluster-architecture`、`PUT/DELETE /api/admin/cluster-architecture/{group_id}`，只有系统管理员；保存记审计 `cluster_architecture.update`。
+
 ### 历史日志（`kubedoor-logs` Skill）
 
-基于「系统管理 → AI助手 → 历史日志」（master `logsearch/`）：管理员登记 ClickHouse / Elasticsearch 连接、日志源（时间字段、语义字段、级别取值、关联字段、说明）、各集群的绑定（表 / 索引 + 过滤条件 + 说明）、集群说明和网络架构说明。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/logs/{op}`，query 只有 `env`，body 是声明过的参数：
+基于「系统管理 → AI助手 → 历史日志」（master `logsearch/`）：管理员登记 ClickHouse / Elasticsearch 连接、日志源（时间字段、语义字段、级别取值、关联字段、说明）、各集群的绑定（表 / 索引 + 过滤条件 + 说明）、集群说明。网络架构说明已经移到上面的 `cluster_architecture`。七个目录操作都是查询（集群只读及以上，不进「权限与审批」表，没有 `TOOL_OPS`），网关 POST 到 master 的 `/api/ai/internal/logs/{op}`，query 只有 `env`，body 是声明过的参数：
 
 | operation | master op | 作用 |
 | --- | --- | --- |
-| `log_sources` | `sources` | 当前集群绑定了的日志源、网络架构、集群说明、关联字段；带 `source` 时给实时字段表和说明 |
+| `log_sources` | `sources` | 当前集群绑定了的日志源、集群说明、关联字段；带 `source` 时给实时字段表和说明。网络架构用 `cluster_architecture` |
 | `log_search` | `search` | 明细；每条带 `@time`，登记了链路 ID 的日志源带 `trace_id` |
 | `log_stats` | `stats` | 计数、时间趋势、分组 Top、耗时分位 |
 | `log_patterns` | `patterns` | 取最新一批正文在 master 归类（ES basic 许可证不能用 categorize_text） |

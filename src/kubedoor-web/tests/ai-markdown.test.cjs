@@ -185,6 +185,35 @@ test("kubedoor-visual renders the network path template from a JSON fence", asyn
   assert.doesNotMatch(html, /<script\b/);
 });
 
+test("kubedoor-visual draws scope as an outer container and grows the canvas", async () => {
+  const spec = {
+    type: "network-path",
+    title: "访问链路",
+    summary: "同 VPC 可达",
+    scope: { label: "VPC vpc-frxurxfx", sub: "10.112.0.0/14" },
+    source: { label: "10.114.25.22", tone: "neutral" },
+    hops: [{ label: "安全组", tone: "danger", verdict: "blocked" }],
+    target: { label: "CDB 只读库", tone: "ok" },
+    verdict: { state: "blocked", text: "唯一阻断点在安全组" }
+  };
+  const html = await render(
+    "```kubedoor-visual\n" + JSON.stringify(spec, null, 2) + "\n```"
+  );
+  // srcdoc 是 HTML 转义过的，先还原再断言
+  const decoded = html
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'");
+  assert.match(decoded, /VPC vpc-frxurxfx/);
+  assert.match(decoded, /x="40" y="70" width="600" height="134"/);
+  assert.match(decoded, /y="116"/);
+  assert.match(decoded, /y="222"/);
+  // 高度跟着 viewBox 变，不再写死 274
+  assert.match(html, /aspect-ratio:\s*680\s*\/\s*310/);
+  assert.equal((decoded.match(/height="76"/g) || []).length, 3);
+});
+
 test("visual templates escape model-provided labels", async () => {
   const spec = {
     type: "network-path",

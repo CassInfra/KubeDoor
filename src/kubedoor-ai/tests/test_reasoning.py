@@ -46,3 +46,31 @@ def test_prompt_snapshot_contains_builtin_skill():
     digest, snapshot = build_prompt_snapshot([], "chat")
     assert len(digest) == 64
     assert "kubedoor-visual" in snapshot["skills"]
+
+
+def test_turn_context_includes_cluster_architecture_summary():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": [],
+         "_architecture_summary": "公网 CLB → 网关"},
+        "这个服务有几个副本？"
+    )
+    assert "网络架构摘要：公网 CLB → 网关" in context
+    assert "cluster_architecture" in context
+
+
+def test_turn_context_network_hint_for_domain():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": []},
+        "https://beta-wms.casstime.com 打不开"
+    )
+    assert "先调用 cluster_architecture" in context
+    assert "istio_routes" in context
+    assert "logs" in context
+
+
+def test_turn_context_without_architecture_summary():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": []},
+        "这个服务有几个副本？"
+    )
+    assert "网络架构：当前集群未配置说明" in context

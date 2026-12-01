@@ -80,6 +80,9 @@ EXTRA_CATALOG = {
     "trace_fields": ("POST", "/api/ai/internal/tracing/fields", "historical", True),
     # 历史日志（master logsearch/）：按管理员登记的 ClickHouse / Elasticsearch 日志源查询，master 给每条查询套上当前集群
     # 绑定的表 / 索引和过滤条件。都是只读查询（集群只读及以上，不进「权限与审批」表），参数原样放进 body
+    # 集群网络架构说明（master cluster_architecture.py）：管理员维护的说明，一套可以绑定多个集群；
+    # 不是实时探测，AI 用它当地图，再用 istio_routes / ingresses 核对实时路由
+    "cluster_architecture": ("GET", "/api/ai/internal/cluster-architecture", "config", True),
     "log_sources": ("POST", "/api/ai/internal/logs/sources", "historical", True),
     "log_search": ("POST", "/api/ai/internal/logs/search", "historical", True),
     "log_stats": ("POST", "/api/ai/internal/logs/stats", "historical", True),
@@ -231,8 +234,9 @@ EXTRA_SCHEMAS = {
     "trace_spans": (["trace_id"], {**_TRACE_ID, "span_ids": "array，最多 20 项；Span ID（trace_get 返回的 id），十六进制", "errors": "boolean；true = 链路里全部出错的 Span（最多 20 个），和 span_ids 二选一", **_TRACE_AROUND}, "看指定 Span（span_ids，或 errors=true 取全部出错 Span，一次最多 20 个）的属性、资源属性、事件（含异常堆栈）和状态；敏感值已打码，过长的值已截断"),
     "trace_fields": ([], {"service": "string；给了就取这个服务最近的链路，列出实际出现的属性名和示例"}, "查集群字段和取值、各语义字段对应的属性名、业务字段 custom_fields、是否配置了 ClickHouse 加速；给 service 时列出它最近链路里实际出现的属性名和示例。按业务字段（订单号等）查链路前先用它找属性名"),
     "log_sources": ([], {"source": "string；给了就返回这个日志源的字段、说明、关联字段和查询建议"},
-                    "列出当前集群能查的历史日志源（库表 / 索引和用途）、网络架构说明、集群说明和关联字段；查历史日志前先调用。"
-                    "日志工具都是只读查询，时间按北京时间，用法见 Skill kubedoor-logs"),
+                    "列出当前集群能查的历史日志源（库表 / 索引和用途）、集群说明和关联字段；查历史日志前先调用。"
+                    "网络架构说明用 cluster_architecture，不要用本工具。日志工具都是只读查询，时间按北京时间，用法见 Skill kubedoor-logs"),
+    "cluster_architecture": ([], {}, "查当前集群的网络架构说明（管理员维护，不是实时探测）：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源。排查域名/路由/连不上时优先调用；再用 istio_routes/ingresses 核对实时路由。说明可能过时，以实时查询为准。一套说明可以绑定多个集群"),
     "log_search": (["source"], {**_LOG_FILTER, "fields": "array，最多 50 项；只返回这些字段，默认按日志源配置",
                                 "limit": "integer 1..200；默认 50", "order": "desc/asc；默认 desc（从新到旧）"},
                    "按时间和条件查日志明细；长正文、异常栈已截断，敏感值已打码"),

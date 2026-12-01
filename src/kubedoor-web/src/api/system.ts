@@ -858,6 +858,57 @@ export const saveLogSourcesConfig = (data: LogSourcesConfigInput) =>
     data
   });
 
+// ---------------------------------------------------------------------------
+// AI 助手 → 网络架构：一套说明可以绑定多个集群（同一业务的生产 / 测试环境共用）
+// ---------------------------------------------------------------------------
+export interface ClusterArchitectureGroup {
+  id: string;
+  name: string;
+  /** 适用集群；一个集群只能属于一套说明 */
+  envs: string[];
+  /** 每轮上下文里的短摘要；空时后端取正文第一行 */
+  summary: string;
+  /** 完整 Markdown：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源、域名归属 / 例外 */
+  architecture: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface ClusterArchitectureConfig {
+  enabled: boolean;
+  groups: ClusterArchitectureGroup[];
+}
+
+export interface ArchitectureKnownCluster {
+  env: string;
+  aliases: string[];
+  online: boolean;
+}
+
+export interface ClusterArchitectureSettings extends ClusterArchitectureConfig {
+  clusters_known: ArchitectureKnownCluster[];
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export type ClusterArchitectureConfigInput = Partial<ClusterArchitectureConfig>;
+
+export const getClusterArchitectureConfig = () =>
+  http.request<Result<ClusterArchitectureSettings>>(
+    "get",
+    "/api/admin/cluster-architecture"
+  );
+
+/** 保存整份配置；没传的顶层键沿用原值（右上角开关只传 enabled） */
+export const saveClusterArchitectureConfig = (
+  data: ClusterArchitectureConfigInput
+) =>
+  http.request<Result<ClusterArchitectureSettings>>(
+    "put",
+    "/api/admin/cluster-architecture",
+    { data }
+  );
+
 /** 测试连接:用页面上还没保存的配置(密码留空用已保存的);timeout 是浏览器等待的毫秒数 */
 export const testLogConnection = (
   config: LogSourcesConfigInput,

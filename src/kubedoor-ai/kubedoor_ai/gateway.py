@@ -262,6 +262,7 @@ class RunContext:
     secrets: tuple[str, ...] = ()
     usage: dict = field(default_factory=dict)   # 本轮模型用量，见 runtime.UsageMiddleware
     switch_env: str | None = None   # 企微提问里 AI 请求切换到的集群；本轮随后只让模型说一句正在切换
+    visual_hinted: bool = False   # 本轮已经提醒过配图（见 visual.attach_visual_hint），避免重复刷屏
 
 
 # IM 机器人对话没有固定集群选择框：AI 判断用户问的是另一个集群时调用它，由 IM 引擎在那个集群上重新处理
