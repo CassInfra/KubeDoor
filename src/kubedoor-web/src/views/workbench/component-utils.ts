@@ -41,7 +41,8 @@ export function componentIssueCount(
 }
 
 export function componentChips(summary?: AgentComponentSummary) {
-  if (!summary) return [];
+  // 检查失败时后端可能只返回 summary、不带 components；这里兜底，避免单元格渲染报错
+  if (!summary || !Array.isArray(summary.components)) return [];
   return summary.components.map(row => ({
     name: row.name,
     label: componentLabel(row.name),

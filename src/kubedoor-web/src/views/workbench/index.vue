@@ -193,15 +193,18 @@
               <template #header>
                 <span class="component-header">
                   组件
-                  <el-tag
-                    v-if="componentIssueCount"
-                    size="small"
-                    type="danger"
-                    effect="plain"
-                    round
-                  >
-                    {{ componentIssueCount }} 异常
-                  </el-tag>
+                  <el-tooltip v-if="componentIssueCount" placement="top">
+                    <template #content>
+                      <div class="component-tip">
+                        <div v-for="issue in componentIssues" :key="issue.env">
+                          {{ issue.env }}：{{ issue.summary || "检查异常" }}
+                        </div>
+                      </div>
+                    </template>
+                    <el-tag size="small" type="danger" effect="plain" round>
+                      {{ componentIssueCount }} 异常
+                    </el-tag>
+                  </el-tooltip>
                   <el-tooltip placement="top">
                     <template #content>
                       <div class="component-tip">
@@ -240,7 +243,9 @@
                       </span>
                       <span class="component-cell__chips">
                         <span
-                          v-for="chip in componentChips(scope.row.key)"
+                          v-for="chip in componentChips(
+                            componentData[scope.row.key]
+                          )"
                           :key="chip.name"
                           class="component-chip"
                           :class="`is-${chip.status}`"
@@ -936,6 +941,10 @@ const componentLoadingKeys = ref<Record<string, boolean>>({});
 const componentIssueCount = computed(() =>
   countComponentIssues(componentData.value)
 );
+// 表头「N 异常」悬浮时列出具体集群和原因，不用逐行点开看
+const componentIssues = computed(() =>
+  Object.values(componentData.value).filter(hasComponentIssue)
+);
 
 const namespaceOptions = ref<string[]>([]);
 
@@ -968,7 +977,7 @@ function componentSummary(env: string) {
   const data = componentData.value[env];
   if (!data) return "未检查";
   if (data.status === "skipped") return "Agent 离线";
-  return data.summary || "已检查";
+  return data.summary || componentStatusText(data.status);
 }
 
 function componentStatusText(status: string) {

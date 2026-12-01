@@ -321,7 +321,7 @@ async def component_summary(env, clients, call_agent, namespace=DEFAULT_NAMESPAC
         return {'env': env, 'status': 'error', 'summary': f'检查超时（{COMPONENT_SUMMARY_TIMEOUT} 秒）',
                 'components': [], 'checked_at': now}
     except Exception as exc:
-        return {'env': env, 'status': 'error', 'summary': f'检查失败：{exc}',
+        return {'env': env, 'status': 'error', 'summary': f'检查失败：{str(exc) or type(exc).__name__}',
                 'components': [], 'checked_at': now}
     found = locate(pods)
     own_namespace = agent_namespace(found, check.namespace)

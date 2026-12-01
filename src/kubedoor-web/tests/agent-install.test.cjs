@@ -1574,4 +1574,15 @@ test("组件列的简称和异常计数", () => {
     checked_at: ""
   });
   assert.deepEqual(chips.map(chip => [chip.label, chip.workloads]), [["vmagent", 2], ["ksm", 1]]);
+
+  // 后端检查失败时只返回 summary、没有 components：不能抛错，单元格要能显示汇总
+  assert.deepEqual(componentUtils.componentChips(undefined), []);
+  assert.deepEqual(
+    componentUtils.componentChips({
+      env: "prod",
+      status: "error",
+      summary: "检查失败：TimeoutError"
+    }),
+    []
+  );
 });

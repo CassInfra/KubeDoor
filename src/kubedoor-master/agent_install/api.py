@@ -111,7 +111,7 @@ async def agent_components(request):
                 summary = await asyncio.wait_for(
                     health.component_summary(env, service.clients, service.call_agent), 20)
             except Exception as exc:
-                summary = {'env': env, 'status': 'error', 'summary': f'检查失败：{type(exc).__name__}',
+                summary = {'env': env, 'status': 'error', 'summary': f'检查失败：{str(exc) or type(exc).__name__}',
                            'components': [], 'checked_at': datetime.now(timezone.utc).isoformat()}
             return env, summary
 
