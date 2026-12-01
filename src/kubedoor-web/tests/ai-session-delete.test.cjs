@@ -76,6 +76,7 @@ function mount(t, { admin = false } = {}) {
       regenerated.push(id);
       return "AI 新标题";
     },
+    opsTip: async () => "",
     refreshBootstrap: async () => {},
     refreshSessions: async () => {},
     selectSession: async () => {}
@@ -107,6 +108,9 @@ function mount(t, { admin = false } = {}) {
       }
     },
     "@/store/modules/ai": { useAIStoreHook: () => ai },
+    "@/store/modules/user": {
+      useUserStoreHook: () => ({ username: "alice", nickname: "张三" })
+    },
     "@/utils/ai": {
       CONTEXT_HINT_RATIO: 0.6,
       aiRoleLabel: () => "",
@@ -134,6 +138,7 @@ function mount(t, { admin = false } = {}) {
     "./AIMemoryAttachments.vue": { render: () => null },
     "./AIBrandAvatar.vue": { render: () => null },
     "./AISessionExportDialog.vue": { render: () => null },
+    "./AISessionListExportDialog.vue": { render: () => null },
     "./AIMessageFeedback.vue": { render: () => null },
     "./AISessionTags.vue": { render: () => null },
     "./AIShareDialog.vue": { render: () => null }

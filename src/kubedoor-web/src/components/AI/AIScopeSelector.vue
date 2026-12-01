@@ -175,43 +175,43 @@ onBeforeUnmount(() => {
     <div class="scope-controls">
       <label class="scope-field field-short field-cluster">
         <span>K8S 集群</span>
-        <div class="cluster-select">
-          <el-select
-            :model-value="multiple ? selected : modelValue.env"
-            :multiple="multiple"
-            :collapse-tags="multiple"
-            :collapse-tags-tooltip="multiple"
-            :disabled="disabled"
-            filterable
-            placeholder="选择集群"
-            @change="changeCluster"
-          >
-            <el-option
-              v-for="cluster in clusters"
-              :key="cluster.env"
-              :value="cluster.env"
-              :label="cluster.env"
+        <el-select
+          :model-value="multiple ? selected : modelValue.env"
+          :multiple="multiple"
+          :collapse-tags="multiple"
+          :collapse-tags-tooltip="multiple"
+          :disabled="disabled"
+          filterable
+          placeholder="选择集群"
+          @change="changeCluster"
+        >
+          <!-- 全选放进下拉的第一项，不再在输入框旁边单独占一个按钮 -->
+          <template v-if="multiple" #header>
+            <el-checkbox
+              class="cluster-check-all"
+              :model-value="allSelected"
+              :indeterminate="someSelected"
+              :disabled="disabled"
+              @change="toggleAll"
+              >全选</el-checkbox
             >
-              <span>{{ cluster.env }}</span>
-              <small class="cluster-state">{{
-                cluster.online
-                  ? "Agent 在线"
-                  : cluster.configured
-                    ? "已配置直连"
-                    : "仅指标 / 历史"
-              }}</small>
-            </el-option>
-          </el-select>
-          <el-checkbox
-            v-if="multiple"
-            class="cluster-check-all"
-            :model-value="allSelected"
-            :indeterminate="someSelected"
-            :disabled="disabled"
-            @change="toggleAll"
-            >全选</el-checkbox
+          </template>
+          <el-option
+            v-for="cluster in clusters"
+            :key="cluster.env"
+            :value="cluster.env"
+            :label="cluster.env"
           >
-        </div>
+            <span>{{ cluster.env }}</span>
+            <small class="cluster-state">{{
+              cluster.online
+                ? "Agent 在线"
+                : cluster.configured
+                  ? "已配置直连"
+                  : "仅指标 / 历史"
+            }}</small>
+          </el-option>
+        </el-select>
       </label>
       <template v-if="batchMode">
         <label class="scope-field field-execution">
@@ -358,21 +358,10 @@ onBeforeUnmount(() => {
   }
 }
 
-.cluster-select {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-
-  .el-select {
-    flex: 1;
-    width: auto;
-    min-width: 0;
-  }
-}
-
 .cluster-check-all {
-  flex-shrink: 0;
-  margin-right: 0;
+  display: flex;
+  align-items: center;
+  height: 100%;
 }
 
 .batch-hint {
@@ -399,6 +388,7 @@ onBeforeUnmount(() => {
   flex: 1 1 140px;
   max-width: 220px;
 }
+
 .field-cluster {
   flex-basis: 220px;
   max-width: 320px;

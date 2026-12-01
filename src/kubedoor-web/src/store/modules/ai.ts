@@ -1013,12 +1013,16 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     }
   }
 
-  /** 按会话里第一条用户提问用 AI 重新生成标题，覆盖当前名称 */
-  async function regenerateSessionTitle(id: string) {
+  /** 按会话里第一条用户提问用 AI 重新生成标题，覆盖当前名称；all=true 时管理员可以改其他用户的会话 */
+  async function regenerateSessionTitle(id: string, all = false) {
     const username = owner;
     // 取消可能还在路上的自动起名，避免它晚到后覆盖这次结果
     titleGenerations.set(id, (titleGenerations.get(id) || 0) + 1);
-    const result = await aiApi.regenerateSessionTitle(id, requestProvider());
+    const result = await aiApi.regenerateSessionTitle(
+      id,
+      requestProvider(),
+      all
+    );
     if (username !== owner || !result.generated) return null;
     autoTitleOverrides.delete(id);
     const session = sessions.value.find(item => item.id === id);
@@ -1029,6 +1033,11 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       currentSession.value.title = result.title;
     listGeneration++;
     return result.title;
+  }
+
+  /** 对话框打开时异步取一条运维 / 开发小技巧；失败不影响界面，由调用方忽略 */
+  async function opsTip() {
+    return (await aiApi.opsTip(requestProvider())).tip || "";
   }
 
   function assistantMessage(): AIMessage {
@@ -1747,6 +1756,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     createSession,
     renameSession,
     regenerateSessionTitle,
+    opsTip,
     deleteSession,
     purgeSession,
     shareCode,

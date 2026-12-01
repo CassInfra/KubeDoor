@@ -1577,6 +1577,15 @@ test("组件列的简称和异常计数", () => {
 
   // 后端检查失败时只返回 summary、没有 components：不能抛错，单元格要能显示汇总
   assert.deepEqual(componentUtils.componentChips(undefined), []);
+  // 清理只给 vmagent / kube-state-metrics，而且 kubedoor 命名空间里确实有它的那一行
+  const row = (name, namespaces) => ({ name, namespaces, status: "success", message: "", workloads: 1, ready: 1, total: 1, duplicate: false });
+  assert.equal(componentUtils.cleanableComponent(row("vmagent", ["kubedoor", "ops-monit"])), true);
+  assert.equal(componentUtils.cleanableComponent(row("kube-state-metrics", ["kubedoor"])), true);
+  assert.equal(componentUtils.cleanableComponent(row("vmagent", ["ops-monit"])), false);
+  assert.equal(componentUtils.cleanableComponent(row("node-exporter", ["kubedoor"])), false);
+  assert.equal(componentUtils.cleanableComponent(row("kubedoor-agent", ["kubedoor"])), false);
+  assert.match(componentUtils.cleanupHint(row("vmagent", ["kubedoor", "ops-monit"])), /ops-monit 里还有/);
+  assert.match(componentUtils.cleanupHint(row("vmagent", ["kubedoor"])), /只有这一套/);
   assert.deepEqual(
     componentUtils.componentChips({
       env: "prod",

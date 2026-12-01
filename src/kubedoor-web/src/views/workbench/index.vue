@@ -117,7 +117,7 @@
             <el-table-column
               prop="online"
               label="状态"
-              :min-width="COLUMN_WIDTH.online"
+              :min-width="columnWidth.online"
               align="center"
               sortable
             >
@@ -303,6 +303,20 @@
                             }}
                             就绪
                           </span>
+                          <el-button
+                            v-if="isAdmin && cleanableComponent(row)"
+                            class="component-row__clean"
+                            link
+                            type="danger"
+                            size="small"
+                            :title="cleanupHint(row)"
+                            :loading="
+                              cleaning === `${scope.row.key}/${row.name}`
+                            "
+                            @click="cleanComponent(scope.row.key, row)"
+                          >
+                            清理 kubedoor 里的
+                          </el-button>
                         </div>
                         <div class="component-row__message">
                           {{ row.message }}
@@ -779,9 +793,11 @@ import {
   updateAgentImage,
   restartAgent,
   getAgentComponents,
+  type AgentComponentRow,
   type AgentComponentSummary,
   type AgentOpResult
 } from "@/api/workbench";
+import { agentInstallApi } from "@/api/agent-install";
 
 import { getPromNamespace } from "@/api/monit";
 
@@ -792,6 +808,9 @@ import { aiApi, type AIConnection } from "@/api/ai";
 import { estimateTextWidth, fitColumnWidth, headerWidth } from "./table-layout";
 import { healthTagType } from "./health-utils";
 import {
+  CLEANUP_NAMESPACE,
+  cleanableComponent,
+  cleanupHint,
   componentChips,
   componentIssueCount as countComponentIssues,
   componentLabel,
@@ -1008,6 +1027,71 @@ async function loadAllComponents(force = false) {
   }
 }
 
+// 组件弹层里的「清理」：只删 kubedoor 命名空间里安装器自己装的 vmagent / kube-state-metrics。
+// 先预检拿到要删的清单给用户确认，再真删；vmagent-config 服务端会先备份
+const cleaning = ref("");
+async function cleanComponent(env: string, row: AgentComponentRow) {
+  const key = `${env}/${row.name}`;
+  if (cleaning.value) return;
+  cleaning.value = key;
+  try {
+    const plan = await agentInstallApi.cleanupComponents(env, [row.name], true);
+    if (!plan.items.length) {
+      ElMessage.info(plan.summary);
+      return;
+    }
+    const label = componentLabel(row.name);
+    const others = row.namespaces.filter(ns => ns !== CLEANUP_NAMESPACE);
+    await ElMessageBox.confirm(
+      h("div", { style: "line-height: 1.7; word-break: break-all" }, [
+        h("p", `将在集群 ${env} 的 ${plan.namespace} 命名空间删除：`),
+        h(
+          "ul",
+          { style: "margin: 4px 0; padding-left: 20px" },
+          plan.items.map(item =>
+            h(
+              "li",
+              `${item.kind} ${item.name}${item.kind === "ConfigMap" ? "（先备份）" : ""}`
+            )
+          )
+        ),
+        h(
+          "p",
+          { style: "margin-top: 6px; color: var(--el-color-warning)" },
+          others.length
+            ? `kubedoor 里的这套清理后，指标由 ${others.join("、")} 里的 ${label} 继续采集。`
+            : `kubedoor 里只有这一套 ${label}，清理后这个集群不再由 KubeDoor 采集指标；要恢复请用「修复」重新安装。`
+        )
+      ]),
+      `清理 ${label}`,
+      {
+        type: "warning",
+        confirmButtonText: "确认清理",
+        cancelButtonText: "取消"
+      }
+    );
+    const result = await agentInstallApi.cleanupComponents(
+      env,
+      [row.name],
+      false
+    );
+    ElMessage({
+      type: result.items.some(item => item.state === "failed")
+        ? "warning"
+        : "success",
+      message: result.summary
+    });
+    await loadComponents(env, true);
+  } catch (error) {
+    if (error === "cancel" || error === "close") return;
+    ElMessage.error(
+      error instanceof Error ? error.message : "清理失败，请重试"
+    );
+  } finally {
+    cleaning.value = "";
+  }
+}
+
 async function loadComponents(env: string, force = false) {
   if (componentData.value[env] && !force) return;
   componentLoadingKeys.value = { ...componentLoadingKeys.value, [env]: true };
@@ -1052,6 +1136,13 @@ const columnWidth = computed(() => {
   const rows = tableData.value;
   const measure = textMeasurer();
   return {
+    // 状态标签下面一行是最后心跳（12px 小字），按最长的一条留够宽度，太长的仍截断
+    online: fitColumnWidth(
+      rows.map(row => row.last_heartbeat || "暂无心跳"),
+      COLUMN_WIDTH.online,
+      text => Math.ceil((measure(text) * 12) / 14),
+      190
+    ),
     // K8S 名 + 下面一行别名小标签
     name: Math.max(
       220,
@@ -1904,6 +1995,10 @@ onMounted(() => {
 .component-row__name {
   font-size: 13px;
   font-weight: 600;
+}
+
+.component-row__clean {
+  margin-left: auto;
 }
 
 .component-row__meta {

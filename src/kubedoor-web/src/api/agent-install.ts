@@ -147,6 +147,27 @@ export interface AgentHealthCheck {
   message: string;
 }
 
+/** 组件弹层「清理」：kubedoor 命名空间里要删 / 已删的一个资源 */
+export interface ComponentCleanupItem {
+  component: string;
+  kind: string;
+  name: string;
+  namespace: string;
+  /** planned：预检列出的；deleted / failed：真删之后的结果 */
+  state: "planned" | "deleted" | "failed";
+  error?: string;
+}
+
+export interface ComponentCleanupResult {
+  env: string;
+  namespace: string;
+  dry_run: boolean;
+  /** 删除前备份的 ConfigMap / Secret（vmagent-config 会先备份） */
+  backups: { kind: string; name: string; namespace: string; backup: string }[];
+  items: ComponentCleanupItem[];
+  summary: string;
+}
+
 /** 「修复」弹框里的健康检查结果 */
 export interface AgentHealth {
   env: string;
@@ -226,6 +247,13 @@ export const agentInstallApi = {
     request<AgentRepairStart>("post", "/repair", { env }),
   /** 「修复」弹框里的健康检查 */
   health,
+  /** 清理 kubedoor 命名空间里安装器自己装的 vmagent / kube-state-metrics；dryRun=true（默认）只列清单不删 */
+  cleanupComponents: (env: string, components: string[], dryRun = true) =>
+    request<ComponentCleanupResult>("post", "/components/cleanup", {
+      env,
+      components,
+      dry_run: dryRun
+    }),
   /** force：确认接管目标集群里已有的 Agent 资源（预检报「已有 Agent 资源」后的强制覆盖安装） */
   preflight: (
     id: string,

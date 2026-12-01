@@ -12,6 +12,7 @@ import {
   Share
 } from "@element-plus/icons-vue";
 import { useAIStoreHook } from "@/store/modules/ai";
+import { useUserStoreHook } from "@/store/modules/user";
 import {
   AI_BATCH_DEFAULT_CONCURRENCY,
   CONTEXT_HINT_RATIO,
@@ -42,6 +43,7 @@ import AIMemoryEditor from "./AIMemoryEditor.vue";
 import AIMemoryAttachments from "./AIMemoryAttachments.vue";
 import AIBrandAvatar from "./AIBrandAvatar.vue";
 import AISessionExportDialog from "./AISessionExportDialog.vue";
+import AISessionListExportDialog from "./AISessionListExportDialog.vue";
 import AIMessageFeedback from "./AIMessageFeedback.vue";
 import AISessionTags from "./AISessionTags.vue";
 import AIShareDialog from "./AIShareDialog.vue";
@@ -49,6 +51,7 @@ import type { AITag } from "@/api/aiQuality";
 import { getUsers } from "@/api/system";
 
 const ai = useAIStoreHook();
+const userStore = useUserStoreHook();
 const mobile = useMediaQuery("(max-width: 760px)");
 const providerVisible = ref(false);
 const mcpVisible = ref(false);
@@ -62,11 +65,37 @@ const operating = ref(false);
 const scrollRef = ref<HTMLElement | null>(null);
 const followBottom = ref(true);
 const expandedToolGroups = ref(new Set<string>());
-// —— 系统管理员「查看所有用户的会话」——
+// —— 系统管理员视图 ——
 // 全量列表和只读详情放在组件里，不经过 store：store 的会话操作（发送、分享、审批、删除）都只针对自己的会话
+const allSessions = ref(false);
 const isAdmin = computed(() => ai.bootstrap?.is_admin === true);
+// 左上角问候：姓名（工号），您好！姓名来自用户 store，工号来自 AI bootstrap
+const meUsername = computed(
+  () => ai.bootstrap?.username || userStore.username || ""
+);
+const meName = computed(() => userStore.nickname || meUsername.value);
+// 每次打开对话框异步生成一条运维 / 开发小技巧，不阻塞其它内容
+const tipTypes = ["primary", "success", "warning", "danger", "info"] as const;
+const opsTip = ref("");
+const opsTipType = ref<(typeof tipTypes)[number]>("primary");
+let opsTipGeneration = 0;
+async function loadOpsTip() {
+  const generation = ++opsTipGeneration;
+  try {
+    const tip = await ai.opsTip();
+    if (generation !== opsTipGeneration || !ai.visible || !tip) return;
+    opsTip.value = tip;
+    opsTipType.value = tipTypes[Math.floor(Math.random() * tipTypes.length)];
+  } catch {
+    // 小技巧只是装饰，失败不影响对话框
+  }
+}
+// 只有多选 / 批量执行权限且勾选了系统管理员视图，才允许 K8S 集群多选和独立会话执行
 const canBatch = computed(
-  () => isAdmin.value && ai.bootstrap?.multi_cluster_runs === true
+  () =>
+    isAdmin.value &&
+    ai.bootstrap?.multi_cluster_runs === true &&
+    allSessions.value
 );
 const executionMode = ref<AIBatchMode>("shared");
 const batchConcurrency = ref(AI_BATCH_DEFAULT_CONCURRENCY);
@@ -90,7 +119,6 @@ const batchFailed = computed(() =>
 );
 const scopeLabel = (scope?: AIScope) =>
   scope?.envs?.length ? `${scope.envs.length} 个集群` : scope?.env;
-const allSessions = ref(false);
 /** 管理员在全量视图里的删除都是彻底删除（包括自己的会话）；没勾选时和普通用户一样软删除 */
 const purgeTarget = computed(() => isAdmin.value && allSessions.value);
 const allList = ref<AISession[]>([]);
@@ -117,8 +145,13 @@ async function loadUserNames() {
     // 取不到姓名时继续显示用户名
   }
 }
-const displayName = (username?: string) =>
-  username ? userNames.value[username.toLowerCase()] || username : "";
+const displayName = (username?: string) => {
+  if (!username) return "";
+  const name = userNames.value[username.toLowerCase()];
+  if (name) return name;
+  if (username === meUsername.value && meName.value) return meName.value;
+  return username;
+};
 const userLabel = (username?: string) => {
   if (!username) return "未知";
   const name = displayName(username);
@@ -155,7 +188,7 @@ const baseList = computed(() =>
     : ai.sessions
 );
 const exportVisible = ref(false);
-const exportingList = ref(false);
+const listExportVisible = ref(false);
 const shareVisible = ref(false);
 const maximized = ref(false);
 const currentTags = computed<AITag[]>(
@@ -170,27 +203,6 @@ const currentTagSuggestions = computed<AITag[]>(
       ? readOnlySession.value?.tag_suggestions
       : ai.currentSession?.tag_suggestions) || []
 );
-async function exportList() {
-  const ids = listedSessions.value
-    .filter(item => !item.draft)
-    .slice(0, 20)
-    .map(item => item.id);
-  if (!ids.length) return;
-  exportingList.value = true;
-  try {
-    const { blob, filename } = await aiApi.exportSessions(ids);
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.click();
-    URL.revokeObjectURL(url);
-  } catch (reason) {
-    ElMessage.error(reason instanceof Error ? reason.message : "导出失败");
-  } finally {
-    exportingList.value = false;
-  }
-}
 function updateTags(tags: AITag[]) {
   if (readOnlyActive.value && readOnlySession.value)
     readOnlySession.value = { ...readOnlySession.value, tags };
@@ -456,13 +468,20 @@ async function newSession() {
     showSessions.value = false;
   });
 }
-/** 按会话里第一条用户提问用 AI 重新生成名称 */
+/** 按会话里第一条用户提问用 AI 重新生成名称；管理员在全量视图里也可以给其他用户的会话改名 */
 async function updateTitle() {
   const session = selectedSession.value;
-  if (!session || readOnlyActive.value) return;
+  if (!session || session.draft) return;
+  const adminAll = isAdmin.value && allSessions.value;
+  if (readOnlyActive.value && !adminAll) return;
   await action(async () => {
-    const title = await ai.regenerateSessionTitle(session.id);
+    const title = await ai.regenerateSessionTitle(session.id, adminAll);
     if (!title) return;
+    if (readOnlyActive.value && readOnlySession.value?.id === session.id) {
+      readOnlySession.value = { ...readOnlySession.value, title };
+    } else if (ai.currentSession?.id === session.id) {
+      ai.currentSession.title = title;
+    }
     const listed = allList.value.find(item => item.id === session.id);
     if (listed) listed.title = title;
     if (searchResults.value) {
@@ -473,7 +492,7 @@ async function updateTitle() {
   });
 }
 /**
- * 删除当前会话：普通用户和管理员未开全量视图时软删除；管理员在「查看所有用户的会话」下
+ * 删除当前会话：普通用户和管理员未开全量视图时软删除；管理员在「系统管理员视图」下
  * 删除（包括自己的会话）走 purge，彻底删除。
  */
 async function remove() {
@@ -626,6 +645,24 @@ watch(allSessions, async value => {
     void ai.selectSession(ai.sessions[0].id).catch(() => undefined);
   if (sessionQuery.value.trim()) scheduleSearch(true);
 });
+// 关掉系统管理员视图后只允许单选：把之前多选的集群收回成第一个
+watch(
+  [allSessions, () => ai.busy, () => ai.sessionReady],
+  () => {
+    if (allSessions.value) return;
+    const envs = ai.scope.envs;
+    if (!envs || envs.length <= 1) return;
+    ai.changeScope({
+      ...ai.scope,
+      env: envs[0],
+      envs: undefined,
+      namespace: null,
+      deployment: null,
+      pod: null
+    });
+  },
+  { immediate: true }
+);
 // 换账号后全量视图必须关掉（新账号不一定是管理员，也不能看上一个账号看过的会话）
 watch(
   () => ai.bootstrap?.username,
@@ -889,10 +926,11 @@ const canUpdateTitle = computed(
   () =>
     !!selectedSession.value &&
     !selectedSession.value.draft &&
-    !readOnlyActive.value &&
+    !readOnlyLoading.value &&
     !ai.busy &&
     !operating.value &&
-    ai.messages.some(item => item.role === "user")
+    viewMessages.value.some(item => item.role === "user") &&
+    (!readOnlyActive.value || (isAdmin.value && allSessions.value))
 );
 // 删除按钮：普通视图软删除；管理员全量视图里（自己的会话或只读的他人会话）彻底删除
 const canDelete = computed(
@@ -918,9 +956,17 @@ watch(
 watch(
   () => ai.visible,
   value => {
-    if (!value) maximized.value = false;
-    else if (allSessions.value) void loadAllSessions();
-  }
+    if (!value) {
+      maximized.value = false;
+      listExportVisible.value = false;
+      opsTipGeneration++;
+      return;
+    }
+    if (allSessions.value) void loadAllSessions();
+    // 小技巧异步加载，不阻塞会话列表和对话内容
+    void loadOpsTip();
+  },
+  { immediate: true }
 );
 </script>
 
@@ -940,6 +986,26 @@ watch(
       <div class="ai-header">
         <AIBrandAvatar :size="32" />
         <span class="ai-title">花折 AI</span>
+        <span v-if="meName" class="ai-owner">
+          <span class="ai-owner-name">{{ meName }}</span>
+          <span
+            v-if="meUsername && meUsername !== meName"
+            class="ai-owner-account"
+            >（{{ meUsername }}）</span
+          ><span class="ai-owner-hello">，您好！</span>
+        </span>
+        <el-tag
+          v-if="opsTip"
+          class="ops-tip"
+          :type="opsTipType"
+          size="small"
+          effect="light"
+          round
+          :title="opsTip"
+        >
+          <span class="ops-tip-icon">💡</span>
+          <span class="ops-tip-text">{{ opsTip }}</span>
+        </el-tag>
         <el-tag
           v-if="ai.scope.env && ai.readOnly"
           size="small"
@@ -947,9 +1013,6 @@ watch(
           :title="`当前账号对集群 ${ai.scope.env} 是只读权限：可以查询，修改类操作按「权限与审批」的配置判断，没有权限的会被拒绝`"
           >只读</el-tag
         >
-        <span v-if="ai.bootstrap?.username" class="ai-owner">{{
-          ai.bootstrap.username
-        }}</span>
         <el-tooltip
           v-if="contextPercent !== null"
           :content="contextTip"
@@ -1119,22 +1182,21 @@ watch(
           </div>
           <div class="session-actions">
             <el-button
-              link
+              size="small"
               :disabled="!canUpdateTitle"
               title="根据第一条提问用 AI 重新生成名称"
               @click="updateTitle"
               >更新名称</el-button
             >
             <el-button
-              link
-              :loading="exportingList"
-              :disabled="!listedSessions.length || ai.busy || operating"
-              title="把当前列表里的会话（最多 20 个）导出成 ZIP 复盘包"
-              @click="exportList"
-              >导出列表</el-button
+              size="small"
+              :disabled="!ai.bootstrap?.username || ai.busy || operating"
+              title="选择会话导出复盘包（一次最多 50 个）"
+              @click="listExportVisible = true"
+              >导出</el-button
             >
             <el-button
-              link
+              size="small"
               type="danger"
               :disabled="!canDelete"
               :title="
@@ -1146,18 +1208,15 @@ watch(
               >{{ purgeTarget ? "彻底删除" : "删除" }}</el-button
             >
           </div>
-          <!-- 系统管理员：查看所有用户的会话（含已软删除的），他人会话只能查看和导出 -->
+          <!-- 系统管理员视图：含已软删除的会话；勾选后才能多选集群、批量执行和给他人会话改名 -->
           <el-checkbox
             v-if="isAdmin"
             v-model="allSessions"
             class="all-sessions"
             size="small"
-            title="显示所有用户的会话（含已删除）"
-            >查看所有用户的会话</el-checkbox
+            title="显示所有用户的会话（含已删除），并启用集群多选、批量执行和他人会话改名"
+            >系统管理员视图</el-checkbox
           >
-          <p v-if="allSessions" class="sidebar-note admin-view">
-            系统管理员视图
-          </p>
         </aside>
 
         <main class="conversation">
@@ -1173,7 +1232,10 @@ watch(
               {{ userLabel(readOnlySession?.username) }} 的会话<template
                 v-if="readOnlySession?.deleted_at"
                 >，该会话已被用户删除</template
-              >。可以查看消息、展开工具调用、导出复盘包；不能发送、审批、分享或修改。
+              >。可以查看消息、展开工具调用、导出复盘包；不能发送、审批或分享。<template
+                v-if="isAdmin && allSessions"
+                >系统管理员可以更新名称或彻底删除。</template
+              >
             </template>
           </el-alert>
           <div v-else class="context-section">
@@ -1639,6 +1701,13 @@ watch(
       :session="selectedSession || null"
       :all="allSessions"
     />
+    <AISessionListExportDialog
+      v-model="listExportVisible"
+      :all="allSessions"
+      :user-names="userNames"
+      :current-name="meName"
+      :current-username="meUsername"
+    />
   </el-dialog>
 </template>
 
@@ -1753,8 +1822,56 @@ watch(
 }
 
 .ai-owner {
+  display: inline-flex;
+  align-items: baseline;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+}
+
+.ai-owner-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: transparent;
+  letter-spacing: 0.3px;
+  background: linear-gradient(
+    120deg,
+    var(--el-color-primary),
+    var(--el-color-success)
+  );
+  background-clip: text;
+}
+
+.ai-owner-account {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.ai-owner-hello {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+
+.ops-tip {
+  display: inline-flex;
+  align-items: center;
+  max-width: min(520px, 60vw);
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  line-height: 24px;
+  white-space: nowrap;
+}
+
+.ops-tip-icon {
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+
+.ops-tip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .header-actions {
@@ -1898,28 +2015,29 @@ watch(
 }
 
 .session-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 10px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
   padding-top: 10px;
   border-top: 1px solid var(--el-border-color-lighter);
 
-  .el-button + .el-button {
+  .el-button {
+    width: 100%;
+    min-width: 0;
+    padding: 5px 4px;
     margin-left: 0;
+    overflow: hidden;
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
-.sidebar-note,
 .sidebar-empty {
   margin-top: 12px;
   font-size: 12px;
   line-height: 1.6;
   color: var(--el-text-color-secondary);
-}
-
-.admin-view {
-  font-weight: 600;
-  color: var(--el-color-primary);
 }
 
 .conversation {
@@ -2319,10 +2437,6 @@ watch(
     position: relative;
     height: calc(100dvh - 118px);
     min-height: 0;
-  }
-
-  .ai-owner {
-    display: none;
   }
 
   .ai-title {

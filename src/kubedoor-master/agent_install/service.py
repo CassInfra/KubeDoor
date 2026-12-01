@@ -38,7 +38,7 @@ from .bundle import (
     public_options,
     render_agent,
 )
-from .kubernetes import InstallError, Kubernetes
+from .kubernetes import InstallError, Kubernetes, resource_path
 from .repository import Repository
 
 OWNER = 'kubedoor.io/installation'
@@ -74,6 +74,14 @@ REPAIR_SOURCES = ('ai-connection', 'upload')
 REPAIR_KEEP = ('mode', 'vmagent', 'ksm', 'node_exporter', 'master_url')
 # 修复时目标集群里没有找到这个集群的 Agent：放进强制覆盖清单的一项（kind），确认后才继续
 MISSING_AGENT = 'Agent'
+# 清理 KubeDoor 自己命名空间里的采集组件：只删安装器装的那几个固定名字的资源，不碰其他命名空间里的
+# Prometheus / vmagent / kube-state-metrics；vmagent-config 先备份再删（和安装 / 修复同一套备份）
+CLEANUP_RESOURCES = {
+    'vmagent': (('apps/v1', 'Deployment', 'vmagent'), ('v1', 'Service', 'vmagent'),
+                ('v1', 'ServiceAccount', 'vmagent'), ('v1', 'ConfigMap', 'vmagent-config')),
+    'kube-state-metrics': (('apps/v1', 'Deployment', 'kube-state-metrics'), ('v1', 'Service', 'kube-state-metrics'),
+                           ('v1', 'ServiceAccount', 'kube-state-metrics')),
+}
 
 
 def utcnow():
@@ -695,6 +703,71 @@ class Service:
                 raise InstallError('部分节点已有 9100 采集器，自动安装可能冲突；请先统一节点采集配置')
             options['node_exporter'] = 'reuse' if existing else 'install'
         checks.append({'name': COLLECTOR_CHECK, 'status': 'success', 'message': collector_summary(options)})
+
+    async def cleanup_components(self, env, username, components, dry_run=True):
+        """清理 kubedoor 命名空间里安装器自己装的 vmagent / kube-state-metrics（Agent 管理页「组件」弹层里的清理）。
+
+        用这个集群保存的 AI Kubeconfig 连接（和修复一样）；先核对 kubedoor/kubedoor-agent-config 里的集群名
+        就是 env，连错集群什么都不删。只删 CLEANUP_RESOURCES 里列出的固定名字；vmagent-config 先备份再删。
+        dry_run（默认）只返回要删的清单，页面确认后传 dry_run=false 才真删。
+        """
+        env = repair_target(env)
+        if not await health.registered(env, self.clients):
+            raise InstallError(f'集群 {env} 还没有接入 KubeDoor', 404)
+        names = []
+        for name in components if isinstance(components, list) else []:
+            if name in CLEANUP_RESOURCES and name not in names:
+                names.append(name)
+        if not names:
+            raise InstallError('请选择要清理的组件：vmagent / kube-state-metrics')
+        if any(task['env'] == env and task['status'] == 'running' for task in await self.repo.list()):
+            raise InstallError('这个集群正在安装或修复，等它结束再清理', 409)
+        saved = await self.saved_kubeconfig(env, username)
+        if 'error' in saved:
+            raise InstallError(saved['error'], 409)
+        parsed = await asyncio.to_thread(parse, saved['content'], saved['context'])
+        async with self.kubernetes(parsed) as kube:
+            config = await kube.request('GET', f'/api/v1/namespaces/{AGENT_NAMESPACE}/configmaps/{AGENT_CONFIG}', missing_ok=True)
+            name = agent_cluster_name(config)
+            if name != env:
+                where = f'属于集群 {name[:64]}' if name else '不存在'
+                raise InstallError(f'无法确认这个 kubeconfig 连的是集群 {env}：命名空间 {AGENT_NAMESPACE} 里的 Agent 配置{where}，'
+                                   f'没有删除任何资源', 409)
+            plan = []
+            for component in names:
+                for version, kind, resource_name in CLEANUP_RESOURCES[component]:
+                    resource = {'apiVersion': version, 'kind': kind,
+                                'metadata': {'name': resource_name, 'namespace': AGENT_NAMESPACE}}
+                    if not await kube.get(resource):
+                        continue
+                    if not await kube.allowed(resource, 'delete'):
+                        raise InstallError(f'缺少删除 {kind}/{resource_name} 的权限，没有删除任何资源', 403)
+                    plan.append((component, resource))
+            items = [{'component': component, 'kind': resource['kind'], 'name': resource['metadata']['name'],
+                      'namespace': AGENT_NAMESPACE, 'state': 'planned'} for component, resource in plan]
+            result = {'env': env, 'namespace': AGENT_NAMESPACE, 'dry_run': bool(dry_run), 'backups': [], 'items': items}
+            if dry_run or not plan:
+                result['summary'] = (f'命名空间 {AGENT_NAMESPACE} 里没有 {"、".join(names)} 的资源，不需要清理。' if not plan
+                                     else f'将删除 {len(plan)} 个资源（ConfigMap 会先备份）。')
+                return result
+            configs = [resource for _, resource in plan if resource['kind'] in ('ConfigMap', 'Secret')]
+            if configs:
+                result['backups'] = await backup_existing(kube, configs, f'cleanup-{uuid.uuid4().hex}')
+            for item, (_, resource) in zip(items, plan):
+                try:
+                    await kube.request('DELETE', resource_path(resource))
+                    item['state'] = 'deleted'
+                except InstallError as exc:
+                    item.update(state='failed', error=str(exc))
+            failed = [item for item in items if item['state'] == 'failed']
+            result['summary'] = (f'已删除 {len(items) - len(failed)} 个资源'
+                                 + (f'，备份 {len(result["backups"])} 个配置' if result['backups'] else '')
+                                 + (f'，{len(failed)} 个失败' if failed else '') + '。')
+            audit.record_bg(username, 'agent.components.cleanup', env=env, target='、'.join(names), success=not failed,
+                            detail={'namespace': AGENT_NAMESPACE,
+                                    'deleted': [f'{item["kind"]}/{item["name"]}' for item in items if item['state'] == 'deleted'],
+                                    'failed': [f'{item["kind"]}/{item["name"]}' for item in failed]})
+            return result
 
     async def resource_conflicts(self, task, kube, resources):
         """目标集群里已有、但不属于这次安装的资源：没有确认强制覆盖时不能接管"""

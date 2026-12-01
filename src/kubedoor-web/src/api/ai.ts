@@ -356,7 +356,7 @@ export interface AISession {
   /** 会话详情：公网分享地址（Cloudflare Workers），null 表示没有发布 */
   public_share_url?: string | null;
   public_shared_at?: string | null;
-  /** 会话归属的用户名（管理员「查看所有用户的会话」时返回） */
+  /** 会话归属的用户名（管理员「系统管理员视图」时返回） */
   username?: string;
   /** 软删除时间：非空表示用户已从自己的列表删除，分享已失效，管理员仍可看到 */
   deleted_at?: string | null;
@@ -896,7 +896,7 @@ export const aiApi = {
       signal
     );
   },
-  /** 多会话复盘包（ZIP）：一次最多 20 个；管理员可导出他人/已删除会话 */
+  /** 多会话复盘包（ZIP）：一次最多 50 个；管理员可导出他人/已删除会话 */
   exportSessions: async (ids: string[]) => {
     const response = await fetch("/api/ai/sessions/export", {
       method: "POST",
@@ -1072,15 +1072,33 @@ export const aiApi = {
       undefined,
       25000
     ),
-  /** 按会话第一条用户提问重新生成标题，覆盖当前名称 */
-  regenerateSessionTitle: (id: string, provider: AIProviderRequest) =>
-    request<{ id: string; title: string; generated: boolean }>(
-      `/sessions/${itemPath(id)}/title/regenerate`,
+  /** 按会话第一条用户提问重新生成标题，覆盖当前名称；all=true 时管理员可以改其他用户的会话 */
+  regenerateSessionTitle: (
+    id: string,
+    provider: AIProviderRequest,
+    all = false
+  ) => {
+    const params = new URLSearchParams();
+    if (all) params.set("all", "1");
+    const suffix = params.toString();
+    return request<{ id: string; title: string; generated: boolean }>(
+      `/sessions/${itemPath(id)}/title/regenerate${suffix ? `?${suffix}` : ""}`,
       "POST",
       { provider },
       undefined,
       undefined,
       25000
+    );
+  },
+  /** 对话框打开时异步生成一条运维 / 开发小技巧（30 字以内） */
+  opsTip: (provider: AIProviderRequest) =>
+    request<{ tip: string }>(
+      "/tips",
+      "POST",
+      { provider },
+      undefined,
+      undefined,
+      15000
     ),
   decision: (
     id: string,

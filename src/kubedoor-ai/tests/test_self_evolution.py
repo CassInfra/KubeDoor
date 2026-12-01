@@ -85,6 +85,16 @@ async def test_export_sessions_builds_a_zip():
 
 
 @pytest.mark.asyncio
+async def test_export_sessions_rejects_more_than_50():
+    with pytest.raises(AIError) as error:
+        await service().export_sessions(
+            Identity("admin", "admin"),
+            {"session_ids": [f"s-{index}" for index in range(51)]},
+        )
+    assert "50" in str(error.value)
+
+
+@pytest.mark.asyncio
 async def test_export_includes_display_name():
     exported = await service({"viewer": "张三"}).export_session(
         Identity("viewer", "read"), "s-1", {"range": "all"})

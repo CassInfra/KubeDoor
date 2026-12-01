@@ -120,6 +120,18 @@ async def agent_components(request):
 
 
 @endpoint
+async def components_cleanup(request):
+    """清理 kubedoor 命名空间里安装器自己装的 vmagent / kube-state-metrics。
+
+    dry_run（默认）只列要删的资源；页面确认后传 dry_run=false 才真删。vmagent-config 先备份再删。
+    """
+    service = request.app[KEY]
+    payload = await body(request)
+    return await service.cleanup_components(payload.get('env'), principal_of(request).username,
+                                            payload.get('components'), dry_run=payload.get('dry_run') is not False)
+
+
+@endpoint
 async def preflight(request):
     service = request.app[KEY]
     payload = await body(request)
@@ -159,6 +171,7 @@ def register_routes(app, clients, call_agent=None):
     prefix = '/api/admin/agent-installations'
     app.router.add_get(prefix + '/defaults', get_defaults)
     app.router.add_get(prefix, listing)
+    app.router.add_post(prefix + '/components/cleanup', components_cleanup)
     app.router.add_post(prefix + '/inspect', inspect)
     app.router.add_post(prefix + '/repair', repair)
     app.router.add_get(prefix + '/{id}', get)

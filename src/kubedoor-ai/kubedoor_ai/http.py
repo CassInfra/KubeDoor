@@ -112,6 +112,8 @@ def create_app(service=None, token=None):
                 # 网页「模型设置」只读显示的企微专用模型（不含 API Key）；MCP 的集群列表不需要，只在这里加
                 result["shared_model"] = svc.shared_model()
                 result["multi_cluster_runs"] = True
+            elif endpoint == "tips":
+                result = await svc.ops_tip(identity, (await body(request)).get("provider"))
             elif endpoint == "resources":
                 result = await svc.resources(identity, request.query_params)
             elif endpoint in ("connections-summary", "connections"):
@@ -192,8 +194,9 @@ def create_app(service=None, token=None):
                     identity, sid, data.get("message"), data.get("provider")
                 )
             elif endpoint == "title-regenerate":
+                all_view = request.query_params.get("all") in ("1", "true", "True")
                 result = await svc.regenerate_session_title(
-                    identity, sid, (await body(request)).get("provider")
+                    identity, sid, (await body(request)).get("provider"), all=all_view
                 )
             # 会话分享：开关只有会话本人；分享页任何登录用户凭分享码查看（工具结果按查看人的集群权限）
             elif endpoint == "session-share":
@@ -484,6 +487,7 @@ def create_app(service=None, token=None):
             return await handle(request)
         routes.append(Route("/api/ai" + path, named, methods=methods))
     route("/bootstrap", "bootstrap", ["GET"])
+    route("/tips", "tips", ["POST"])
     route("/resources", "resources", ["GET"])
     route("/internal/connections-summary", "connections-summary", ["GET"])
     route("/internal/connections/{env}/kubeconfig", "connection-kubeconfig", ["GET"])

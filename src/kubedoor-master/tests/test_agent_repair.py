@@ -582,7 +582,8 @@ async def test_one_broken_check_does_not_break_the_others(monkeypatch, settings)
 
 
 def test_new_routes_are_admin_only():
-    for method, path in (('GET', '/api/admin/agent-health'), ('POST', '/api/admin/agent-installations/repair')):
+    for method, path in (('GET', '/api/admin/agent-health'), ('POST', '/api/admin/agent-installations/repair'),
+                        ('POST', '/api/admin/agent-installations/components/cleanup')):
         rule = policy.match(method, path)
         assert rule is not policy.RULES[-1] and rule.kind == 'admin'
 
@@ -670,3 +671,119 @@ async def test_repair_stops_when_backup_fails(repairing):
     assert '备份现有' in finished['payload']['error']
     # 原配置还在，没被安装器覆盖
     assert cluster.resources[('ConfigMap', 'vmagent-config')]['data']['scrape.yml'] == custom
+
+
+# ---- 组件弹层里的「清理」：只删 kubedoor 命名空间里安装器自己装的采集组件 ----
+
+class CleanupCluster(RepairCluster):
+    """按 (命名空间, 类型, 名称) 存资源并记录 DELETE 的路径：用来证明清理只动 kubedoor 命名空间"""
+
+    def __init__(self):
+        super().__init__()
+        self.objects, self.deleted = {}, []
+
+    def add(self, namespace, kind, name, **extra):
+        self.objects[namespace, kind, name] = {
+            'apiVersion': 'apps/v1' if kind == 'Deployment' else 'v1', 'kind': kind,
+            'metadata': {'name': name, 'namespace': namespace}, **extra}
+
+    async def get(self, resource):
+        meta = resource['metadata']
+        return copy.deepcopy(self.objects.get((meta.get('namespace'), resource['kind'], meta['name'])))
+
+    async def request(self, method, path, **kwargs):
+        if method == 'DELETE':
+            self.deleted.append(path)
+            parts = path.split('/')
+            # /apis/apps/v1/namespaces/{ns}/deployments/{name} 或 /api/v1/namespaces/{ns}/configmaps/{name}
+            namespace, plural, name = (parts[5], parts[6], parts[7]) if parts[1] == 'apis' else (parts[4], parts[5], parts[6])
+            kind = {'deployments': 'Deployment', 'services': 'Service', 'serviceaccounts': 'ServiceAccount',
+                    'configmaps': 'ConfigMap'}[plural]
+            self.objects.pop((namespace, kind, name), None)
+            return {}
+        return await super().request(method, path, **kwargs)
+
+
+async def cleanup(service, monkeypatch, ai, *components, dry_run=False):
+    app = web.Application()
+    app.router.add_get('/api/ai/internal/connections/{env}/kubeconfig', ai.handle)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(module, 'AI_URL', f'http://{server.host}:{server.port}')
+        return await service.cleanup_components(ENV, 'admin', list(components), dry_run=dry_run)
+
+
+COLLECTOR_OBJECTS = (('Deployment', 'vmagent'), ('Service', 'vmagent'), ('ServiceAccount', 'vmagent'),
+                     ('Deployment', 'kube-state-metrics'), ('Service', 'kube-state-metrics'),
+                     ('ServiceAccount', 'kube-state-metrics'))
+CUSTOM = 'global:\n  external_labels:\n    custom: keep-me\n'
+
+
+@pytest.mark.asyncio
+async def test_cleanup_removes_only_kubedoors_own_collectors(repairing, monkeypatch):
+    """只删 kubedoor 命名空间里安装器装的那几个固定名字，vmagent-config 先备份；别的命名空间的、Agent 自己的都不动"""
+    service, _, _ = repairing
+    cluster = CleanupCluster()
+    cluster.clients = service.clients
+    service.kubernetes = cluster
+    cluster.add_agent('kubedoor')
+    cluster.resources['Namespace', 'kubedoor'] = {'kind': 'Namespace', 'metadata': {'name': 'kubedoor'}}
+    for kind, name in COLLECTOR_OBJECTS:
+        cluster.add('kubedoor', kind, name)
+    cluster.add('kubedoor', 'ConfigMap', 'vmagent-config', data={'scrape.yml': CUSTOM})
+    cluster.add('kubedoor', 'Deployment', 'kubedoor-agent')
+    cluster.add('ops-monit', 'Deployment', 'vmagent')
+    cluster.add('ops-monit', 'Service', 'kube-state-metrics')
+
+    plan = await cleanup(service, monkeypatch, FakeAI(), 'vmagent', 'kube-state-metrics', 'bogus', dry_run=True)
+    assert [f'{item["kind"]}/{item["name"]}' for item in plan['items']] == [
+        *[f'{kind}/{name}' for kind, name in COLLECTOR_OBJECTS[:3]], 'ConfigMap/vmagent-config',
+        *[f'{kind}/{name}' for kind, name in COLLECTOR_OBJECTS[3:]]]
+    assert {item['namespace'] for item in plan['items']} == {'kubedoor'}
+    assert all(item['state'] == 'planned' for item in plan['items']) and cluster.deleted == []
+
+    done = await cleanup(service, monkeypatch, FakeAI(), 'vmagent', 'kube-state-metrics', 'bogus')
+    assert [item['state'] for item in done['items']] == ['deleted'] * 7
+    assert sorted(cluster.deleted) == sorted([
+        '/apis/apps/v1/namespaces/kubedoor/deployments/vmagent', '/api/v1/namespaces/kubedoor/services/vmagent',
+        '/api/v1/namespaces/kubedoor/serviceaccounts/vmagent', '/api/v1/namespaces/kubedoor/configmaps/vmagent-config',
+        '/apis/apps/v1/namespaces/kubedoor/deployments/kube-state-metrics', '/api/v1/namespaces/kubedoor/services/kube-state-metrics',
+        '/api/v1/namespaces/kubedoor/serviceaccounts/kube-state-metrics'])
+    assert ('ops-monit', 'Deployment', 'vmagent') in cluster.objects
+    assert ('ops-monit', 'Service', 'kube-state-metrics') in cluster.objects
+    assert ('kubedoor', 'Deployment', 'kubedoor-agent') in cluster.objects
+    [backup] = done['backups']
+    assert backup['name'] == 'vmagent-config'
+    assert cluster.resources['ConfigMap', backup['backup']]['data']['scrape.yml'] == CUSTOM
+    assert '已删除 7 个资源' in done['summary'] and '备份 1 个配置' in done['summary']
+
+
+@pytest.mark.asyncio
+async def test_cleanup_refuses_when_the_cluster_cannot_be_confirmed(repairing, monkeypatch):
+    """kubeconfig 连到的集群里 Agent 配置写的是别的集群名（或没有）：什么都不删"""
+    service, _, _ = repairing
+    cluster = CleanupCluster()
+    cluster.clients = service.clients
+    service.kubernetes = cluster
+    cluster.add('kubedoor', 'Deployment', 'vmagent')
+    for agent in (None, 'another-cluster'):
+        if agent:
+            cluster.add_agent('kubedoor', env=agent)
+        with pytest.raises(InstallError, match='无法确认'):
+            await cleanup(service, monkeypatch, FakeAI(), 'vmagent')
+        assert cluster.deleted == []
+    assert ('kubedoor', 'Deployment', 'vmagent') in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_cleanup_needs_a_saved_kubeconfig_and_rejects_unknown_components(repairing, monkeypatch):
+    service, _, _ = repairing
+    cluster = CleanupCluster()
+    cluster.clients = service.clients
+    service.kubernetes = cluster
+    cluster.add_agent('kubedoor')
+    with pytest.raises(InstallError, match='vmagent / kube-state-metrics'):
+        await cleanup(service, monkeypatch, FakeAI(), 'bogus')
+    ai = FakeAI(status=404, reply={'error': {'code': 'connection_missing', 'message': 'none'}})
+    with pytest.raises(InstallError, match='还没有保存 AI Kubeconfig'):
+        await cleanup(service, monkeypatch, ai, 'vmagent')
+    assert cluster.deleted == []

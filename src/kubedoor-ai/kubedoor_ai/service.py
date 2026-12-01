@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -44,6 +45,29 @@ SESSION_TAGS = ("dns", "network", "database", "cache", "istio", "ingress", "pod"
                 "certificate", "performance", "deployment", "log", "tracing", "other")
 # 👎 的原因
 FEEDBACK_REASONS = ("wrong_answer", "wrong_tool", "too_slow", "not_useful", "missing_tool", "other")
+# 对话框打开时异步生成的小技巧；模型失败时随机回退一条（都控制在 30 个字以内）
+OPS_TIPS = (
+    "改配置前先备份一下，心里踏实哦",
+    "看日志先定时间范围，别被旧日志带偏啦",
+    "Pod 重启先看事件和上次退出码呀",
+    "脚本里加个 set -e，出错能早点发现哦",
+    "发布前确认副本数和资源限制，稳一点呀",
+    "接口变慢先看连接池和慢查询哦",
+    "合并代码前跑一遍单测，省得返工啦",
+    "容器时区记得设对，日志时间才准哦",
+    "排查网络问题先确认 DNS 解析呀",
+    "改动前留好回滚方案，心里更有底哦",
+    "日志里搜关键字，比翻半天快多啦",
+    "给依赖固定版本，构建更稳一点呀",
+    "定时任务记得配超时和重试哦",
+    "代码提交写清楚原因，以后好查呀",
+    "监控阈值别拍脑袋，先看历史曲线哦",
+    "用完的临时文件记得清理啦",
+    "批量操作先在测试环境试一下呀",
+    "看指标先对比同期，异常更明显哦",
+    "配置项改动后记得检查生效情况呀",
+    "遇到偶发问题，先把现场信息留下来哦",
+)
 # 工具 → 建议标签（只做建议，用户确认后才进指标）
 TAG_RULES = {
     "net_resolve": {"dns"}, "net_tcp": {"network"},
@@ -365,6 +389,46 @@ class Service:
             title = "闲聊"
         return title[:20]
 
+    async def ops_tip(self, provider_raw):
+        """对话框打开时异步生成一条运维 / 开发小技巧，30 个字以内，口吻轻松。
+
+        这个请求不阻塞任何界面内容；模型失败、超时或没配置模型时随机回退一条固定技巧。
+        """
+        try:
+            provider = self.provider(provider_raw)
+        except AIError:
+            try:
+                provider = self.provider({"source": "shared"})
+            except AIError:
+                return {"tip": random.choice(OPS_TIPS)}
+        prompt = (
+            "你是 KubeDoor 的运维与开发助手。请随机给用户一条实用的运维或开发小技巧，"
+            "主题可以是 Kubernetes、故障排查、脚本、代码、效率工具、监控、发布等。"
+            "要求：30 个字以内，用轻松友善的口吻，像同事随口提醒，可以带“哦、呀、啦、吧”等语气词；"
+            "直接返回技巧本身，不要解释、不要序号、不要加粗、不要换行，也不要说“小提示”。"
+        )
+        try:
+            model = without_thinking(self.runtime.model_factory(provider))
+            response = await asyncio.wait_for(
+                model.ainvoke([HumanMessage(content=prompt)], config={"callbacks": []}),
+                timeout=12,
+            )
+        except Exception:
+            return {"tip": random.choice(OPS_TIPS)}
+        value = getattr(response, "content", "")
+        if isinstance(value, list):
+            value = "".join(
+                item.get("text", "") for item in value
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            )
+        if not isinstance(value, str):
+            return {"tip": random.choice(OPS_TIPS)}
+        tip = value.replace("```", "").strip()
+        tip = re.sub(r"^(?:运维|开发)?\s*(?:小技巧|小贴士|tips?)\s*[:：]\s*", "", tip, flags=re.I)
+        tip = re.sub(r"\s+", " ", tip).strip("“”\"'`")
+        tip = tip[:30].rstrip("，。！？；：,.!?;、")
+        return {"tip": tip or random.choice(OPS_TIPS)}
+
     async def generate_session_title(self, identity, session_id, message, provider_raw):
         """Generate a short title independently of the active conversation run.
 
@@ -390,9 +454,13 @@ class Service:
             return {"id": session_id, "title": current["title"], "generated": False}
         return {**row, "generated": True}
 
-    async def regenerate_session_title(self, identity, session_id, provider_raw):
-        """按会话里第一条用户提问重新生成标题，覆盖当前标题。"""
-        await self.store.session(session_id, identity)
+    async def regenerate_session_title(self, identity, session_id, provider_raw, all=False):
+        """按会话里第一条用户提问重新生成标题，覆盖当前标题。
+
+        all=True 且是系统管理员时，可以给全量视图里其他用户的会话改名；普通用户仍然只能改自己的。
+        """
+        admin = bool(all and identity.is_admin)
+        await self.store.session(session_id, identity, include_deleted=admin, admin=admin)
         row = await self.store.one(
             "SELECT content FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND role='user' "
             "AND replaced_at IS NULL ORDER BY created_at,id LIMIT 1", session_id)
@@ -402,10 +470,18 @@ class Service:
         title = await self._title_from_message(message, provider_raw)
         if title is None:
             raise AIError("标题生成失败，请稍后重试", 502, "title_generation_failed")
-        updated = await self.store.one(
-            "UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() "
-            "WHERE id=$1::uuid AND username=$3 RETURNING id,title,updated_at",
-            session_id, title, identity.username)
+        if admin:
+            updated = await self.store.one(
+                "UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() "
+                "WHERE id=$1::uuid AND channel='web' RETURNING id,title,updated_at",
+                session_id, title)
+        else:
+            updated = await self.store.one(
+                "UPDATE kubedoor_ai_sessions SET title=$2,updated_at=now() "
+                "WHERE id=$1::uuid AND username=$3 RETURNING id,title,updated_at",
+                session_id, title, identity.username)
+        if not updated:
+            raise AIError("会话不存在", 404, "not_found")
         return {**updated, "generated": True}
 
     async def new_run(self, identity, session_id, scope, origin="chat", skill_ids=None, key=None, memory_ids=None, channel="web"):
@@ -484,6 +560,25 @@ class Service:
         rows = await self.store.fetch(sql, *params)
         for row in rows:
             row["snippet"] = search_snippet(row.pop("matched", None), text)
+        return await self._attach_session_tags(rows)
+
+    async def _attach_session_tags(self, rows):
+        """给会话列表补上 tags，供导出对话框按标签展示（列表 SQL 本身不查标签）。"""
+        ids = [row["id"] for row in rows if row.get("id")]
+        if not ids:
+            for row in rows:
+                row["tags"] = []
+            return rows
+        tags = await self.store.fetch(
+            "SELECT session_id,tag,source,confidence FROM kubedoor_ai_session_tags "
+            "WHERE session_id = ANY($1::uuid[]) ORDER BY created_at,tag", ids)
+        grouped = {}
+        for item in tags:
+            grouped.setdefault(str(item["session_id"]), []).append(
+                {"tag": item["tag"], "source": item["source"], "confidence": item["confidence"]}
+            )
+        for row in rows:
+            row["tags"] = grouped.get(str(row["id"]), [])
         return rows
 
     async def list_sessions(self, identity, all=False, tag=None):
@@ -499,7 +594,7 @@ class Service:
             sql += f"AND EXISTS (SELECT 1 FROM kubedoor_ai_session_tags t WHERE t.session_id=s.id AND t.tag=${len(params) + 1}) "
             params.append(tag)
         sql += "ORDER BY s.updated_at DESC"
-        return await self.store.fetch(sql, *params)
+        return await self._attach_session_tags(await self.store.fetch(sql, *params))
 
     async def replaceable_turn(self, identity, sid):
         """重新生成 / 编辑后重发前的检查，返回被替换那一轮的 run id。
@@ -984,14 +1079,14 @@ class Service:
         filters = data.get("filters") if isinstance(data.get("filters"), dict) else {}
         admin = bool(identity.is_admin)
         if ids:
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 20:
-                raise AIError("一次最多导出 20 个会话")
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
+                raise AIError("一次最多导出 50 个会话")
             rows = []
             for sid in ids:
                 rows.append(await self.store.session(sid, identity, include_deleted=admin, admin=admin))
         else:
             rows = await self.list_sessions(identity, all=admin, tag=filters.get("tag") or None)
-            rows = rows[:20]
+            rows = rows[:50]
         if not rows:
             raise AIError("没有可导出的会话", 404, "not_found")
         names = await self.user_names(identity, [row.get("username") for row in rows])
