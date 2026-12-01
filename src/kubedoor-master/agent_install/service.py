@@ -26,6 +26,7 @@ from notify import api as notify_api
 from notify import channels
 
 from . import health
+from .backup import backup_existing
 from .bundle import (
     AGENT_NAMESPACE,
     KSM_PORT,
@@ -802,7 +803,7 @@ class Service:
                         raise InstallError('安装模板已更新，请重新创建安装计划')
                     # 预检之后集群里可能又多了别人的资源：再核对一次；预检时确认过强制覆盖才接管
                     force = bool(task['payload'].get('force'))
-                    takeover = await self.takeover_check(task, options, kube, preview, force)
+                    await self.takeover_check(task, options, kube, preview, force)
                     await self.check_resources(kube, preview, force=force)
                     await self.step(task, 0, 'success')
                     index = 1
@@ -846,12 +847,28 @@ class Service:
                         missing_ok=True,
                     )
                     tls_data = (existing_tls or {}).get('data') or {}
+                    webhook_tls_secret = None
                     if not all(tls_data.get(key) for key in ('tls.crt', 'tls.key', 'ca.crt')):
                         webhook_tls_secret = ensure_webhook_tls_secret_manifest(ns)
                         webhook_tls_secret['metadata'].setdefault('labels', {}).update({
                             OWNER: task['id'],
                             MANAGED: 'web-installer',
                         })
+                    # 覆盖前把所有会被覆盖的现有 ConfigMap / Secret（含 TLS Secret）一次备份完；
+                    # 备份失败就停，不能出现 TLS 已覆盖、其它配置备份失败的情况
+                    to_backup = list(resources)
+                    if webhook_tls_secret is not None:
+                        to_backup.append(webhook_tls_secret)
+                    backups = await backup_existing(kube, to_backup, task['id'])
+                    if backups:
+                        task['payload']['backups'] = backups
+                        task['payload']['backup_message'] = (
+                            f'已备份 {len(backups)} 个现有配置：'
+                            + '、'.join(f'{item["kind"]}/{item["name"]} → {item["backup"]}' for item in backups[:6])
+                            + (' 等' if len(backups) > 6 else '')
+                        )
+                        await self.repo.save(task)
+                    if webhook_tls_secret is not None:
                         await kube.apply(webhook_tls_secret, force=force or bool(existing_tls))
                         task['payload'].setdefault('applied', []).append(summary(webhook_tls_secret))
                         await self.repo.save(task)

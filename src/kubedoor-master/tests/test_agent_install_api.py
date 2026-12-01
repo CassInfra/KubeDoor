@@ -55,7 +55,7 @@ def kubeconfig():
     })
 
 
-async def make_api(fake, monkeypatch):
+async def make_api(fake, monkeypatch, clients=None, call_agent=None):
     monkeypatch.setenv('AI_ENCRYPTION_KEY', 'a' * 64)
     # 安装用到的几项换成测试值，别的项（登录会话时长等）照常
     original = general_settings.value
@@ -68,7 +68,7 @@ async def make_api(fake, monkeypatch):
     auth.setup(app, {})
     api.register_routes(app, {})
     repository = MemoryRepository()
-    app[api.KEY] = Service({}, repository=repository)
+    app[api.KEY] = Service(clients or {}, repository=repository, call_agent=call_agent)
     client = TestClient(TestServer(app))
     await client.start_server()
     return client, repository
@@ -210,5 +210,32 @@ async def test_repair_and_health_endpoints_are_admin_only_and_need_a_connected_c
         assert result['env'] == 'prod' and result['online'] is False and result['namespace'] == 'kubedoor'
         assert result['checks'][0]['key'] == 'connection' and result['kubeconfig'] == {'configured': False}
         assert (await client.get('/api/admin/agent-health', headers=admin, params={'env': 'nowhere'})).status == 404
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_components_endpoint_returns_duplicate_vmagent(fake, monkeypatch):
+    async def call_agent(env, path, query=None, timeout=None):
+        assert env == 'prod' and path == '/api/agent/pods'
+        assert query['simple'] == 'true'
+        return {'success': True, 'data': [
+            {'name': 'vmagent-a', 'namespace': 'kubedoor', 'status': 'Running', 'ready': True,
+             'controlled_by': 'ReplicaSet', 'restart_count': 0},
+            {'name': 'vmagent-b', 'namespace': 'ops-monit', 'status': 'Running', 'ready': True,
+             'controlled_by': 'ReplicaSet', 'restart_count': 0},
+        ]}
+
+    clients = {'prod': {'online': True}, 'other': {'online': False}}
+    client, _ = await make_api(fake, monkeypatch, clients=clients, call_agent=call_agent)
+    try:
+        await add_user(fake, 'reader', 'read', 'Reader-pass-1')
+        read = {'Authorization': basic('reader', 'Reader-pass-1')}
+        response = await client.get('/api/agent_components', params={'envs': 'prod,other'}, headers=read)
+        assert response.status == 200, await response.text()
+        data = (await response.json())['data']
+        assert data['prod']['status'] == 'warning'
+        assert 'vmagent ×2' in data['prod']['summary']
+        assert data['other']['status'] == 'skipped'
     finally:
         await client.close()

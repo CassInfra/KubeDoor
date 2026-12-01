@@ -46,6 +46,8 @@ EVENTS_FRESH_SECONDS = 3600
 # 经 Agent 的一次调用最多等多久（秒）；整个检查再加一道总时限
 AGENT_TIMEOUT = 20
 CHECK_TIMEOUT = 30
+# Agent 管理页「组件」列是页面加载时批量查，超时给短一点
+COMPONENT_SUMMARY_TIMEOUT = 15
 # 容器累计重启这么多次就提醒（重启次数从 Pod 创建起累计，没法知道是不是最近）
 RESTART_WARNING = 5
 POD_MGR_PROBE = '/api/pod/task_status/kubedoor-health-check'
@@ -127,6 +129,12 @@ def agent_error(response):
 
 
 def pod_ready(pod):
+    # /api/agent/pods?simple=true 不带 containers，只带 ready；旧版 Agent 没有这个字段，退回看容器状态
+    if 'ready' in pod:
+        return pod.get('status') == 'Running' and pod.get('ready') is True
+    # 旧版 Agent 的 simple 列表既没有 ready 也没有 containers：只能按 Running 算
+    if not pod.get('containers'):
+        return pod.get('status') == 'Running'
     containers = [c for c in pod.get('containers') or [] if not c.get('is_init')]
     return pod.get('status') == 'Running' and bool(containers) and all(c.get('ready') for c in containers)
 
@@ -222,6 +230,9 @@ def describe(groups, own_namespace):
     if problems:
         shown = '；'.join(problems[:3]) + (f' 等 {len(problems)} 个' if len(problems) > 3 else '')
         return 'error', f'{message}。没就绪：{shown}'
+    if len(ordered) > 1:
+        # 同一个组件装了多套（例如旧监控栈的 vmagent + KubeDoor 的 vmagent），数据会重复 / 冲突
+        return 'warning', f'{message}。集群里有 {len(ordered)} 套，重复安装 / 重复采集'
     return ('warning' if restarts >= RESTART_WARNING else 'success'), message
 
 
@@ -248,6 +259,9 @@ def component_check(name, found, own_namespace, sources):
             message += f'。集群里有 {len(spaces)} 个命名空间装了 kubedoor-agent（{"、".join(spaces)}），可能同时连着两套控制端'
         return item(key, GROUP_COMPONENT, name, status, message)
     if name == 'vmagent':
+        if found.get('prometheus'):
+            status = worse(status, 'warning')
+            message += '。集群里同时有 Prometheus，和 vmagent 重复采集'
         return item(key, GROUP_COMPONENT, name, *with_collector_metrics(status, message, sources))
     if sources is not None and source not in sources:
         status = worse(status, 'warning')
@@ -256,6 +270,84 @@ def component_check(name, found, own_namespace, sources):
     elif sources is not None:
         message += '；时序库里有它的指标'
     return item(key, GROUP_COMPONENT, name, status, message)
+
+
+def component_inventory(name, found, own_namespace):
+    """一个组件在集群里有几套、几个 Pod 就绪；给 Agent 管理页的「组件」列用。
+
+    vmagent 这一项把集群里已有的 Prometheus 也算进来：只有 Prometheus 时算正常（采集用的是它），
+    同时有 vmagent 和 Prometheus 算重复采集。
+    """
+    groups = dict(found.get(name) or {})
+    prometheus = found.get('prometheus') or {}
+    if name == 'vmagent' and prometheus:
+        groups.update(prometheus)
+    if not groups:
+        status, message = missing_component(name, None)
+        return {'name': name, 'status': status, 'message': message, 'workloads': 0,
+                'ready': 0, 'total': 0, 'namespaces': [], 'duplicate': False}
+    status, message = describe(groups, own_namespace)
+    if name == 'vmagent' and prometheus:
+        message = ('集群里同时有 vmagent 和 Prometheus 两套采集：' if found.get('vmagent')
+                   else '采集用的是 Prometheus：') + message
+    total = sum(len(pods) for pods in groups.values())
+    ready = sum(1 for pods in groups.values() for pod in pods if pod_ready(pod))
+    return {
+        'name': name, 'status': status, 'message': message,
+        'workloads': len(groups), 'ready': ready, 'total': total,
+        'namespaces': sorted({namespace for namespace, _ in groups}),
+        'duplicate': len(groups) > 1,
+    }
+
+
+async def component_summary(env, clients, call_agent, namespace=DEFAULT_NAMESPACE):
+    """Agent 管理页「组件」列：一次轻量检查，只列 Pod（simple=true，不查 metrics-server）。
+
+    返回 {env, status, summary, components, checked_at}；Agent 离线 / 查不了时 components 为空，
+    页面显示「未检查」而不是一堆 0。
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    client = clients.get(env) or {}
+    if not client.get('online'):
+        return {'env': env, 'status': 'skipped', 'summary': 'Agent 离线，未检查',
+                'components': [], 'checked_at': now}
+    if not call_agent:
+        return {'env': env, 'status': 'error', 'summary': '控制端没有提供 Agent 调用',
+                'components': [], 'checked_at': now}
+    check = HealthCheck(env, clients, call_agent, namespace, 'component-summary')
+    try:
+        pods, note = await asyncio.wait_for(check.cluster_pods(simple=True), COMPONENT_SUMMARY_TIMEOUT)
+    except asyncio.TimeoutError:
+        return {'env': env, 'status': 'error', 'summary': f'检查超时（{COMPONENT_SUMMARY_TIMEOUT} 秒）',
+                'components': [], 'checked_at': now}
+    except Exception as exc:
+        return {'env': env, 'status': 'error', 'summary': f'检查失败：{exc}',
+                'components': [], 'checked_at': now}
+    found = locate(pods)
+    own_namespace = agent_namespace(found, check.namespace)
+    rows = [component_inventory(name, found, own_namespace) for name in COMPONENTS]
+    if note:
+        for row in rows:
+            row['message'] += f'（{note}）'
+    status = 'success'
+    for row in rows:
+        status = worse(status, row['status'])
+    problems = [row for row in rows if row['status'] in ('warning', 'error')]
+    if not problems:
+        summary = f'{len(rows)} 个组件正常'
+    else:
+        labels = []
+        for row in problems:
+            if row['duplicate']:
+                labels.append(f'{row["name"]} ×{row["workloads"]}')
+            elif row['workloads'] == 0:
+                labels.append(f'{row["name"]} 未找到')
+            elif row['ready'] < row['total']:
+                labels.append(f'{row["name"]} {row["ready"]}/{row["total"]}')
+            else:
+                labels.append(row['name'])
+        summary = '、'.join(labels[:3]) + (f' 等 {len(labels)} 项' if len(labels) > 3 else '')
+    return {'env': env, 'status': status, 'summary': summary, 'components': rows, 'checked_at': now}
 
 
 def with_collector_metrics(status, message, sources):
@@ -389,14 +481,16 @@ class HealthCheck:
                         '资源管控不生效：把「准入控制」开关关掉再打开可以恢复')
         return item('admission', GROUP_AGENT, name, 'error', f'查不到 webhook 配置：{agent_error(response)}')
 
-    async def cluster_pods(self):
+    async def cluster_pods(self, simple=False):
         """各组件要看的 Pod：全集群列一次（组件不一定在 Agent 的命名空间）。返回 (Pod 列表, 说明)；
-        全集群列不出来（例如 Pod 太多超过回包上限）时退回只列 Agent 的命名空间，说明里写明；都不行抛 RuntimeError"""
+        全集群列不出来（例如 Pod 太多超过回包上限）时退回只列 Agent 的命名空间，说明里写明；都不行抛 RuntimeError。
+        simple=true 时不查 metrics-server，适合 Agent 管理页的轻量组件检查"""
+        extra = {'simple': 'true'} if simple else {}
         try:
-            response = await self.agent('/api/agent/pods')
+            response = await self.agent('/api/agent/pods', extra)
             note = ''
         except RuntimeError as exc:
-            response = await self.agent('/api/agent/pods', {'namespaces': self.namespace})
+            response = await self.agent('/api/agent/pods', {'namespaces': self.namespace, **extra})
             note = f'全集群的 Pod 列不出来（{exc}），只查了命名空间 {self.namespace}'
         pods = response.get('data') if isinstance(response, dict) else None
         if not isinstance(pods, list):

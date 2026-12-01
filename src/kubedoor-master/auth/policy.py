@@ -364,7 +364,7 @@ RULES = (
     # 节点终端在宿主机上以 root 执行命令(handler 记 node.exec 审计)
     _rule('GET', '/ws/node-exec', 'op', env='query.env', op='node.shell'),
     # ---- 集群列表(handler 按可见集群过滤)----
-    _rule('GET', '/api/(prom_env|agent_names|agent_status)', 'login'),
+    _rule('GET', '/api/(prom_env|agent_names|agent_status|agent_components)', 'login'),
     _rule('GET', '/api/prom_(ns|services|query|node_rank)', 'env_read', env='query.env'),
     _rule('GET', '/api/prom_overview', 'env_read_opt', env='query.env'),
     _rule('GET', '/api/stats/(top10_events|top10_pod_alerts|alert_daily)', 'env_read_opt', env='query.env'),

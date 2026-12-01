@@ -108,6 +108,17 @@ export interface AgentInstallTask {
   };
   /** 修复任务：覆盖安装哪个已接入集群的 Agent。集群唯一标识固定为 env，命名空间由服务端定为现有 Agent 所在的 */
   repair?: AgentInstallRepair;
+  /** 覆盖安装前备份的现有 ConfigMap / Secret；备份对象留在目标集群同一命名空间 */
+  backups?: Array<{
+    kind: string;
+    name: string;
+    namespace: string;
+    /** 备份对象名：kubedoor-backup-<kind>-<name>-<时间> */
+    backup: string;
+    backup_at: string;
+  }>;
+  /** 给页面看的备份汇总 */
+  backup_message?: string;
 }
 
 /** 修复任务的目标集群，以及连接集群用的 kubeconfig 从哪来 */

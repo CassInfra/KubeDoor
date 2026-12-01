@@ -339,6 +339,27 @@ def ensure_webhook_tls_secret_manifest(namespace: str = AGENT_NAMESPACE) -> dict
     }
 
 
+# 安装后要验证的抓取任务（和 service.METRICS_JOBS 一致）：只给这些任务的 up 指标打安装标识
+INSTALLATION_UP_JOBS = ('vmagent', 'kube-state-metrics', 'k8s-node-exporter', 'k8s-cadvisor')
+
+
+def mark_installation_on_up(scrape, installation):
+    """把安装标识写到 up 指标上（metric_relabel_configs 只匹配 __name__=up）。
+
+    安装验证按 up{...,kubedoor_installation="<任务 id>"} 找这次安装的抓取任务；只打 up 的话，
+    每个任务只多几条 series，不会把 UUID 塞进这个集群的所有样本。
+    """
+    for job in scrape.get('scrape_configs') or []:
+        if job.get('job_name') not in INSTALLATION_UP_JOBS:
+            continue
+        job.setdefault('metric_relabel_configs', []).append({
+            'source_labels': ['__name__'],
+            'regex': 'up',
+            'target_label': 'kubedoor_installation',
+            'replacement': installation,
+        })
+
+
 def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
     options = normalize_options(options, default=options)
     if not options["env"] or not options["master_url"]:
@@ -408,8 +429,11 @@ def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
         if obj["kind"] == "ConfigMap" and obj["metadata"]["name"] == "vmagent-config" and options.get("installation_id"):
             scrape = yaml.safe_load(obj["data"]["scrape.yml"])
             scrape["global"]["external_labels"][options["prom_k8s_tag_key"]] = options["env"]
-            scrape["global"]["external_labels"]["kubedoor_installation"] = str(options["installation_id"])
+            # 安装标识只打在 up 指标上（安装后验证用），不要放 external_labels：
+            # 那会让这个集群的每一条样本都带一串 UUID，白白占时序库空间
+            scrape["global"]["external_labels"].pop("kubedoor_installation", None)
             pin_ksm_job(scrape, options)
+            mark_installation_on_up(scrape, str(options["installation_id"]))
             obj["data"]["scrape.yml"] = yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
         if obj["kind"] not in ("Deployment", "DaemonSet"):
             continue

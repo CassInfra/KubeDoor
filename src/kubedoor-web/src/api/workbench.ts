@@ -184,3 +184,39 @@ export const restartAgent = (env: string, options?: { silent?: boolean }) => {
     { silent: options?.silent }
   );
 };
+
+/** Agent 管理页「组件」列：一个组件在集群里的情况 */
+export type AgentComponentStatus = "success" | "warning" | "error" | "skipped";
+
+export interface AgentComponentRow {
+  name: string;
+  status: AgentComponentStatus;
+  message: string;
+  /** 这个组件在集群里有几套（按命名空间 + 工作负载算） */
+  workloads: number;
+  ready: number;
+  total: number;
+  namespaces: string[];
+  /** workloads > 1：重复安装 / 重复采集 */
+  duplicate: boolean;
+}
+
+export interface AgentComponentSummary {
+  env: string;
+  status: AgentComponentStatus;
+  /** 一行汇总，例如「2 套 vmagent」「1 个未就绪」 */
+  summary: string;
+  components: AgentComponentRow[];
+  checked_at?: string;
+}
+
+/** 批量检查 Agent 端组件；envs 不传时服务端只查在线集群 */
+export const getAgentComponents = (envs: string[], refresh = false) => {
+  const params: Record<string, string> = {};
+  if (envs.length) params.envs = envs.join(",");
+  if (refresh) params.refresh = "1";
+  return http.request<{
+    success: boolean;
+    data: Record<string, AgentComponentSummary>;
+  }>("get", "/api/agent_components", { params, timeout: 60000 });
+};

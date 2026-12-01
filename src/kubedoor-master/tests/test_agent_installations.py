@@ -1031,7 +1031,13 @@ async def test_new_marker_is_part_of_frozen_manifest(environment):
     material = module.unseal(task)
     resources = module.render_agent(material['options'], username='preflight', password='preflight')
     config = next(r for r in resources if r['kind'] == 'ConfigMap' and r['metadata']['name'] == 'vmagent-config')
-    assert yaml.safe_load(config['data']['scrape.yml'])['global']['external_labels']['kubedoor_installation'] == task['id']
+    scrape = yaml.safe_load(config['data']['scrape.yml'])
+    # 安装标识只打在 up 上，不能放 external_labels 让每条样本都带 UUID
+    assert 'kubedoor_installation' not in scrape['global']['external_labels']
+    jobs = {job['job_name']: job.get('metric_relabel_configs') or [] for job in scrape['scrape_configs']}
+    for name in ('vmagent', 'kube-state-metrics', 'k8s-node-exporter', 'k8s-cadvisor'):
+        assert any(rule.get('target_label') == 'kubedoor_installation' and rule.get('regex') == 'up'
+                   and rule.get('source_labels') == ['__name__'] for rule in jobs[name]), name
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,19 @@
 import requests
-import json
 import utils
+
+
+def _pod_owner_query(env_key, env_value, namespace_part):
+    """按 join key 去重后的 kube_pod_owner 表达式。
+
+    同一个集群可能被多套 vmagent 重复采集 kube-state-metrics(旧监控栈 + KubeDoor Agent),
+    kube_pod_owner 每个 pod 会写出两条 series。直接拿它做 group_left 的右表,VictoriaMetrics /
+    Prometheus 会报 422 duplicate time series,整条查询返回空,页面上的 CPU/MEM 就全是 0。
+    先按 env/namespace/pod/owner_name 聚合一次;owner_name 留着给 label_replace 截 deployment。
+    """
+    return (
+        f'max by({env_key},namespace,pod,owner_name) '
+        f'(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}})'
+    )
 
 
 # 定义PromQL查询
@@ -10,18 +23,22 @@ def process_promql_queries(env_key, env_value, namespace_value):
     else:
         namespace_part = ""
 
+    owner_deployment = (
+        f'label_replace({_pod_owner_query(env_key, env_value, namespace_part)},'
+        f'"deployment","$1","owner_name","(.*)-[a-z0-9]+")'
+    )
     promql_queries = {
         "pod_count": f'max by({env_key},namespace,deployment)(kube_deployment_spec_replicas{{{namespace_part} {env_key}="{env_value}"}})',
         # 先按 pod 取最大的容器再平均,避免 sandbox / sidecar 的 series 把平均值摊薄
-        "avg_cpu_usage": f'avg by({env_key},namespace,deployment) (max by({env_key},namespace,pod) (rate(container_cpu_usage_seconds_total{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}[2m])) * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))*1000',
-        "max_cpu_usage": f'max by({env_key},namespace,deployment) (rate(container_cpu_usage_seconds_total{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}[2m]) * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))*1000',
-        "cpu_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))*1000',
-        "cpu_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))*1000',
-        "avg_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))/1024/1024',
-        "max_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))/1024/1024',
-        "mem_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))/1024/1024',
-        "mem_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))/1024/1024',
-        "ms_image": f'group by({env_key},namespace,deployment,image_spec,image) (kube_pod_container_info{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD",image!=""}} * on ({env_key},namespace,pod) group_left(deployment) label_replace(kube_pod_owner{{owner_kind="ReplicaSet", {namespace_part} {env_key}="{env_value}"}},"deployment","$1","owner_name","(.*)-[a-z0-9]+"))',
+        "avg_cpu_usage": f'avg by({env_key},namespace,deployment) (max by({env_key},namespace,pod) (rate(container_cpu_usage_seconds_total{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}[2m])) * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
+        "max_cpu_usage": f'max by({env_key},namespace,deployment) (rate(container_cpu_usage_seconds_total{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}[2m]) * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
+        "cpu_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
+        "cpu_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
+        "avg_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
+        "max_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
+        "mem_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
+        "mem_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
+        "ms_image": f'group by({env_key},namespace,deployment,image_spec,image) (kube_pod_container_info{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD",image!=""}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})',
     }
     return promql_queries
 
@@ -35,7 +52,8 @@ def query_prometheus(promql):
         data = response.json()
         return data['data']['result']
     except requests.exceptions.RequestException as e:
-        print(f"Error querying Prometheus: {e}")
+        # 查询失败不能只 print:重复采集导致的 422 会被当成空数据,页面显示一片 0
+        utils.logger.warning(f"Prometheus 查询失败: {utils.redact_credentials(e)}; promql={promql}")
         return []
 
 

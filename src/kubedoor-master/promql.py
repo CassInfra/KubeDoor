@@ -1,3 +1,6 @@
+# kube_pod_owner 可能被多套 vmagent 重复采集(旧监控栈 + KubeDoor Agent),作为 group_left
+# 右表前必须先 max by(env,namespace,pod,owner_name) 去重,否则 Prometheus/VictoriaMetrics
+# 会报 422 duplicate time series,整条查询返回空。
 query_dict = {
     # 工作负载列表与pod数
     "pod_num": '''
@@ -10,7 +13,7 @@ min_over_time(
             kube_pod_status_ready{{env} condition="true"} == 1
         )
       * on ({env_key} namespace,pod) group_left (owner_name)
-        kube_pod_owner{{env} owner_kind="ReplicaSet", owner_is_controller="true"}
+        max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_kind="ReplicaSet", owner_is_controller="true"})
     ),
     "workload",
     "$1",
@@ -32,7 +35,7 @@ quantile_over_time(
         )
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )
 ''',
@@ -51,7 +54,7 @@ quantile_over_time(
         container_spec_cpu_quota{{env} container!="",container!="POD"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )*10000000
 ''',
@@ -64,7 +67,7 @@ quantile_over_time(
         container_memory_working_set_bytes{{env} container!="",container!="POD"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )/1024/1024
 ''',
@@ -81,7 +84,7 @@ quantile_over_time(
         kube_pod_container_resource_limits{{env} container!="",container!="POD",resource="memory",unit="byte"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )*100
 ''',
@@ -152,7 +155,7 @@ max_over_time(
         kube_pod_container_resource_limits{{env}container!="",container!="POD",resource="cpu",unit="core"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )*1000
 ''',
@@ -164,7 +167,7 @@ max_over_time(
         kube_pod_container_resource_limits{{env}container!="",container!="POD",resource="memory",unit="byte"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )/1024/1024
 ''',
@@ -176,7 +179,7 @@ max_over_time(
         kube_pod_container_resource_requests{{env}container!="",container!="POD",resource="cpu",unit="core"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )*1000
 ''',
@@ -188,19 +191,23 @@ max_over_time(
         kube_pod_container_resource_requests{{env}container!="",container!="POD",resource="memory",unit="byte"}
       )
     * on ({env_key} namespace,pod) group_left (owner_name)
-      kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"}
+      max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} owner_is_controller="true",owner_kind="ReplicaSet"})
   )[{duration}:]
 )/1024/1024
 ''',
     # 查询节点的所有deployment列表
-    "deployments_by_node": 'kube_pod_info{{env}created_by_kind="ReplicaSet", namespace!~"{namespace}", node="{node}"}',
+    "deployments_by_node": '''group by (namespace, pod, created_by_name, node) (
+  kube_pod_info{{env}created_by_kind="ReplicaSet", namespace!~"{namespace}", node="{node}"}
+)''',
 }
 
 
 node_rank_query = {
     # 节点pod数
     "pod": '''
-count by (node) (kube_pod_info{{env} created_by_kind!~"<none>|Job"})
+count by (node) (
+  max by (namespace, pod, node) (kube_pod_info{{env} created_by_kind!~"<none>|Job"})
+)
 ''',
     # 节点实时CPU使用率
     "cpu": '''
@@ -258,14 +265,14 @@ group by ({env_key} namespace, owner_name, image_spec, image) (
     label_replace(
         kube_pod_container_info{{env} namespace="{namespace}", container_id!=""}
       * on ({env_key} namespace, pod) group_left (owner_name)
-        kube_pod_owner{{env} namespace="{namespace}",owner_kind="ReplicaSet",owner_is_controller="true"},
+        max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} namespace="{namespace}",owner_kind="ReplicaSet",owner_is_controller="true"}),
       "replicaset",
       "$1",
       "owner_name",
       "(.*)"
     )
   * on ({env_key} namespace, replicaset) group_left (owner_name)
-    kube_replicaset_owner{{env} namespace="{namespace}",owner_kind="Deployment",owner_name="{deployment}"}
+    max by ({env_key} namespace, replicaset, owner_name) (kube_replicaset_owner{{env} namespace="{namespace}",owner_kind="Deployment",owner_name="{deployment}"})
 )
 '''
 }
@@ -276,14 +283,14 @@ group by ({env_key} namespace, owner_name, image_spec, image) (
     label_replace(
         bottomk(1,count_over_time(kube_pod_container_info{{env} namespace="{namespace}", container_id!=""}[10m]))
       * on ({env_key} namespace, pod) group_left (owner_name)
-        kube_pod_owner{{env} namespace="{namespace}",owner_kind="ReplicaSet",owner_is_controller="true"},
+        max by ({env_key} namespace, pod, owner_name) (kube_pod_owner{{env} namespace="{namespace}",owner_kind="ReplicaSet",owner_is_controller="true"}),
       "replicaset",
       "$1",
       "owner_name",
       "(.*)"
     )
   * on ({env_key} namespace, replicaset) group_left (owner_name)
-    kube_replicaset_owner{{env} namespace="{namespace}",owner_kind="Deployment",owner_name="{deployment}"}
+    max by ({env_key} namespace, replicaset, owner_name) (kube_replicaset_owner{{env} namespace="{namespace}",owner_kind="Deployment",owner_name="{deployment}"})
 )
 '''
 }
@@ -294,10 +301,12 @@ group by ({env_key} namespace, owner_name, image_spec, image) (
 deployment_node = {
     "promql": '''
 count by (node) (
-    kube_pod_info{{env} created_by_kind="ReplicaSet",namespace="{namespace}",created_by_name=~"{deployment}.*"}
+    max by ({env_key} namespace, pod, node, created_by_name) (
+      kube_pod_info{{env} created_by_kind="ReplicaSet",namespace="{namespace}",created_by_name=~"{deployment}.*"}
+    )
   and on ({env_key} namespace, created_by_name)
     label_replace(
-      kube_replicaset_owner{{env} owner_kind="Deployment",namespace="{namespace}",owner_name="{deployment}"},
+      max by ({env_key} namespace, replicaset, owner_name) (kube_replicaset_owner{{env} owner_kind="Deployment",namespace="{namespace}",owner_name="{deployment}"}),
       "created_by_name",
       "$1",
       "replicaset",

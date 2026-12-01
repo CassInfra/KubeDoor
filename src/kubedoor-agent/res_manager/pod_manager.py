@@ -154,6 +154,14 @@ def _total_restart_count(status: Dict[str, Any] | None) -> int:
     return sum(int(cs.get("restartCount") or 0) for cs in all_statuses)
 
 
+def _pod_ready(status: Dict[str, Any] | None) -> bool:
+    """Pod 是否就绪:Running 且所有业务容器 ready。给 simple 列表用,不整理完整容器状态"""
+    if not status or status.get("phase") != "Running":
+        return False
+    containers = status.get("containerStatuses") or []
+    return bool(containers) and all(cs.get("ready") for cs in containers)
+
+
 def _get_controlled_by(pod: Dict[str, Any]) -> str:
     """获取Pod的上级控制器（Controlled By）。"""
     owners = (pod.get("metadata") or {}).get("ownerReferences") or []
@@ -167,7 +175,7 @@ def _render_pod_list(
 ) -> str:
     """原始 JSON 的 Pod 列表 → 接口响应(JSON 文本)。纯 CPU 计算,调用方放到线程里执行。
 
-    simple=True(simple=true 的轻量列表)每行只给 namespace/name/status/node_name/restart_count/controlled_by,
+    simple=True(simple=true 的轻量列表)每行只给 namespace/name/status/ready/node_name/restart_count/controlled_by,
     不整理容器状态、不看 metrics
     """
     result = []
@@ -199,6 +207,7 @@ def _render_pod_list(
                     "namespace": ns,
                     "name": name,
                     "status": phase,
+                    "ready": _pod_ready(status),
                     "node_name": spec.get("nodeName") if spec is not None else "",
                     "restart_count": restart_count,
                     "controlled_by": controlled_by,

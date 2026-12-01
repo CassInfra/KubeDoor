@@ -34,9 +34,10 @@ def data(resp):
     return json.loads(resp.text)
 
 
-SIMPLE_FIELDS = {"namespace", "name", "status", "node_name", "restart_count", "controlled_by"}
+SIMPLE_FIELDS = {"namespace", "name", "status", "ready", "node_name", "restart_count", "controlled_by"}
 FULL_ONLY_FIELDS = {"containers", "pod_ip", "creation_timestamp", "status_reason", "status_message",
                     "current_cpu_cores", "current_memory_mb"}
+FULL_FIELDS = (SIMPLE_FIELDS - {"ready"}) | FULL_ONLY_FIELDS
 
 
 @pytest.fixture
@@ -68,9 +69,9 @@ async def test_simple_skips_metrics_and_returns_only_basic_fields(pod_manager_mo
     custom_api.list_namespaced_custom_object.assert_not_awaited()
     assert body["success"] is True and body["total"] == 3
     assert body["data"] == [
-        {"namespace": "ns", "name": "web-1", "status": "Running", "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"},
-        {"namespace": "ns", "name": "web-2", "status": "Running", "node_name": "node-1", "restart_count": 9, "controlled_by": "ReplicaSet"},
-        {"namespace": "ns", "name": "web-3", "status": "Evicted", "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"},
+        {"namespace": "ns", "name": "web-1", "status": "Running", "ready": True, "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"},
+        {"namespace": "ns", "name": "web-2", "status": "Running", "ready": False, "node_name": "node-1", "restart_count": 9, "controlled_by": "ReplicaSet"},
+        {"namespace": "ns", "name": "web-3", "status": "Evicted", "ready": False, "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"},
     ]
     assert all(set(row) == SIMPLE_FIELDS for row in body["data"])
     assert not any(FULL_ONLY_FIELDS & set(row) for row in body["data"])
@@ -137,7 +138,7 @@ async def test_without_simple_keeps_metrics_and_full_rows(pod_manager_module, ap
     body = data(await pod_manager_module.get_pod_list(core_v1, custom_api, request(simple="false")))
     custom_api.list_cluster_custom_object.assert_awaited_once()
     [row] = body["data"]
-    assert set(row) == SIMPLE_FIELDS | FULL_ONLY_FIELDS
+    assert set(row) == FULL_FIELDS
     assert row["current_cpu_cores"] == 0.25 and row["current_memory_mb"] == 512
     assert row["restart_count"] == 1 and row["pod_ip"] == "10.0.0.1"
 
@@ -147,15 +148,15 @@ def test_render_simple_ignores_metrics_and_handles_a_pod_without_status(pod_mana
     pod = raw_pod("web-1", statuses=[{"name": "app", "restartCount": 3, "state": {"running": {}}}])
     body = json.loads(pod_manager_module._render_pod_list([pod], metrics, None, simple=True))
     assert body == {"success": True, "total": 1, "data": [
-        {"namespace": "ns", "name": "web-1", "status": "Running", "node_name": "node-1", "restart_count": 3, "controlled_by": "ReplicaSet"}
+        {"namespace": "ns", "name": "web-1", "status": "Running", "ready": False, "node_name": "node-1", "restart_count": 3, "controlled_by": "ReplicaSet"}
     ]}
 
     pod["status"] = None
     body = json.loads(pod_manager_module._render_pod_list([pod], {}, None, simple=True))
     assert body["data"] == [
-        {"namespace": "ns", "name": "web-1", "status": "Unknown", "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"}
+        {"namespace": "ns", "name": "web-1", "status": "Unknown", "ready": False, "node_name": "node-1", "restart_count": 0, "controlled_by": "ReplicaSet"}
     ]
 
     # 不传 simple 时 _render_pod_list 仍是原来的完整输出
     full = json.loads(pod_manager_module._render_pod_list([raw_pod("web-1")], metrics, None))
-    assert set(full["data"][0]) == SIMPLE_FIELDS | FULL_ONLY_FIELDS
+    assert set(full["data"][0]) == FULL_FIELDS

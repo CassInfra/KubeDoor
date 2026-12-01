@@ -82,3 +82,21 @@ def test_queries_use_current_general_settings(monkeypatch, settings):
     data = empty_metrics()
     data['pod_count'] = [{'metric': {'cluster': 'prod', 'namespace': 'ns1', 'deployment': 'a'}, 'value': [0, '2']}]
     assert prt.process_metrics_data(data) == [['prod', 'ns1', 'a', 2, 0, 0, 0, 0, 0, 0, 0, 0, '']]
+
+
+def test_queries_dedupe_kube_pod_owner():
+    """同一集群被旧监控栈 + KubeDoor Agent 重复采集时,kube_pod_owner 每个 pod 有两条 series。
+
+    它作为 group_left 的右表必须先按 join key 去重,否则 Prometheus 报 422 duplicate time series,
+    整条查询返回空,页面上 CPU/MEM 全是 0(pod_count 不 join,所以还能显示副本数)。
+    """
+    queries = prt.process_promql_queries('k8s', 'prod', '')
+    for name, query in queries.items():
+        if name == 'pod_count':
+            assert 'kube_pod_owner' not in query
+            continue
+        assert 'max by(k8s,namespace,pod,owner_name) (kube_pod_owner{' in query, name
+        assert 'group_left(deployment) label_replace(kube_pod_owner{' not in query, name
+
+    namespaced = prt.process_promql_queries('k8s', 'prod', 'ns1')
+    assert all('namespace="ns1"' in query for query in namespaced.values())

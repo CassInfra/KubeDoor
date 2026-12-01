@@ -1,6 +1,8 @@
 """浏览器仅提交配置与安装指令，任务在 master 后台执行。"""
 
+import asyncio
 import functools
+from datetime import datetime, timezone
 from aiohttp import web
 from auth import principal_of
 
@@ -80,6 +82,43 @@ async def agent_health(request):
     return await health.check(env, service.clients, service.call_agent, namespace, principal_of(request).username)
 
 
+async def agent_components(request):
+    """Agent 管理页「组件」列：批量查各集群组件是否正常、有没有重复安装。
+
+    不走 @endpoint（那个要求管理员）：只读用户也能看自己有权限的集群。envs 是逗号分隔的集群名，
+    不传时只查当前在线的集群；每个集群都按 principal.can_read 过滤。
+    """
+    service = request.app[KEY]
+    principal = principal_of(request)
+    requested = [value.strip() for value in (request.query.get('envs') or '').split(',') if value.strip()]
+    if not requested:
+        requested = [env for env, data in service.clients.items() if data.get('online')]
+    envs = []
+    for env in dict.fromkeys(requested):
+        try:
+            env = repair_target(env)
+        except InstallError:
+            continue
+        if principal.can_read(env):
+            envs.append(env)
+    if not envs:
+        return web.json_response({'success': True, 'data': {}})
+    semaphore = asyncio.Semaphore(5)
+
+    async def one(env):
+        async with semaphore:
+            try:
+                summary = await asyncio.wait_for(
+                    health.component_summary(env, service.clients, service.call_agent), 20)
+            except Exception as exc:
+                summary = {'env': env, 'status': 'error', 'summary': f'检查失败：{type(exc).__name__}',
+                           'components': [], 'checked_at': datetime.now(timezone.utc).isoformat()}
+            return env, summary
+
+    data = dict(await asyncio.gather(*(one(env) for env in envs)))
+    return web.json_response({'success': True, 'data': data})
+
+
 @endpoint
 async def preflight(request):
     service = request.app[KEY]
@@ -127,6 +166,7 @@ def register_routes(app, clients, call_agent=None):
     app.router.add_post(prefix + '/{id}/start', start)
     app.router.add_post(prefix + '/{id}/retry', retry)
     app.router.add_get('/api/admin/agent-health', agent_health)
+    app.router.add_get('/api/agent_components', agent_components)
 
 
 async def on_startup(app):

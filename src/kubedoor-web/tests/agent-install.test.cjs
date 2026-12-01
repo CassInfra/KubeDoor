@@ -1538,3 +1538,40 @@ test("批量修复：任务失败时把失败原因直接显示在这一行", as
   assert.equal(vm.items[0].message, "Agent 未连接控制端");
   assert.equal(vm.retryable, true);
 });
+
+
+const componentUtils = compile("../src/views/workbench/component-utils.ts");
+
+test("组件列的简称和异常计数", () => {
+  assert.equal(componentUtils.componentLabel("kubedoor-agent"), "agent");
+  assert.equal(componentUtils.componentLabel("kube-state-metrics"), "ksm");
+  assert.equal(componentUtils.componentLabel("vmagent"), "vmagent");
+  assert.equal(componentUtils.componentLabel("custom"), "custom");
+
+  const summary = status => ({
+    env: "prod",
+    status,
+    summary: "",
+    components: [],
+    checked_at: ""
+  });
+  assert.equal(componentUtils.hasComponentIssue(undefined), false);
+  assert.equal(componentUtils.hasComponentIssue(summary("success")), false);
+  assert.equal(componentUtils.hasComponentIssue(summary("warning")), true);
+  assert.equal(componentUtils.hasComponentIssue(summary("error")), true);
+  assert.equal(componentUtils.componentIssueCount({ a: summary("success"), b: summary("warning") }), 1);
+  assert.equal(componentUtils.componentChipTone("error"), "error");
+  assert.equal(componentUtils.componentChipTone("unknown"), "unknown");
+
+  const chips = componentUtils.componentChips({
+    env: "prod",
+    status: "warning",
+    summary: "2 套 vmagent",
+    components: [
+      { name: "vmagent", status: "warning", message: "", workloads: 2, ready: 2, total: 2, namespaces: [], duplicate: true },
+      { name: "kube-state-metrics", status: "success", message: "", workloads: 1, ready: 1, total: 1, namespaces: [], duplicate: false }
+    ],
+    checked_at: ""
+  });
+  assert.deepEqual(chips.map(chip => [chip.label, chip.workloads]), [["vmagent", 2], ["ksm", 1]]);
+});

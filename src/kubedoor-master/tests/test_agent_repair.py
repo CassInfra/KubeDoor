@@ -48,6 +48,11 @@ class RepairCluster(FakeCluster):
             return copy.deepcopy(self.configs.get(path.split('/')[4]))
         return await super().request(method, path, **kwargs)
 
+    async def get(self, resource):
+        if resource['kind'] == 'ConfigMap' and resource['metadata']['name'] == 'kubedoor-agent-config':
+            return copy.deepcopy(self.configs.get(resource['metadata'].get('namespace')))
+        return await super().get(resource)
+
     async def list(self, path, params=None):
         if path == '/api/v1/configmaps':
             assert params == {'fieldSelector': 'metadata.name=kubedoor-agent-config'}
@@ -604,3 +609,64 @@ async def test_cluster_sources_reads_the_labelled_counts_without_cache():
     assert 'origin_prometheus="production"' in seen['query']
     with pytest.raises(probe.ProbeError):
         await probe.cluster_sources('http://127.0.0.1:9', 'origin_prometheus', ENV, health.METRIC_SOURCES)
+
+
+@pytest.mark.asyncio
+async def test_repair_backs_up_existing_configmaps(repairing):
+    """覆盖安装前把现有 ConfigMap 另存一份；用户加的抓取任务不能被安装器直接覆盖没了"""
+    service, cluster, repo = repairing
+    cluster.add_agent('kubedoor')
+    custom = 'global:\n  external_labels:\n    custom: keep-me\n'
+    cluster.resources[('ConfigMap', 'vmagent-config')] = {
+        'apiVersion': 'v1', 'kind': 'ConfigMap',
+        'metadata': {'name': 'vmagent-config', 'namespace': 'kubedoor'},
+        'data': {'scrape.yml': custom},
+    }
+    task = await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'})
+    done = await preflight(service, task, force=True, **PRESETS['full'])
+    assert done['status'] == 'ready', done['payload']['checks']
+    await service.start(done['id'], done['revision'])
+    await service.tasks[done['id']]
+    finished = await repo.get(done['id'])
+    # 测试环境没有 Prometheus / kubedoor-ai，指标验证会 partial；备份在应用资源之前已经完成
+    assert finished['status'] in ('succeeded', 'partial'), finished['payload']
+
+    backups = finished['payload']['backups']
+    assert {'ConfigMap/kubedoor-agent-config', 'ConfigMap/vmagent-config'} <= {
+        f'{item["kind"]}/{item["name"]}' for item in backups
+    }
+    vmagent = next(item for item in backups if item['name'] == 'vmagent-config')
+    stored = cluster.resources[('ConfigMap', vmagent['backup'])]
+    assert stored['data']['scrape.yml'] == custom
+    assert stored['metadata']['labels']['kubedoor.io/backup-of'] == 'ConfigMap.vmagent-config'
+    assert stored['metadata']['labels']['kubedoor.io/installation'] == finished['id']
+
+
+@pytest.mark.asyncio
+async def test_repair_stops_when_backup_fails(repairing):
+    """备份失败不能继续覆盖：否则用户配置就没了"""
+    service, cluster, repo = repairing
+    cluster.add_agent('kubedoor')
+    custom = 'global:\n  external_labels:\n    custom: keep-me\n'
+    cluster.resources[('ConfigMap', 'vmagent-config')] = {
+        'apiVersion': 'v1', 'kind': 'ConfigMap',
+        'metadata': {'name': 'vmagent-config', 'namespace': 'kubedoor'},
+        'data': {'scrape.yml': custom},
+    }
+    original_apply = cluster.apply
+
+    async def failing_apply(resource, dry_run=False, force=False):
+        if resource['kind'] == 'ConfigMap' and resource['metadata']['name'].startswith('kubedoor-backup-'):
+            raise InstallError('备份写不进去')
+        return await original_apply(resource, dry_run, force)
+
+    cluster.apply = failing_apply
+    task = await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'})
+    done = await preflight(service, task, force=True, **PRESETS['full'])
+    await service.start(done['id'], done['revision'])
+    await service.tasks[done['id']]
+    finished = await repo.get(done['id'])
+    assert finished['status'] == 'failed'
+    assert '备份现有' in finished['payload']['error']
+    # 原配置还在，没被安装器覆盖
+    assert cluster.resources[('ConfigMap', 'vmagent-config')]['data']['scrape.yml'] == custom

@@ -15,9 +15,22 @@
           <el-form-item>
             <el-button type="primary" @click="handleSearch">刷新</el-button>
             <el-button @click="handleReset">重置</el-button>
+            <el-button
+              :loading="componentLoadingAll"
+              @click="loadAllComponents(true)"
+            >
+              检查组件
+            </el-button>
             <el-button v-if="isAdmin" type="success" @click="openAgentInstall">
               安装 Agent
             </el-button>
+          </el-form-item>
+          <el-form-item>
+            <el-checkbox
+              v-model="onlyComponentIssues"
+              label="仅看组件异常"
+              :disabled="componentLoadingAll"
+            />
           </el-form-item>
 
           <!-- 勾选后出现:批量更新 / 批量重启选中的 agent -->
@@ -62,50 +75,45 @@
               fixed="left"
               :selectable="isSelectable"
             />
+            <!-- K8S 和别名合并成一列：名字一行，别名小标签在下面 -->
             <el-table-column
               prop="key"
               label="K8S"
               :min-width="columnWidth.name"
               fixed="left"
-              show-overflow-tooltip
               sortable
-            />
-            <el-table-column label="别名" :min-width="COLUMN_WIDTH.aliases">
-              <template #header>
-                <span class="ai-connection-header">
-                  别名
-                  <el-tooltip placement="top">
-                    <template #content>
-                      <div class="ai-connection-tip">{{ ALIAS_TIP }}</div>
-                    </template>
-                    <el-icon class="ai-connection-header__hint">
-                      <QuestionFilled />
-                    </el-icon>
-                  </el-tooltip>
-                </span>
-              </template>
+            >
               <template #default="scope">
-                <div class="alias-cell">
-                  <el-tag
-                    v-for="alias in scope.row.aliases"
-                    :key="alias"
-                    size="small"
-                    effect="plain"
-                  >
-                    {{ alias }}
-                  </el-tag>
-                  <el-button
-                    v-if="isAdmin"
-                    size="small"
-                    link
-                    type="primary"
-                    @click="handleEditAliases(scope.row)"
-                  >
-                    编辑
-                  </el-button>
+                <div class="k8s-cell">
+                  <div class="k8s-cell__name" :title="scope.row.key">
+                    {{ scope.row.key }}
+                  </div>
+                  <div class="k8s-cell__aliases">
+                    <el-tag
+                      v-for="alias in scope.row.aliases"
+                      :key="alias"
+                      size="small"
+                      effect="plain"
+                    >
+                      {{ alias }}
+                    </el-tag>
+                    <span v-if="!scope.row.aliases.length" class="muted">
+                      暂无别名
+                    </span>
+                    <el-button
+                      v-if="isAdmin"
+                      size="small"
+                      link
+                      type="primary"
+                      @click="handleEditAliases(scope.row)"
+                    >
+                      编辑
+                    </el-button>
+                  </div>
                 </div>
               </template>
             </el-table-column>
+            <!-- 状态和心跳合并：在线标签 + 最后心跳 -->
             <el-table-column
               prop="online"
               label="状态"
@@ -114,19 +122,22 @@
               sortable
             >
               <template #default="scope">
-                <el-tag :type="scope.row.online == true ? 'success' : 'danger'">
-                  {{ scope.row.online == true ? "在线" : "离线" }}
-                </el-tag>
+                <div class="status-cell">
+                  <el-tag
+                    size="small"
+                    :type="scope.row.online == true ? 'success' : 'danger'"
+                  >
+                    {{ scope.row.online == true ? "在线" : "离线" }}
+                  </el-tag>
+                  <span
+                    class="status-cell__heartbeat"
+                    :title="scope.row.last_heartbeat"
+                  >
+                    {{ scope.row.last_heartbeat || "暂无心跳" }}
+                  </span>
+                </div>
               </template>
             </el-table-column>
-            <el-table-column
-              prop="last_heartbeat"
-              label="心跳"
-              align="center"
-              :min-width="columnWidth.heartbeat"
-              show-overflow-tooltip
-              sortable
-            />
             <!-- 版本号就是操作菜单：点开有更新、重启、修复 -->
             <el-table-column
               prop="ver"
@@ -171,6 +182,150 @@
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
+              </template>
+            </el-table-column>
+            <!-- 组件：每个集群的 agent / vmagent / ksm / node-exporter 是否就绪、有没有装多套 -->
+            <el-table-column
+              label="组件"
+              :min-width="columnWidth.components"
+              align="left"
+            >
+              <template #header>
+                <span class="component-header">
+                  组件
+                  <el-tag
+                    v-if="componentIssueCount"
+                    size="small"
+                    type="danger"
+                    effect="plain"
+                    round
+                  >
+                    {{ componentIssueCount }} 异常
+                  </el-tag>
+                  <el-tooltip placement="top">
+                    <template #content>
+                      <div class="component-tip">
+                        检查每个集群的
+                        kubedoor-agent、vmagent、kube-state-metrics、node-exporter：
+                        Pod 是否就绪、是否装了多套。重复的 vmagent /
+                        kube-state-metrics 会让指标翻倍，查询还会报 422。
+                      </div>
+                    </template>
+                    <el-icon class="component-header__hint">
+                      <QuestionFilled />
+                    </el-icon>
+                  </el-tooltip>
+                </span>
+              </template>
+              <template #default="scope">
+                <el-popover
+                  placement="bottom"
+                  :width="430"
+                  trigger="click"
+                  @show="loadComponents(scope.row.key)"
+                >
+                  <template #reference>
+                    <div
+                      class="component-cell"
+                      :class="`is-${componentStatus(scope.row.key)}`"
+                    >
+                      <el-icon
+                        v-if="componentLoading(scope.row.key)"
+                        class="is-loading"
+                      >
+                        <Loading />
+                      </el-icon>
+                      <span class="component-cell__summary">
+                        {{ componentSummary(scope.row.key) }}
+                      </span>
+                      <span class="component-cell__chips">
+                        <span
+                          v-for="chip in componentChips(scope.row.key)"
+                          :key="chip.name"
+                          class="component-chip"
+                          :class="`is-${chip.status}`"
+                        >
+                          {{ chip.label
+                          }}<b v-if="chip.workloads > 1"
+                            >×{{ chip.workloads }}</b
+                          >
+                        </span>
+                      </span>
+                    </div>
+                  </template>
+                  <div class="component-popover">
+                    <div class="component-popover__head">
+                      <span>组件检查</span>
+                      <el-button
+                        link
+                        type="primary"
+                        size="small"
+                        :loading="componentLoading(scope.row.key)"
+                        @click="loadComponents(scope.row.key, true)"
+                      >
+                        重新检查
+                      </el-button>
+                    </div>
+                    <div
+                      v-if="componentLoading(scope.row.key)"
+                      class="component-popover__empty"
+                    >
+                      正在检查…
+                    </div>
+                    <template
+                      v-else-if="
+                        componentData[scope.row.key]?.components?.length
+                      "
+                    >
+                      <div
+                        v-for="row in componentData[scope.row.key].components"
+                        :key="row.name"
+                        class="component-row"
+                      >
+                        <div class="component-row__title">
+                          <el-tag
+                            :type="healthTagType(row.status)"
+                            size="small"
+                          >
+                            {{ componentStatusText(row.status) }}
+                          </el-tag>
+                          <span class="component-row__name">
+                            {{ componentLabel(row.name) }}
+                          </span>
+                          <span class="component-row__meta">
+                            {{ row.workloads }} 套 · {{ row.ready }}/{{
+                              row.total
+                            }}
+                            就绪
+                          </span>
+                        </div>
+                        <div class="component-row__message">
+                          {{ row.message }}
+                        </div>
+                      </div>
+                      <div class="component-popover__footer">
+                        <span class="muted">
+                          {{ componentCheckedAt(scope.row.key) }}
+                        </span>
+                        <el-button
+                          v-if="isAdmin"
+                          link
+                          type="primary"
+                          size="small"
+                          @click="openHealth(scope.row.key)"
+                        >
+                          深度检查 / 修复
+                        </el-button>
+                      </div>
+                    </template>
+                    <div v-else class="component-popover__empty">
+                      {{
+                        componentData[scope.row.key]?.summary ||
+                        "还没有检查结果"
+                      }}
+                    </div>
+                  </div>
+                </el-popover>
               </template>
             </el-table-column>
             <el-table-column
@@ -229,106 +384,86 @@
                 </div>
               </template>
             </el-table-column>
+            <!-- 自动采集 + 高峰时段 + 历史采集合并成一列 -->
             <el-table-column
               prop="collect"
-              label="自动采集"
+              label="采集"
               :min-width="COLUMN_WIDTH.collect"
-              align="center"
+              align="left"
               sortable
             >
               <template #default="scope">
-                <el-switch
-                  v-model="scope.row.collect"
-                  :active-value="true"
-                  :inactive-value="false"
-                  @change="val => handleCollectChange(val, scope.row)"
-                />
+                <div class="collect-cell">
+                  <div class="collect-cell__line">
+                    <el-switch
+                      v-model="scope.row.collect"
+                      :active-value="true"
+                      :inactive-value="false"
+                      @change="val => handleCollectChange(val, scope.row)"
+                    />
+                    <span class="collect-cell__state">
+                      {{ scope.row.collect ? "自动" : "关闭" }}
+                    </span>
+                  </div>
+                  <div class="collect-cell__meta">
+                    <span :title="scope.row.peak_hours">
+                      {{
+                        scope.row.collect
+                          ? scope.row.peak_hours || "未设置高峰时段"
+                          : "未开启自动采集"
+                      }}
+                    </span>
+                    <el-button
+                      type="primary"
+                      size="small"
+                      link
+                      :disabled="
+                        !scope.row.collect ||
+                        !can('control.edit', scope.row.key)
+                      "
+                      @click="handleCollectHistory(scope.row)"
+                    >
+                      历史
+                    </el-button>
+                  </div>
+                </div>
               </template>
             </el-table-column>
-            <el-table-column
-              prop="peak_hours"
-              label="高峰时段"
-              :min-width="columnWidth.peakHours"
-              align="center"
-              show-overflow-tooltip
-              sortable
-            />
-            <el-table-column
-              label="采集历史数据"
-              :min-width="COLUMN_WIDTH.collectHistory"
-              align="center"
-            >
-              <template #default="scope">
-                <el-button
-                  type="primary"
-                  size="small"
-                  plain
-                  :disabled="
-                    !scope.row.collect || !can('control.edit', scope.row.key)
-                  "
-                  @click="handleCollectHistory(scope.row)"
-                >
-                  采集
-                </el-button>
-              </template>
-            </el-table-column>
+            <!-- 准入控制 + 管控命名空间 + 新服务免确认合并成一列 -->
             <el-table-column
               prop="admission"
-              label="准入控制"
+              label="管控"
               :min-width="COLUMN_WIDTH.admission"
-              align="center"
+              align="left"
               sortable
             >
               <template #default="scope">
-                <el-switch
-                  v-model="scope.row.admission"
-                  :active-value="true"
-                  :inactive-value="false"
-                  @change="val => handleAdmissionChange(!!val, scope.row)"
-                />
-              </template>
-            </el-table-column>
-            <el-table-column
-              prop="admission_namespace"
-              label="管控命名空间"
-              :min-width="columnWidth.admissionNamespace"
-              align="center"
-              show-overflow-tooltip
-            />
-            <el-table-column
-              prop="nms_not_confirm"
-              label="新服务免确认"
-              :min-width="COLUMN_WIDTH.nmsNotConfirm"
-              align="center"
-              sortable
-            >
-              <template #default="scope">
-                <el-switch
-                  v-model="scope.row.nms_not_confirm"
-                  :disabled="!scope.row.admission"
-                  :active-value="true"
-                  :inactive-value="false"
-                  @change="val => handleNmsNotConfirmChange(!!val, scope.row)"
-                />
-              </template>
-            </el-table-column>
-            <el-table-column
-              v-if="SCHEDULER_VISIBLE"
-              prop="scheduler"
-              label="固定节点均衡"
-              :min-width="COLUMN_WIDTH.scheduler"
-              align="center"
-              sortable
-            >
-              <template #default="scope">
-                <!-- :disabled="!scope.row.admission" -->
-                <el-switch
-                  v-model="scope.row.scheduler"
-                  :disabled="true"
-                  :active-value="true"
-                  :inactive-value="false"
-                  @change="val => handleSchedulerChange(!!val, scope.row)"
-                />
+                <div class="admission-cell">
+                  <div class="admission-cell__line">
+                    <el-switch
+                      v-model="scope.row.admission"
+                      :active-value="true"
+                      :inactive-value="false"
+                      @change="val => handleAdmissionChange(!!val, scope.row)"
+                    />
+                    <span class="admission-cell__state">
+                      {{ scope.row.admission ? "已开启" : "未开启" }}
+                    </span>
+                  </div>
+                  <div class="admission-cell__meta">
+                    <span :title="admissionSummary(scope.row)">
+                      {{ admissionSummary(scope.row) }}
+                    </span>
+                    <el-button
+                      type="primary"
+                      size="small"
+                      link
+                      @click="openAdmissionConfig(scope.row)"
+                    >
+                      配置
+                    </el-button>
+                  </div>
+                </div>
               </template>
             </el-table-column>
           </el-table>
@@ -457,7 +592,7 @@
         title="准入控制"
         width="500px"
       >
-        <el-form :model="admissionForm" label-width="80px">
+        <el-form :model="admissionForm" label-width="100px">
           <el-form-item label="K8S环境">
             <el-input v-model="admissionForm.env" disabled />
           </el-form-item>
@@ -477,6 +612,13 @@
                 :value="item"
               />
             </el-select>
+          </el-form-item>
+          <el-form-item label="新服务免确认">
+            <el-switch
+              v-model="admissionForm.nms_not_confirm"
+              :disabled="!admissionForm.admission"
+            />
+            <span class="form-tip">开启后，新服务首次部署不再需要确认</span>
           </el-form-item>
         </el-form>
         <template #footer>
@@ -615,6 +757,7 @@ import {
 import {
   ArrowDown,
   FirstAidKit,
+  Loading,
   QuestionFilled,
   RefreshRight,
   Upload
@@ -630,6 +773,8 @@ import {
   updateAgentAliases,
   updateAgentImage,
   restartAgent,
+  getAgentComponents,
+  type AgentComponentSummary,
   type AgentOpResult
 } from "@/api/workbench";
 
@@ -640,6 +785,13 @@ import { usePermission } from "@/utils/usePermission";
 import { transformI18n } from "@/plugins/i18n";
 import { aiApi, type AIConnection } from "@/api/ai";
 import { estimateTextWidth, fitColumnWidth, headerWidth } from "./table-layout";
+import { healthTagType } from "./health-utils";
+import {
+  componentChips,
+  componentIssueCount as countComponentIssues,
+  componentLabel,
+  hasComponentIssue
+} from "./component-utils";
 
 const KubeconfigDialog = defineAsyncComponent(
   () => import("@/components/AI/KubeconfigDialog.vue")
@@ -775,33 +927,109 @@ const searchForm = reactive({
 // 表格数据
 const tableData = ref<AgentData[]>([]);
 const loading = ref(false);
+const onlyComponentIssues = ref(false);
+
+// ---- 组件列：表格加载后批量检查，弹层里可以单独重新检查 ----
+const componentData = ref<Record<string, AgentComponentSummary>>({});
+const componentLoadingAll = ref(false);
+const componentLoadingKeys = ref<Record<string, boolean>>({});
+const componentIssueCount = computed(() =>
+  countComponentIssues(componentData.value)
+);
 
 const namespaceOptions = ref<string[]>([]);
 
-// 根据关键字过滤表格数据
+// 根据关键字和「仅看组件异常」过滤表格数据
 const filteredTableData = computed(() => {
-  if (!searchForm.keyword) {
-    return tableData.value;
+  let rows = tableData.value;
+  if (searchForm.keyword) {
+    const keyword = searchForm.keyword.toLowerCase();
+    rows = rows.filter(item => item.key.toLowerCase().includes(keyword));
   }
-  const keyword = searchForm.keyword.toLowerCase();
-  return tableData.value.filter(item => {
-    return item.key.toLowerCase().includes(keyword);
-  });
+  if (onlyComponentIssues.value) {
+    rows = rows.filter(item =>
+      hasComponentIssue(componentData.value[item.key])
+    );
+  }
+  return rows;
 });
+
+function componentLoading(env: string) {
+  return componentLoadingAll.value || !!componentLoadingKeys.value[env];
+}
+
+function componentStatus(env: string) {
+  if (componentLoading(env)) return "loading";
+  return componentData.value[env]?.status || "unknown";
+}
+
+function componentSummary(env: string) {
+  if (componentLoading(env)) return "检查中…";
+  const data = componentData.value[env];
+  if (!data) return "未检查";
+  if (data.status === "skipped") return "Agent 离线";
+  return data.summary || "已检查";
+}
+
+function componentStatusText(status: string) {
+  return (
+    { success: "正常", warning: "注意", error: "异常", skipped: "未检查" }[
+      status
+    ] || status
+  );
+}
+
+function componentCheckedAt(env: string) {
+  const at = componentData.value[env]?.checked_at;
+  return at ? `检查于 ${new Date(at).toLocaleString()}` : "";
+}
+
+async function loadAllComponents(force = false) {
+  const envs = tableData.value.map(row => row.key);
+  if (!envs.length || componentLoadingAll.value) return;
+  componentLoadingAll.value = true;
+  try {
+    const res = await getAgentComponents(envs, force);
+    if (res.data) componentData.value = { ...componentData.value, ...res.data };
+  } catch (error) {
+    console.error("检查 Agent 组件失败:", error);
+    ElMessage.error("检查 Agent 组件失败");
+  } finally {
+    componentLoadingAll.value = false;
+  }
+}
+
+async function loadComponents(env: string, force = false) {
+  if (componentData.value[env] && !force) return;
+  componentLoadingKeys.value = { ...componentLoadingKeys.value, [env]: true };
+  try {
+    const res = await getAgentComponents([env], force);
+    if (res.data?.[env]) {
+      componentData.value = { ...componentData.value, [env]: res.data[env] };
+    }
+  } catch (error) {
+    console.error(`检查 ${env} 的组件失败:`, error);
+    ElMessage.error(`检查 ${env} 的组件失败`);
+  } finally {
+    componentLoadingKeys.value = {
+      ...componentLoadingKeys.value,
+      [env]: false
+    };
+  }
+}
 
 // ---- 列宽:表头文字不换行(样式里 nowrap),每列的最小宽度至少放得下表头 ----
 // 固定节点均衡还在内部开发测试,先隐藏这一列(开放时改成 true)
 const SCHEDULER_VISIBLE = false;
 // 内容长度固定或可以换行的列
 const COLUMN_WIDTH = {
-  // 别名多了换行
-  aliases: Math.max(headerWidth("别名", { hint: true }), 120),
   online: headerWidth("状态", { sortable: true }),
-  collect: headerWidth("自动采集", { sortable: true }),
-  collectHistory: headerWidth("采集历史数据"),
-  admission: headerWidth("准入控制", { sortable: true }),
-  nmsNotConfirm: headerWidth("新服务免确认", { sortable: true }),
-  scheduler: headerWidth("固定节点均衡", { sortable: true })
+  // 采集：开关 + 高峰时段 + 历史按钮
+  collect: Math.max(headerWidth("采集", { sortable: true }), 180),
+  // 管控：准入开关 + 命名空间/免确认汇总 + 配置按钮
+  admission: Math.max(headerWidth("管控", { sortable: true }), 220),
+  // 组件：汇总 + 四个组件的小标签
+  components: Math.max(headerWidth("组件", { hint: true }), 250)
 };
 /** 按表格实际字体量文字宽度(表格字号 14px);浏览器量不了时用估算 */
 function textMeasurer(): (text: string) => number {
@@ -815,16 +1043,15 @@ const columnWidth = computed(() => {
   const rows = tableData.value;
   const measure = textMeasurer();
   return {
-    name: fitColumnWidth(
-      rows.map(row => row.key),
-      headerWidth("K8S", { sortable: true }),
-      measure
-    ),
-    heartbeat: fitColumnWidth(
-      rows.map(row => row.last_heartbeat),
-      headerWidth("心跳", { sortable: true }),
-      measure,
-      200
+    // K8S 名 + 下面一行别名小标签
+    name: Math.max(
+      220,
+      fitColumnWidth(
+        rows.map(row => row.key),
+        headerWidth("K8S", { sortable: true }),
+        measure,
+        320
+      )
     ),
     // 版本号后面还有下拉箭头(图标 14 + 间距 6)和链接按钮的内边距,留足 32
     ver: fitColumnWidth(
@@ -840,18 +1067,7 @@ const columnWidth = computed(() => {
       text => Math.ceil((measure(text) * 12) / 14) + 60,
       220
     ),
-    peakHours: fitColumnWidth(
-      rows.map(row => row.peak_hours),
-      headerWidth("高峰时段", { sortable: true }),
-      measure,
-      200
-    ),
-    admissionNamespace: fitColumnWidth(
-      rows.map(row => row.admission_namespace),
-      headerWidth("管控命名空间"),
-      measure,
-      180
-    )
+    components: COLUMN_WIDTH.components
   };
 });
 
@@ -902,6 +1118,7 @@ const getAgentData = async () => {
     } else {
       tableData.value = [];
     }
+    void loadAllComponents();
   } catch (error) {
     console.error("获取Agent状态数据失败:", error);
     ElMessage.error("获取Agent状态数据失败");
@@ -1029,7 +1246,8 @@ const admissionDialogVisible = ref(false);
 const admissionForm = reactive({
   env: "",
   admission: false,
-  namespace: []
+  namespace: [],
+  nms_not_confirm: false
 });
 const admissionLoading = ref(false);
 
@@ -1042,9 +1260,8 @@ const handleAdmissionChange = async (val: boolean, row: AgentData) => {
     await loadNamespaceOptions(row.key);
     admissionForm.env = row.key;
     admissionForm.admission = true;
-    admissionForm.namespace = row.admission_namespace
-      ? JSON.parse(row.admission_namespace)
-      : [];
+    admissionForm.namespace = admissionNamespaces(row);
+    admissionForm.nms_not_confirm = row.nms_not_confirm;
     admissionDialogVisible.value = true;
   } else {
     // 关闭准入控制，弹出确认对话框
@@ -1070,6 +1287,35 @@ const handleAdmissionChange = async (val: boolean, row: AgentData) => {
   }
 };
 
+function admissionNamespaces(row: AgentData): string[] {
+  if (!row.admission_namespace) return [];
+  try {
+    const parsed = JSON.parse(row.admission_namespace);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function admissionSummary(row: AgentData): string {
+  if (!row.admission) return "未开启准入控制";
+  const namespaces = admissionNamespaces(row);
+  const scope = namespaces.length
+    ? `命名空间 ${namespaces.length} 个`
+    : "未选择命名空间";
+  return `${scope} · 免确认${row.nms_not_confirm ? "开" : "关"}`;
+}
+
+// 点「配置」：已开启的改命名空间 / 新服务免确认；没开启的打开同一个表单，确认后开启
+async function openAdmissionConfig(row: AgentData) {
+  await loadNamespaceOptions(row.key);
+  admissionForm.env = row.key;
+  admissionForm.admission = true;
+  admissionForm.namespace = admissionNamespaces(row);
+  admissionForm.nms_not_confirm = row.nms_not_confirm;
+  admissionDialogVisible.value = true;
+}
+
 // 提交准入控制配置
 const submitAdmission = async () => {
   if (!admissionForm.namespace.length) {
@@ -1086,7 +1332,11 @@ const submitAdmission = async () => {
         true,
         JSON.stringify(admissionForm.namespace)
       );
-      // 更新当前行的admission_namespace
+      await updateNmsNotConfirm(
+        admissionForm.env,
+        admissionForm.nms_not_confirm ? 1 : 0
+      );
+      // 更新当前行的 admission_namespace / 新服务免确认
       const currentRow = tableData.value.find(
         row => row.key === admissionForm.env
       );
@@ -1095,6 +1345,7 @@ const submitAdmission = async () => {
         currentRow.admission_namespace = JSON.stringify(
           admissionForm.namespace
         );
+        currentRow.nms_not_confirm = admissionForm.nms_not_confirm;
       }
       ElMessage.success(res.message);
     } else {
@@ -1112,29 +1363,6 @@ const submitAdmission = async () => {
 const handleCancelAdmission = () => {
   admissionDialogVisible.value = false;
   getAgentData(); // 刷新数据，恢复原状态
-};
-
-// 新服务免确认对话框
-const handleNmsNotConfirmChange = async (val: boolean, row: AgentData) => {
-  row.nms_not_confirm = !val;
-
-  ElMessageBox.confirm(
-    `确认${val ? "开启" : "关闭"} ${row.key} 的新服务免确认功能吗？`,
-    "警告",
-    {
-      confirmButtonText: "确认",
-      cancelButtonText: "取消",
-      type: "warning"
-    }
-  ).then(async () => {
-    try {
-      await updateNmsNotConfirm(row.key, val ? 1 : 0);
-      ElMessage.success("修改成功");
-      row.nms_not_confirm = val;
-    } catch (error) {
-      console.error("关闭准入控制失败:", error);
-    }
-  });
 };
 
 // 固定节点均衡对话框
@@ -1492,6 +1720,240 @@ onMounted(() => {
 .ai-connection-tip {
   max-width: 280px;
   line-height: 1.6;
+}
+
+.muted {
+  color: var(--el-text-color-secondary);
+}
+
+/* K8S + 别名 */
+.k8s-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.k8s-cell__name {
+  overflow: hidden;
+  font-weight: 500;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.k8s-cell__aliases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+/* 状态 + 心跳 */
+.status-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+}
+
+.status-cell__heartbeat {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 组件列 */
+.component-header {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.component-header__hint {
+  cursor: help;
+}
+
+.component-tip {
+  max-width: 280px;
+  line-height: 1.6;
+}
+
+.component-cell {
+  padding-left: 8px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+}
+
+.component-cell.is-success {
+  border-left-color: var(--el-color-success);
+}
+
+.component-cell.is-warning {
+  border-left-color: var(--el-color-warning);
+}
+
+.component-cell.is-error {
+  border-left-color: var(--el-color-danger);
+}
+
+.component-cell__summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+}
+
+.component-cell__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.component-chip {
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+}
+
+.component-chip b {
+  font-weight: 600;
+}
+
+.component-chip.is-success {
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
+}
+
+.component-chip.is-warning {
+  color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
+}
+
+.component-chip.is-error {
+  color: var(--el-color-danger);
+  background: var(--el-color-danger-light-9);
+}
+
+.component-chip.is-skipped {
+  color: var(--el-color-info);
+  background: var(--el-color-info-light-9);
+}
+
+.component-popover {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.component-popover__head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.component-popover__empty {
+  padding: 16px 0;
+  color: var(--el-text-color-secondary);
+}
+
+.component-popover__footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.component-row {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.component-row:last-of-type {
+  border-bottom: 0;
+}
+
+.component-row__title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.component-row__name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.component-row__meta {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.component-row__message {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+  word-break: break-word;
+}
+
+/* 采集 + 管控：开关一行，说明一行 */
+.collect-cell,
+.admission-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.collect-cell__line,
+.admission-cell__line {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.collect-cell__state,
+.admission-cell__state {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.collect-cell__meta,
+.admission-cell__meta {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.collect-cell__meta > span,
+.admission-cell__meta > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-tip {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .alias-cell {

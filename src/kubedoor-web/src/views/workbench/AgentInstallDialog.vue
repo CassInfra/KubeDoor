@@ -1063,6 +1063,10 @@ onBeforeUnmount(() => {
                   : "")
           }}</span>
         </div>
+        <div v-if="task?.backup_message" class="check-row">
+          <el-tag type="info" size="small">配置备份</el-tag>
+          <span>{{ task.backup_message }}</span>
+        </div>
         <div v-if="task?.ai_connection" class="check-row">
           <el-tag :type="aiConnectionType" size="small">AI Kubeconfig</el-tag>
           <span>{{ task.ai_connection.message }}</span>
