@@ -48,6 +48,85 @@ def test_duplicate_call_ignores_different_arguments_or_operations():
     assert not _hits(messages, "duplicate_call")
 
 
+@pytest.mark.parametrize("name,arguments", [
+    ("ingresses", {"namespace": "wms"}),
+    ("istio_routes", {"host": "*.example.com"}),
+    ("service_endpoints", {"namespace": "wms", "service_name": "wms-api"}),
+    ("pods", {"namespace": "wms"}),
+    ("logs", {"namespace": "wms", "pod": "wms-api-abc"}),
+    ("kubectl", {"argv": ["get", "virtualservice", "-n", "wms"]}),
+    ("kubectl", {"argv": ["get", "ingress", "-n", "wms"]}),
+    ("kubectl", {"argv": ["get", "pods", "-n", "wms"]}),
+])
+def test_log_sources_first_flags_each_entry_resolution_call(name, arguments):
+    messages = [
+        _msg(_tool("log_sources", {}, {"data": [{"id": "ingress"}]})),
+        _msg(_tool(name, arguments, {"data": [{"name": "a"}]})),
+    ]
+    hits = _hits(messages, "log_sources_first")
+    assert len(hits) == 1 and hits[0]["severity"] == "P1"
+    assert [item["tool_index"] for item in hits[0]["evidence"]] == [1, 2]
+    assert hits[0]["suggestion"] == "先解析域名到 Service/Pod，再查历史日志"
+
+
+def test_log_sources_first_window_is_five_following_calls():
+    # 第 5 个后续调用（tool_index 6）还在窗口内
+    messages = [_msg(_tool("log_sources", {}, {"data": []}))] + [
+        _msg(_tool("api", {"path": f"/{index}"}, {"data": [{"ok": index}]})) for index in range(4)
+    ] + [_msg(_tool("pods", {"namespace": "wms"}, {"data": [{"name": "p"}]}))]
+    hits = _hits(messages, "log_sources_first")
+    assert [item["tool_index"] for item in hits[0]["evidence"]] == [1, 6]
+
+
+def test_log_sources_first_ignores_other_orders_or_unrelated_calls():
+    # log_sources 不是第一个调用
+    messages = [
+        _msg(_tool("ingresses", {}, {"data": [{"name": "a"}]})),
+        _msg(_tool("log_sources", {}, {"data": [{"id": "ingress"}]})),
+    ]
+    assert not _hits(messages, "log_sources_first")
+    # 解析调用排在 5 个之后
+    messages = [_msg(_tool("log_sources", {}, {"data": []}))] + [
+        _msg(_tool("api", {"path": f"/{index}"}, {"data": [{"ok": index}]})) for index in range(5)
+    ] + [_msg(_tool("ingresses", {}, {"data": [{"name": "a"}]}))]
+    assert not _hits(messages, "log_sources_first")
+    # 随后都是无关调用：kubectl 查 configmaps、链路、架构说明、历史日志本身
+    messages = [
+        _msg(_tool("log_sources", {}, {"data": [{"id": "ingress"}]})),
+        _msg(_tool("kubectl", {"argv": ["get", "configmaps"]}, {"data": []})),
+        _msg(_tool("trace_search", {"service": "a"}, {"data": []})),
+        _msg(_tool("cluster_architecture", {}, {"architecture": ""})),
+        _msg(_tool("log_search", {"source": "ingress"}, {"data": [{"line": "x"}]})),
+    ]
+    assert not _hits(messages, "log_sources_first")
+
+
+def test_duplicate_pod_logs_flags_same_pod_even_with_different_arguments():
+    messages = [
+        _msg(_tool("logs", {"namespace": "wms", "pod": "wms-api-abc", "lines": 200}, {"data": ["a"]})),
+        _msg(_tool("pods", {"namespace": "wms"}, {"data": [{"name": "wms-api-abc"}]})),
+        _msg(_tool("logs", {"namespace": "wms", "pod": "wms-api-abc", "lines": 500}, {"data": ["b"]})),
+        _msg(_tool("logs", {"namespace": "wms", "pod": "wms-api-abc", "lines": 500}, {"data": ["c"]})),
+    ]
+    hits = _hits(messages, "duplicate_pod_logs")
+    assert len(hits) == 1 and hits[0]["severity"] == "P2"
+    assert [item["tool_index"] for item in hits[0]["evidence"]] == [1, 3, 4]
+    assert hits[0]["suggestion"] == "复用第一次结果或缩小条件"
+
+
+def test_duplicate_pod_logs_ignores_other_pods_missing_target_or_other_operations():
+    messages = [
+        _msg(_tool("logs", {"namespace": "wms", "pod": "wms-api-abc"}, {"data": ["a"]})),
+        _msg(_tool("logs", {"namespace": "wms", "pod": "wms-api-def"}, {"data": ["b"]})),
+        _msg(_tool("logs", {"namespace": "prod", "pod": "wms-api-abc"}, {"data": ["c"]})),
+        _msg(_tool("logs", {"namespace": "wms"}, {"data": ["d"]})),
+        _msg(_tool("logs", {"pod": "wms-api-abc"}, {"data": ["e"]})),
+        _msg(_tool("previous_logs", {"namespace": "wms", "pod": "wms-api-abc"}, {"data": ["f"]})),
+        _msg(_tool("previous_logs", {"namespace": "wms", "pod": "wms-api-abc"}, {"data": ["g"]})),
+    ]
+    assert not _hits(messages, "duplicate_pod_logs")
+
+
 def test_subset_query_ingresses_then_namespace():
     messages = [
         _msg(_tool("ingresses", {}, {"data": [], "count": 0})),
@@ -110,6 +189,23 @@ def test_huge_output_over_100kb():
     hits = _hits([_msg(_tool("api", {"path": "/x"}, big))], "huge_output")
     assert len(hits) == 1 and hits[0]["severity"] == "P2"
     assert hits[0]["evidence"][0]["result_size"] > 100 * 1024
+    assert "加过滤条件或分页" in hits[0]["suggestion"]
+
+
+def test_huge_output_over_1mb_is_p1():
+    big = {"data": "x" * (1024 * 1024)}
+    hits = _hits([_msg(_tool("api", {"path": "/x"}, big))], "huge_output")
+    assert len(hits) == 1 and hits[0]["severity"] == "P1"
+    assert hits[0]["evidence"][0]["result_size"] > 1024 * 1024
+    assert "加过滤条件或分页" in hits[0]["suggestion"]
+
+
+def test_huge_output_exactly_1mb_stays_p2():
+    # 序列化后恰好 1MB：没有「超过」，仍是 P2
+    big = {"data": "x" * (1024 * 1024 - len('{"data": ""}'))}
+    hits = _hits([_msg(_tool("api", {}, big))], "huge_output")
+    assert len(hits) == 1 and hits[0]["severity"] == "P2"
+    assert hits[0]["evidence"][0]["result_size"] == 1024 * 1024
 
 
 def test_huge_output_ignores_small_result():

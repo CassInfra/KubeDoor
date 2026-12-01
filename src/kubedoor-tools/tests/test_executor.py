@@ -68,6 +68,39 @@ def test_common_cli_output_and_raw_discovery_work(argv):
     assert _validate_cli("kubectl", {"argv": argv})[0] == "kubectl"
 
 
+@pytest.mark.parametrize("argv", [
+    ["get", "cm", "-A", "-o", "yaml"],
+    ["get", "cm", "--all-namespaces", "--output=json"],
+    ["get", "cm", "-A", "-o=yaml"],
+    ["get", "cm", "-A", "-ojson"],
+    ["get", "cm", "--all-namespaces=true", "-o", "json"],
+])
+def test_cli_rejects_full_cluster_yaml_and_json(argv):
+    with pytest.raises(ToolError) as denied:
+        _validate_cli("kubectl", {"argv": argv})
+    assert denied.value.code == "INVALID_ARGUMENT"
+    assert "全集群" in str(denied.value)
+
+
+@pytest.mark.parametrize("argv", [
+    ["get", "cm", "-A", "-o", "wide"],
+    ["get", "cm", "-A", "-o", "name"],
+    ["get", "cm", "-n", "ops", "-o", "yaml"],
+    ["get", "cm", "-l", "app=web", "-o", "json"],
+    ["get", "cm", "-o", "jsonpath={.items[*].metadata.name}"],
+    ["get", "cm", "-o", "json"],
+    ["get", "cm", "-A", "-o", "jsonpath={.items[*].metadata.name}"],
+])
+def test_cli_allows_wide_scoped_and_jsonpath_output(argv):
+    assert _validate_cli("kubectl", {"argv": argv})[0] == "kubectl"
+
+
+def test_istioctl_rejects_full_cluster_yaml():
+    with pytest.raises(ToolError) as denied:
+        _validate_cli("istioctl", {"argv": ["proxy-config", "routes", "-A", "-o", "yaml"]})
+    assert denied.value.code == "INVALID_ARGUMENT"
+
+
 @pytest.mark.parametrize("argv", [["get", "pods", "-o", "go-template-file=.kubedoor-kubeconfig.yaml"],
                                  ["get", "pods", "--output=jsonpath-file=/etc/secret"],
                                  ["create", "configmap", "leak", "--from-file=key=.kubedoor-kubeconfig.yaml"],

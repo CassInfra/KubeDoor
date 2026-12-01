@@ -74,3 +74,43 @@ def test_turn_context_without_architecture_summary():
         "这个服务有几个副本？"
     )
     assert "网络架构：当前集群未配置说明" in context
+
+
+def test_turn_context_lists_every_available_skill_by_default():
+    # new_run 省略 skill_ids 时默认全选：可用 Skill 的路径都在本轮上下文里（腾讯云未开启时不在 available 里）
+    from kubedoor_ai.runtime import SKILLS, effective_skill_ids
+    selected = [item["id"] for item in SKILLS if item["id"] != "tencentcloud-database"]
+    context = build_turn_context({"scope": {}, "origin": "chat", "skill_ids": selected,
+                                  "_effective_skill_ids": effective_skill_ids(selected)}, "你好")
+    for skill in ["kubedoor-visual", *selected]:
+        assert f"/skills/{skill}/SKILL.md" in context
+    assert "/skills/tencentcloud-database/SKILL.md" not in context
+
+
+def test_turn_context_with_one_selected_skill_lists_only_visual_and_it():
+    context = build_turn_context({"scope": {}, "origin": "chat", "skill_ids": ["kubedoor-k8s"]}, "你好")
+    assert "/skills/kubedoor-visual/SKILL.md" in context and "/skills/kubedoor-k8s/SKILL.md" in context
+    assert "kubedoor-logs" not in context and "kubedoor-trace" not in context
+
+
+def test_turn_context_prefers_the_effective_list_written_by_new_run():
+    context = build_turn_context({"scope": {}, "origin": "chat", "skill_ids": ["kubedoor-k8s"],
+                                  "_effective_skill_ids": ["kubedoor-visual", "kubedoor-logs"]}, "你好")
+    assert "/skills/kubedoor-logs/SKILL.md" in context and "kubedoor-k8s" not in context
+
+
+def test_turn_context_network_hint_for_a_domain_forwarded_by_an_external_gateway():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": []},
+        "https://wms.example.com 打不开"
+    )
+    assert "外部 nginx" in context and "内部域名" in context
+    assert "DNS/IP 显示域名不属于当前集群" not in context   # 旧的写法会把外部转发误判成不在这个集群
+
+
+def test_prompt_snapshot_only_contains_effective_skills():
+    digest, snapshot = build_prompt_snapshot(["kubedoor-k8s"], "chat")
+    assert set(snapshot["skills"]) == {"kubedoor-visual", "kubedoor-k8s"}
+    assert snapshot["skill_ids"] == ["kubedoor-k8s"] and len(digest) == 64
+    empty_digest, empty = build_prompt_snapshot([], "chat")
+    assert set(empty["skills"]) == {"kubedoor-visual"} and empty_digest != digest

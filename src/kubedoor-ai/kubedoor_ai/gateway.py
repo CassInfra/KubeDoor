@@ -16,6 +16,7 @@ import httpx
 from langgraph.types import interrupt
 
 from .domain import AIError, CredentialCipher, Identity, beijing_now, redact, redact_tool_arguments, utc_now
+from .exporter import result_size, truncate_result
 from .catalogue import (CODE_LOCAL, EXTRA_CATALOG, EXTRA_SCHEMAS, LOG_OPERATIONS, SERVICE_TARGET, TRACE_OPERATIONS, build_request,
                         validate_arguments)
 from .code import CodeCache, CodeError
@@ -35,8 +36,6 @@ CATALOG = {
     "namespaces": ("GET", "/api/agent/namespaces", "live", True),
     "pods": ("GET", "/api/get_dpm_pods", "live", True),
     "events": ("GET", "/api/events", "live", True),
-    "logs": ("GET", "/api/pod/get_logs", "live", True),
-    "previous_logs": ("GET", "/api/pod/get_previous_logs", "live", True),
     "nodes": ("GET", "/api/nodes", "live", True),
     "services": ("GET", "/api/agent/services", "live", True),
     "configmaps": ("GET", "/api/agent/configmaps", "live", True),
@@ -84,6 +83,10 @@ DIRECT_NETWORK_ERRORS = frozenset({"connect_failed", "timeout"})
 # 时结果里所有的 root）会把结果打得没法看；取舍是：短密码出现在结果里普通的列、字段里不打码，名字像密码的列和
 # 字段 kubedoor-tools 照样打码
 MIN_RESULT_SECRET_LENGTH = 6
+# 只读工具结果进入模型前的硬上限；超过后结构化裁剪，避免 5000 行日志 / 全集群 Pod 列表挤爆上下文
+MAX_RESULT_CHARS = 128 * 1024
+RESULT_TOO_LARGE_HINT = "结果过大，已截断；请加过滤条件（namespace、pod、since、grep）或缩小返回字段"
+_CAP_OVERHEAD = 256
 SECRET_HOST_MISMATCH = ("连接地址 {host} 没有出现在服务 {service} 的运行配置里，配置里的密码只能用来连接这个服务自己配置的"
                         "地址。请把 host / url 按运行配置里写的原样填（IP 和域名不能互换）；Redis 集群的其他节点、哨兵模式的"
                         "主节点由工具自动跳转，不用手动换地址。")
@@ -177,8 +180,6 @@ def tool_catalog() -> list[dict]:
         "deployment_metrics": ([], {"namespace": "string"}, "Prometheus/VictoriaMetrics 工作负载资源指标"),
         "pods": (["namespace", "deployment"], {"namespace": "string", "deployment": "string"}, "Deployment 的 Pod 明细；全部或多命名空间 Pod 使用 pod_list"),
         "events": ([], {"namespace": "string"}, "K8S 事件，空命名空间为全部"),
-        "logs": (["namespace", "pod"], {"namespace": "string", "pod": "string", "lines": "integer 1..5000"}, "最新 Pod 日志；指定容器用通用 api Pod/log"),
-        "previous_logs": (["namespace", "pod"], {"namespace": "string", "pod": "string", "lines": "integer 1..5000"}, "Pod 上一次退出容器的日志"),
         "metrics": (["query"], {"query": "MetricsQL/PromQL string", "start": "RFC3339 or UNIX seconds", "end": "RFC3339 or UNIX seconds", "step": "positive seconds"}, "即时查询；start/end 同时传为范围查询；服务器强制集群标签过滤"),
         "ingresses": ([], {"namespace": "string"}, "K8S Ingress 列表摘要（名称、IngressClass、TLS Secret、hosts）；不含 Istio VirtualService，集群用 Istio 时不能靠它判断入口"),
         "scale_deployment": (["namespace", "deployment", "replicas"], {"namespace": "string", "deployment": "string", "replicas": "nonnegative integer", "mode": "persistent（默认，永久）/temporary（临时）", "scheduler": "boolean optional", "node_scheduler": "string[] optional; requires scheduler=true"}, "Deployment 立即扩缩容。网关按花折资源管控状态执行：受管控时 persistent 同时写入管控副本数（以后每次发布都按它），temporary 只临时扩缩（下次发布或重启恢复管控值）；不受管控时直接改副本数。定时一次用 schedule_deployment_scale，周期执行用 cron_deployment_scale"),
@@ -208,6 +209,37 @@ def tool_catalog() -> list[dict]:
     result.append({"name": "script", "description": description, "read_only": False, "freshness": "live",
                    "required": required, "arguments": arguments})
     return result
+
+
+def _cap_result(result):
+    """Cap read-only tool output at MAX_RESULT_CHARS.
+
+    Error results are returned untouched so the model never loses the reason a call
+    failed. Existing, more specific ``truncated`` / ``hint`` values are preserved.
+    """
+    if isinstance(result, dict):
+        if result.get("success") is False and result.get("error"):
+            return result
+        if result_size(result) <= MAX_RESULT_CHARS:
+            return result
+        capped, _, _ = truncate_result(result, MAX_RESULT_CHARS - _CAP_OVERHEAD)
+        if not isinstance(capped, dict):
+            capped = {"data": capped}
+        if capped.get("truncated") is not True:
+            capped["truncated"] = True
+        if not capped.get("hint"):
+            capped["hint"] = RESULT_TOO_LARGE_HINT
+        return capped
+    if result_size(result) <= MAX_RESULT_CHARS:
+        return result
+    budget = MAX_RESULT_CHARS - _CAP_OVERHEAD
+    for _ in range(8):
+        data, _, _ = truncate_result(result, budget)
+        capped = {"data": data, "truncated": True, "hint": RESULT_TOO_LARGE_HINT}
+        if result_size(capped) <= MAX_RESULT_CHARS:
+            return capped
+        budget = max(1024, budget // 2)
+    return {"data": "", "truncated": True, "hint": RESULT_TOO_LARGE_HINT}
 
 
 def table_rows(result: dict) -> dict:
@@ -739,6 +771,8 @@ class Gateway:
         finally:
             ctx.active_calls.pop(action["call_id"], None)
         result = redact(result, ctx.secrets)
+        if action["read_only"]:
+            result = _cap_result(result)
         error = result.get("error")
         if isinstance(error, str):
             result["error"] = error = {"code": "tool_failed", "message": error}
@@ -772,10 +806,6 @@ class Gateway:
             if not ns or not dep:
                 raise AIError("pods 目录工具需要 namespace 和 deployment；全部 Pod 请使用 pod_list")
             query.update({"namespace": ns, "deployment": dep})
-        elif operation in ("logs", "previous_logs"):
-            query.update({"ns": ns, "pod": pod, "lines": min(5000, max(1, int(args.get("lines", 100))))})
-            if args.get("container"):
-                raise AIError("目录日志接口不支持指定 container；请用 api Pod/log 工具")
         elif operation in ("delete_pod", "isolate_pod", "jvm_mem", "jvm_dump", "jvm_jstack", "jvm_jfr"):
             query.update({"ns": ns, "pod_name": pod})
         elif operation == "update_deployment_image":

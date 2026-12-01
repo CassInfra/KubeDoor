@@ -73,6 +73,8 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   const messages = ref<AIMessage[]>([]);
   const scope = ref<AIScope>(emptyScope());
   const skillIds = ref<string[]>([]);
+  /** 首次拿到 bootstrap 时全选一次；用户手动改过选择后不再重置 */
+  const skillIdsInitialized = ref(false);
   const selectedMemories = ref<AIMemorySummary[]>([]);
   const summarizingMemory = ref(false);
   const autoApprove = ref(false);
@@ -366,6 +368,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     activeRun.value = null;
     scope.value = emptyScope();
     skillIds.value = [];
+    skillIdsInitialized.value = false;
     selectedMemories.value = [];
     mcpServers.value = [];
     provider.value = defaultProvider();
@@ -461,6 +464,12 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       clusters: data.clusters || [],
       skills: data.skills || []
     };
+    if (!skillIdsInitialized.value) {
+      skillIds.value = bootstrap.value.skills.map(
+        skill => skill.id || skill.name
+      );
+      skillIdsInitialized.value = true;
+    }
     if (
       !scope.value.env ||
       !data.clusters.some(item => item.env === scope.value.env)

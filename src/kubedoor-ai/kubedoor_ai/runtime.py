@@ -18,8 +18,9 @@ from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain.tools import ToolRuntime, tool
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage
-from langgraph.types import Command
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langgraph.errors import GraphRecursionError
+from langgraph.types import Command, Overwrite
 
 from .domain import AIError, Identity, Provider, beijing_now, redact, redact_values, redact_tool_rows
 from .gateway import IM_ORIGINS, RunContext, tool_catalog
@@ -36,6 +37,16 @@ SKILLS = [{"id": "kubedoor-k8s", "name": "KubeDoor K8S 运维", "description": "
           {"id": "tencentcloud-database", "name": "腾讯云数据库排障", "description": "用管理员配置的腾讯云凭证通过 tccli 排查云数据库 MySQL / PostgreSQL / TDSQL-C / SQL Server / MariaDB、分布式数据库 TDSQL、Redis / MongoDB / 向量数据库，以及 DTS 迁移、DBbrain 诊断、备份审计：连接失败、白名单 / 安全组、慢查询、性能、主从延迟 / 切换、备份回档、参数、扩缩容、迁移同步中断。"}]
 # 内置 Skill：不需要用户在界面上勾选，每一轮都列给模型；内容由 /skills/<id>/SKILL.md 按需读取
 BUILTIN_SKILLS = [{"id": "kubedoor-visual", "name": "可视化图示", "description": "画网络路径图、拓扑图、调用链、时序图：把「为什么连不上 / 走的哪条路 / 谁挡住了 / 整体结构」用 SVG、HTML 或结构化图表说清楚，含画布、色板、字号和复杂度预算规范。"}]
+
+
+def effective_skill_ids(skill_ids) -> list[str]:
+    """本轮模型能看到的 Skill：内置的永远在最前面，用户选的按原顺序跟在后面（去重）。
+
+    Service.new_run 把结果写进 run["_effective_skill_ids"]；批准恢复等从库里读回的 run 没有这个字段，
+    按 skill_ids 重新算一遍即可，和当轮 system prompt 里的 Skills 列表一致。
+    """
+    builtin = [item["id"] for item in BUILTIN_SKILLS]
+    return builtin + [sid for sid in (skill_ids or []) if sid not in builtin]
 
 
 # Cache invariant (design.md 3.1): the system prompt and tool definitions are
@@ -85,6 +96,10 @@ DEFAULT_COMPRESSION_RATIO = 0.5
 SUMMARY_KEEP_RATIO = 0.10
 # runs.usage counters; max_input_tokens is added from the model profile.
 USAGE_FIELDS = ("model_calls", "input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens", "last_input_tokens")
+# 一轮的模型调用预算（主 Agent 和子 Agent 共用）：到 MODEL_CALL_WARN 次时提醒模型收尾，超过 MAX_MODEL_CALLS 次结束本轮
+MAX_MODEL_CALLS = 60
+MODEL_CALL_WARN = 48
+MODEL_CALL_NOTICE = "本轮模型调用接近上限，请立即总结当前发现并给出结论。"
 # 服务端因自身原因打断生成（资源不足等）时原样重发一次：前缀不变，能命中缓存
 RETRY_FINISH_REASONS = {"insufficient_system_resource", "aborted"}
 FINISH_NOTICES = {
@@ -179,9 +194,11 @@ def build_turn_context(run, question: str = "") -> str:
     if question and NETWORK_HINT.search(question):
         lines.append("本轮涉及域名/入口/路由：先调用 cluster_architecture 看当前集群的网络架构说明，"
                      "再用 istio_routes / ingresses 核对实时路由，最后用 logs 看容器日志；"
-                     "如果架构说明或 DNS/IP 显示域名不属于当前集群，先告诉用户，不要继续在当前集群里找。")
-    skill_paths = [f"/skills/{item['id']}/SKILL.md" for item in BUILTIN_SKILLS]
-    skill_paths += [f"/skills/{skill}/SKILL.md" for skill in (run.get("skill_ids") or [])]
+                     "如果公网域名由外部 nginx / CLB 转发到集群内域名，先查集群内的内部域名路由，"
+                     "不要因为公网 DNS 解析出的 IP 和 ingressgateway IP 不一致就判断域名不在这个集群；"
+                     "只有架构说明明确写了域名不属于当前集群时才告诉用户，不要继续在当前集群里找。")
+    # 和 system prompt 里的 Skills 列表同一份：内置 visual + 本轮选中的；正文由 read_file 按需读取
+    skill_paths = [f"/skills/{skill}/SKILL.md" for skill in (run.get("_effective_skill_ids") or effective_skill_ids(run.get("skill_ids")))]
     if skill_paths:
         lines.append("Skills：" + ", ".join(skill_paths) + "（工作前先读取；内置 Skill 不需要用户启用）")
     # 网页提问时加载的、用户已启用的外部 MCP（Service.new_run）；工具定义固定，只在这里列出服务和工具名
@@ -395,11 +412,13 @@ class GenerationRetryMiddleware(AgentMiddleware):
 class UsageMiddleware(AgentMiddleware):
     """Add provider-reported token usage of every model call to the run.
 
-    Read-only: it never changes the request or the response. The summary call
-    made inside SummarizationMiddleware bypasses agent middleware; it is
-    counted separately by SummaryUsageCallback (summary_* fields). Only the
-    primary agent's latest input size is the conversation's current context
-    size; subagent calls just add to the totals.
+    Read-only apart from the model-call budget: the summary call made inside
+    SummarizationMiddleware bypasses agent middleware; it is counted
+    separately by SummaryUsageCallback (summary_* fields). Only the primary
+    agent's latest input size is the conversation's current context size;
+    subagent calls just add to the totals. Both share one per-turn budget:
+    from MODEL_CALL_WARN the primary agent's request carries a reminder to
+    wrap up, and past MAX_MODEL_CALLS the turn ends with model_call_limit.
     """
     def __init__(self, ctx, primary=True):
         self.ctx, self.primary = ctx, primary
@@ -416,16 +435,83 @@ class UsageMiddleware(AgentMiddleware):
             usage[key] = usage.get(key, 0) + (value or 0)
         if self.primary and reported.get("input_tokens"):
             usage["last_input_tokens"] = reported["input_tokens"]
+        # 从模型节点抛出，run_graph 按 AIError 结束本轮；这次响应的内容不进对话
+        if usage["model_calls"] > MAX_MODEL_CALLS:
+            raise AIError(f"本轮模型调用超过 {MAX_MODEL_CALLS} 次，请缩小问题范围", 429, "model_call_limit")
+
+    def remind(self, request):
+        """主 Agent 接近上限时在请求前加一句提醒；只改这次请求，不进 checkpoint。"""
+        if self.primary and self.ctx.usage.get("model_calls", 0) >= MODEL_CALL_WARN:
+            return request.override(messages=[SystemMessage(content=MODEL_CALL_NOTICE), *request.messages])
+        return request
 
     def wrap_model_call(self, request, handler):
-        response = handler(request)
+        response = handler(self.remind(request))
         self.record(response)
         return response
 
     async def awrap_model_call(self, request, handler):
-        response = await handler(request)
+        response = await handler(self.remind(request))
         self.record(response)
         return response
+
+
+class SkillFilterMiddleware(AgentMiddleware):
+    """Only this run's effective Skills reach the system prompt.
+
+    create_deep_agent(skills=["/skills/"]) lists every Skill under /skills/
+    in the system prompt through SkillsMiddleware; the user picks a subset per
+    question. Before each model call the loaded `skills_metadata` is cut down
+    to the effective ids, and pinned names the model cannot see are dropped
+    from `pinned_skills` (that channel's reducer appends, so the replacement
+    goes through Overwrite). read_file is not restricted: a path the turn
+    context names can still be read.
+
+    DeepAgents puts caller middleware ahead of SkillsMiddleware in the stack:
+    SkillsMiddleware.before_agent loads the metadata first, this before_model
+    filters it, and both SkillsMiddleware's own before_model (pinning) and
+    wrap_model_call (rendering the list) then see the filtered state. The
+    filtered list is checkpointed with the turn, so a later turn that enables
+    a Skill missing from it asks for a reload in before_agent
+    (skills_metadata=None) and SkillsMiddleware reloads it in the same run.
+    `skills_metadata` of None in before_model means that reload is pending:
+    leave it alone.
+    """
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def effective(self):
+        run = self.ctx.run
+        return run.get("_effective_skill_ids") or effective_skill_ids(run.get("skill_ids"))
+
+    def before_agent(self, state, runtime):
+        metadata = state.get("skills_metadata")
+        if not isinstance(metadata, list):
+            return None
+        loaded = {item.get("name") for item in metadata}
+        # 检查点里是上一轮筛过的列表，本轮新启用的 Skill 不在里面：清掉让后面的 SkillsMiddleware 重新加载
+        if any(name not in loaded for name in self.effective()):
+            return {"skills_metadata": None}
+
+    async def abefore_agent(self, state, runtime):
+        return self.before_agent(state, runtime)
+
+    def before_model(self, state, runtime):
+        metadata = state.get("skills_metadata")
+        if not isinstance(metadata, list):
+            return None
+        effective = set(self.effective())
+        update = {}
+        filtered = [item for item in metadata if item.get("name") in effective]
+        if len(filtered) != len(metadata):
+            update["skills_metadata"] = filtered
+        pinned = [name for name in (state.get("pinned_skills") or []) if name in effective]
+        if pinned != (state.get("pinned_skills") or []):
+            update["pinned_skills"] = Overwrite(pinned)
+        return update or None
+
+    async def abefore_model(self, state, runtime):
+        return self.before_model(state, runtime)
 
 
 class Runtime:
@@ -494,12 +580,14 @@ class Runtime:
         child_prompt = prompt + "\n\n" + (turn_context or build_turn_context(ctx.run))
         # Declarative subagents do not inherit the main stack's overrides, so the
         # child gets its own instances of the same middleware.
+        # 本轮生效的 Skill 由 SkillFilterMiddleware 过滤进 system prompt；主 Agent 和子 Agent 各一份
+        skill_filter = SkillFilterMiddleware(ctx)
         return create_deep_agent(model=model, tools=[kubedoor_tool, mcp_tool], system_prompt=prompt,
                                  backend=backend, skills=["/skills/"],
                                  permissions=[FilesystemPermission(operations=["write"], paths=["/skills/**"], mode="deny")],
-                                 checkpointer=self.checkpointer, middleware=[summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), UsageMiddleware(ctx)],
+                                 checkpointer=self.checkpointer, middleware=[summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), skill_filter, UsageMiddleware(ctx)],
                                  subagents=[{"name": "general-purpose", "description": "在当前资源范围内并行调查 Kubernetes 问题，使用统一网关与 Skills。", "system_prompt": child_prompt, "model": model, "tools": [kubedoor_tool, mcp_tool],
-                                             "middleware": [summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), UsageMiddleware(ctx, primary=False)]}])
+                                             "middleware": [summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), SkillFilterMiddleware(ctx), UsageMiddleware(ctx, primary=False)]}])
 
     def start(self, run, identity, provider, message=None, resume=None):
         if run["id"] in self.tasks:
@@ -530,7 +618,7 @@ class Runtime:
 
     async def run_graph(self, ctx, provider, message, resume):
         run, rid = ctx.run, ctx.run["id"]
-        config = {"configurable": {"thread_id": run["session_id"]}, "recursion_limit": 120, "callbacks": []}
+        config = {"configurable": {"thread_id": run["session_id"]}, "recursion_limit": 300, "callbacks": []}
         stream = SecretStreamRedactor(ctx.secrets)
         ctx.usage = {**dict.fromkeys(USAGE_FIELDS, 0), **(run.get("usage") or {})}
 
@@ -538,6 +626,10 @@ class Runtime:
             content = stream.flush()
             if content:
                 await self.store.event(rid, "token", {"content": content})
+
+        async def partial_findings():
+            """本轮已记录的工具调用；回答、停止和步数超限都随消息保存，作为部分发现。"""
+            return redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
 
         try:
             if resume is None:
@@ -614,7 +706,7 @@ class Runtime:
             notice = FINISH_NOTICES.get(finish_reason(replies[-1])) if replies else None
             if notice:
                 content += "\n\n" + notice
-            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
+            tools = await partial_findings()
             saved = await self.store.message(run, "assistant", content, tools, reasoning=reasoning_blocks(replies, ctx.secrets))
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
@@ -628,17 +720,29 @@ class Runtime:
             await self.store.event(rid, "done", done)
         except asyncio.CancelledError:
             await flush_stream()
-            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
+            tools = await partial_findings()
             saved = await self.store.message(run, "assistant", "任务已停止。已经提交的修改请核验实际状态。", tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
             await self.store.status(rid, "cancelled")
             await self.store.event(rid, "done", {"status": "cancelled", "usage": usage})
+        except GraphRecursionError:
+            # 检查点停在超限前的那一步：用户回复「继续」时从这里接着查，不用从头再来
+            await flush_stream()
+            tools = await partial_findings()
+            message = redact(f"本轮调查步数超限：模型调用 {ctx.usage.get('model_calls', 0)} 次、工具调用 {len(tools)} 次。"
+                             "请缩小问题范围，或回复「继续」，我会从当前发现接着查。", ctx.secrets)
+            saved = await self.store.message(run, "assistant", message, tools)
+            await self.store.event(rid, "message", saved)
+            usage = await self.save_usage(ctx)
+            await self.store.status(rid, "failed", message)
+            await self.store.event(rid, "error", {"message": message, "code": "step_limit_exceeded"})
+            await self.store.event(rid, "done", {"status": "failed", "usage": usage})
         except Exception as exc:
             await flush_stream()
             message = str(exc) if isinstance(exc, AIError) else f"AI 执行失败（{type(exc).__name__}），请检查模型、工具能力和连接。"
             message = redact(message, ctx.secrets)
-            tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
+            tools = await partial_findings()
             saved = await self.store.message(run, "assistant", message, tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)

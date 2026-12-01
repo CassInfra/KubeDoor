@@ -553,6 +553,31 @@ def validate_diagnostic(arguments: dict) -> tuple[str, list[str]]:
     return str(program), list(argv)
 
 
+def _kubectl_output_format(argv: list[str]) -> str | None:
+    """Value of -o/--output, including attached (-ojson) and equals (-o=json) forms."""
+    for index, token in enumerate(argv):
+        if token == "--":
+            return None
+        name, equal, inline = token.partition("=")
+        if name in {"-o", "--output"}:
+            return inline if equal else (argv[index + 1] if index + 1 < len(argv) else "")
+        if token.startswith("-o") and not token.startswith("--") and len(token) > 2:
+            return token[2:].lstrip("=")
+    return None
+
+
+def _kubectl_all_namespaces(argv: list[str]) -> bool:
+    for token in argv:
+        if token == "--":
+            return False
+        if token == "-A" or token == "--all-namespaces":
+            return True
+        name, equal, inline = token.partition("=")
+        if equal and name in {"-A", "--all-namespaces"} and inline.strip().lower() not in {"false", "0"}:
+            return True
+    return False
+
+
 def _validate_cli(operation: str, arguments: dict) -> tuple[str, list[str], dict]:
     program = operation if operation in {"kubectl", "istioctl"} else arguments.get("program")
     if operation == "diagnostic" and program not in DIAGNOSTIC_PROGRAMS:
@@ -619,6 +644,10 @@ def _validate_cli(operation: str, arguments: dict) -> tuple[str, list[str], dict
             raise ToolError("UNSUPPORTED_COMMAND", "This command can change credentials or create an unbounded process")
         if any(a in {"-t", "--tty", "--interactive"} or a.startswith("--tty=") for a in before_separator):
             raise ToolError("INVALID_ARGUMENT", "Interactive commands are not supported")
+        if _kubectl_all_namespaces(before_separator):
+            output = _kubectl_output_format(before_separator)
+            if output is not None and output.strip().lower() in {"yaml", "json"}:
+                raise ToolError("INVALID_ARGUMENT", "全集群 -o yaml/json 输出太大；请加 namespace/label 或改用 -o wide；需要详情请指定资源名")
     file_flags = {"-f", "--filename", "-k", "--kustomize", "--values", "--file", "--config", "-K", "--slurpfile", "--rawfile",
                   "-in", "-out", "-key", "-cert", "-CAfile", "-CApath", "-config", "-rand", "--output", "-o", "--patch-file",
                   "--template", "--from-file", "--from-env-file", "--netrc-file", "--cookie-jar", "--cert",

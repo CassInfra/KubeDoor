@@ -147,6 +147,8 @@ async def test_internal_requires_enabled_config(monkeypatch, store, status, code
     async with TestClient(TestServer(make_app(monkeypatch, store))) as client:
         got_status, data = await call(client, 'search', {'source': 'ingress'})
     assert got_status == status and data['code'] == code and data['message'].startswith(message)
+    if code == 'not_configured':  # 未配置时告诉模型改走哪条路：实时日志 logs、网络架构 cluster_architecture
+        assert 'logs' in data['data']['hint'] and 'cluster_architecture' in data['data']['hint']
 
 
 @pytest.mark.asyncio

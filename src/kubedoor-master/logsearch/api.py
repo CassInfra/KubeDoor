@@ -81,7 +81,8 @@ async def ai_op(request):
         body = await read_body(request)
         cfg = await log_config.load_config()
         if not cfg['enabled'] or not cfg['connections']:
-            raise LogError(400, log_config.NOT_CONFIGURED, 'not_configured')
+            raise LogError(400, log_config.NOT_CONFIGURED, 'not_configured', {
+                'hint': '近期日志请用 logs（namespace+pod）查询容器标准输出；网络架构用 cluster_architecture'})
         async with ext_api.client_session() as session:
             ctx = Ctx(cfg, env, session)
             try:

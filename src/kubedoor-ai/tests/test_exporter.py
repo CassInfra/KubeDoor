@@ -577,3 +577,13 @@ def test_session_json_of_empty_session_is_valid():
     assert payload["messages"] == [] and payload["runs"] == []
     assert payload["session"] == {"id": None, "title": None, "username": None,
                                   "created_at": None, "updated_at": None, "deleted_at": None}
+
+
+def test_enabled_skills_line_lists_selected_or_marks_builtin_only():
+    options = {"exported_at": "2026-11-30T00:00:00+00:00"}
+    assert "- 启用的 Skills：/skills/kubedoor-k8s/SKILL.md" in build_session_markdown(session(), messages(), runs(), options=options)
+    assert ("- 启用的 Skills：/skills/kubedoor-k8s/SKILL.md, /skills/kubedoor-logs/SKILL.md"
+            in build_session_markdown(session(skill_ids=["kubedoor-k8s", "kubedoor-logs"]), messages(), runs(), options=options))
+    # 一个都没勾：只剩内置的 visual，不再写「无」
+    nothing = build_session_markdown(session(skill_ids=[]), messages(), [{**runs()[0], "skill_ids": []}], options=options)
+    assert "- 启用的 Skills：无（仅内置 kubedoor-visual）" in nothing

@@ -7,6 +7,7 @@ import {
   Close,
   FullScreen,
   InfoFilled,
+  QuestionFilled,
   ScaleToOriginal,
   Share
 } from "@element-plus/icons-vue";
@@ -1111,6 +1112,15 @@ watch(
                 <span class="skill-label">
                   Skills
                   <el-tooltip
+                    placement="top"
+                    :show-after="200"
+                    content="默认加载全部可用 Skill；选择后只加载选中的 Skill；取消全部仅保留内置 kubedoor-visual"
+                  >
+                    <el-icon class="skill-help" aria-label="Skills 选择说明"
+                      ><QuestionFilled
+                    /></el-icon>
+                  </el-tooltip>
+                  <el-tooltip
                     v-if="ai.skillIds.length"
                     placement="top"
                     :show-after="200"
@@ -1140,7 +1150,7 @@ watch(
                   collapse-tags
                   collapse-tags-tooltip
                   :disabled="ai.busy"
-                  placeholder="自动匹配"
+                  placeholder="默认全部，可取消"
                   aria-label="指定 Skills"
                 >
                   <el-option
@@ -1816,7 +1826,8 @@ watch(
   }
 }
 
-.skill-info {
+.skill-info,
+.skill-help {
   color: var(--el-color-info);
   cursor: help;
 

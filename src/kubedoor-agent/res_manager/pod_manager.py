@@ -81,6 +81,13 @@ async def _list_pod_metrics(namespaces: List[str] | None, custom_api) -> Dict[st
     return metrics_map
 
 
+async def _pod_metrics(namespaces: List[str] | None, custom_api, simple: bool) -> Dict[str, Dict[str, float]]:
+    """simple 列表不查 metrics-server,直接给空指标"""
+    if simple:
+        return {}
+    return await _list_pod_metrics(namespaces, custom_api)
+
+
 def _terminated_info(terminated: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "terminated": {
@@ -139,6 +146,14 @@ def _extract_container_statuses(pod: Dict[str, Any]) -> List[Dict[str, Any]]:
     return statuses
 
 
+def _total_restart_count(status: Dict[str, Any] | None) -> int:
+    """所有容器(含 Init 容器)的重启次数之和;Pod 刚建出来时 status 可能还没有"""
+    if not status:
+        return 0
+    all_statuses = (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or [])
+    return sum(int(cs.get("restartCount") or 0) for cs in all_statuses)
+
+
 def _get_controlled_by(pod: Dict[str, Any]) -> str:
     """获取Pod的上级控制器（Controlled By）。"""
     owners = (pod.get("metadata") or {}).get("ownerReferences") or []
@@ -147,8 +162,14 @@ def _get_controlled_by(pod: Dict[str, Any]) -> str:
     return ""
 
 
-def _render_pod_list(all_pods: List[Dict[str, Any]], metrics_map: Dict[str, Dict[str, float]], node_name: str | None) -> str:
-    """原始 JSON 的 Pod 列表 → 接口响应(JSON 文本)。纯 CPU 计算,调用方放到线程里执行"""
+def _render_pod_list(
+    all_pods: List[Dict[str, Any]], metrics_map: Dict[str, Dict[str, float]], node_name: str | None, simple: bool = False
+) -> str:
+    """原始 JSON 的 Pod 列表 → 接口响应(JSON 文本)。纯 CPU 计算,调用方放到线程里执行。
+
+    simple=True(simple=true 的轻量列表)每行只给 namespace/name/status/node_name/restart_count/controlled_by,
+    不整理容器状态、不看 metrics
+    """
     result = []
     for pod in all_pods:
         meta = pod.get("metadata") or {}
@@ -160,15 +181,8 @@ def _render_pod_list(all_pods: List[Dict[str, Any]], metrics_map: Dict[str, Dict
 
         name = meta.get("name")
         ns = meta.get("namespace") or ""
-
-        container_statuses = _extract_container_statuses(pod)
-        restart_count = sum(cs.get("restart_count", 0) for cs in container_statuses)
+        restart_count = _total_restart_count(status)
         controlled_by = _get_controlled_by(pod)
-
-        # 资源使用
-        metrics = metrics_map.get(f"{ns}/{name}", {"cpu_m": 0.0, "memory_mb": 0.0})
-        cpu_cores = round(float(metrics.get("cpu_m", 0.0)) / 1000.0, 3)
-        memory_mb = int(round(float(metrics.get("memory_mb", 0.0))))
 
         # 如果 Pod 状态为 Failed，获取 reason 和 message
         phase = status.get("phase") if status is not None else "Unknown"
@@ -178,6 +192,25 @@ def _render_pod_list(all_pods: List[Dict[str, Any]], metrics_map: Dict[str, Dict
             status_reason = "Failed"
             phase = status.get("reason") or "Failed"
             status_message = status.get("message") or ""
+
+        if simple:
+            result.append(
+                {
+                    "namespace": ns,
+                    "name": name,
+                    "status": phase,
+                    "node_name": spec.get("nodeName") if spec is not None else "",
+                    "restart_count": restart_count,
+                    "controlled_by": controlled_by,
+                }
+            )
+            continue
+
+        container_statuses = _extract_container_statuses(pod)
+        # 资源使用
+        metrics = metrics_map.get(f"{ns}/{name}", {"cpu_m": 0.0, "memory_mb": 0.0})
+        cpu_cores = round(float(metrics.get("cpu_m", 0.0)) / 1000.0, 3)
+        memory_mb = int(round(float(metrics.get("memory_mb", 0.0))))
 
         result.append(
             {
@@ -203,9 +236,9 @@ async def get_pod_list(core_v1, custom_api, request):
     """
     GET接口：查询指定命名空间的Pod列表
     参数：
-    - env: 集群名称（可选）
     - namespaces: 命名空间列表，逗号分隔（可选，支持多选）
     - node_name: 节点名称（可选，用于过滤指定节点上的Pod）
+    - simple: 为 true 时不查 metrics，每行只返回 namespace/name/status/node_name/restart_count/controlled_by
     返回字段：name, namespace, containers(各容器状态), restart_count(总重启次数),
             controlled_by, pod_ip, pod_ips, host_ip, creation_timestamp, node_name, status, current_cpu_cores, current_memory_mb
 
@@ -214,14 +247,15 @@ async def get_pod_list(core_v1, custom_api, request):
     try:
         namespaces_str = request.query.get("namespaces", "")
         node_name = request.query.get("node_name")
+        simple = request.query.get("simple", "").strip().lower() in ("1", "true", "yes", "on")
 
         # 解析命名空间列表
         namespaces: List[str] | None = None
         if namespaces_str:
             namespaces = [ns.strip() for ns in namespaces_str.split(",") if ns.strip()]
 
-        # 若未传入 custom_api，则在此初始化一个
-        if not custom_api:
+        # 若未传入 custom_api，则在此初始化一个（simple 模式不查 metrics，用不到）
+        if not custom_api and not simple:
             custom_api = client.CustomObjectsApi()
 
         # 按节点过滤交给 apiserver,不把全集群 Pod 拉回来再筛
@@ -232,7 +266,7 @@ async def get_pod_list(core_v1, custom_api, request):
             # 单个命名空间，并行获取Pod和metrics
             all_pods, metrics_map = await asyncio.gather(
                 list_all_raw(core_v1.list_namespaced_pod, namespace=namespaces[0], field_selector=field_selector),
-                _list_pod_metrics(namespaces, custom_api)
+                _pod_metrics(namespaces, custom_api, simple)
             )
         elif namespaces and len(namespaces) > 1:
             # 多个命名空间，并行查询所有命名空间的Pod和metrics
@@ -241,7 +275,7 @@ async def get_pod_list(core_v1, custom_api, request):
             ]
             results = await asyncio.gather(
                 asyncio.gather(*pod_tasks, return_exceptions=True),
-                _list_pod_metrics(namespaces, custom_api)
+                _pod_metrics(namespaces, custom_api, simple)
             )
             pod_results, metrics_map = results
             all_pods = []
@@ -253,10 +287,10 @@ async def get_pod_list(core_v1, custom_api, request):
             # 全部命名空间
             all_pods, metrics_map = await asyncio.gather(
                 list_all_raw(core_v1.list_pod_for_all_namespaces, field_selector=field_selector),
-                _list_pod_metrics(None, custom_api)
+                _pod_metrics(None, custom_api, simple)
             )
 
-        body = await asyncio.to_thread(_render_pod_list, all_pods, metrics_map, node_name)
+        body = await asyncio.to_thread(_render_pod_list, all_pods, metrics_map, node_name, simple)
         return web.Response(text=body, content_type="application/json")
 
     except ApiException as e:

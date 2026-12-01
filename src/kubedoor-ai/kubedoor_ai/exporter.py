@@ -806,7 +806,7 @@ def build_session_markdown(
         f"- namespace：{_display(namespace)}",
         f"- deployment：{_display(deployment)}",
         f"- pod：{_display(pod)}",
-        f"- 启用的 Skills：{', '.join(f'/skills/{item}/SKILL.md' for item in skill_ids) if skill_ids else '无'}",
+        f"- 启用的 Skills：{', '.join(f'/skills/{item}/SKILL.md' for item in skill_ids) if skill_ids else '无（仅内置 kubedoor-visual）'}",
         f"- 提示词版本：{_display(prompt_hash)}",
         f"- 模型：{_display(model)}",
         f"- token 用量：{_usage_text(usage)}",

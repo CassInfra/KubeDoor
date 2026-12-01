@@ -25,7 +25,7 @@ from .prompting import build_prompt_snapshot
 from .public_share import (
     CONFIG_AAD, CloudflareShare, PublicShareConfig, build_public_snapshot, public_share_url, render_public_share,
 )
-from .runtime import Runtime, SKILLS, make_model
+from .runtime import Runtime, SKILLS, effective_skill_ids, make_model
 from .storage import Store, pg_dsn
 
 
@@ -176,6 +176,17 @@ def search_snippet(content, text, radius=40):
         return flat[:radius * 2] + ("…" if len(flat) > radius * 2 else "")
     start, end = max(0, index - radius), min(len(flat), index + len(text) + radius)
     return ("…" if start else "") + flat[start:end] + ("…" if end < len(flat) else "")
+
+
+def with_effective_skills(run: dict) -> dict:
+    """补上 run["_effective_skill_ids"]（内置 visual + 选中的）。
+
+    new_run 写入；批准恢复、幂等返回等从库里读回的 run 没有这个字段，按 skill_ids 重新补一次，
+    和提问那一轮 system prompt 里的 Skills 列表一致。
+    """
+    if not run.get("_effective_skill_ids"):
+        run["_effective_skill_ids"] = effective_skill_ids(run.get("skill_ids"))
+    return run
 
 
 class Service:
@@ -392,27 +403,33 @@ class Service:
             await self.store.session(session_id, identity, channel=channel)
         scope = normalize_scope(scope)
         cluster = await self.ensure_env(identity, scope["env"])
-        skills = skill_ids or []
-        if not isinstance(skills, list) or any(s not in set(self.available_skill_ids()) for s in skills):
-            raise AIError("包含未知或未启用的 Skill")
+        # 省略 / None：默认全选当前可用的 Skill（腾讯云未开启时不在里面）；[]：一个都不选，只剩内置 visual；
+        # 非空：每一项都必须可用
+        available = self.available_skill_ids()
+        if skill_ids is None:
+            selected = list(available)
+        else:
+            if not isinstance(skill_ids, list) or any(s not in set(available) for s in skill_ids):
+                raise AIError("包含未知或未启用的 Skill")
+            selected = list(skill_ids)
         if key:
             existing = await self.store.one("SELECT * FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND idempotency_key=$2", session_id, key)
             if existing:
-                return existing, False
+                return with_effective_skills(existing), False
         # Capture only explicitly selected memories before registering a run.
         # Their contents belong to the user message/checkpoint, not a global
         # system prompt or a separate run-level memory snapshot.
         memories = await self.memory_library.resolve([] if memory_ids is None else memory_ids)
         # 用户在「MCP 管理」里启用的外部 MCP，只在网页提问里用；读的是缓存，过期的在后台刷新，不拖慢提问
         servers = await self.gateway.mcp.catalogue(identity) if origin == "chat" and channel == "web" else None
-        prompt_hash, prompt_snapshot = build_prompt_snapshot(skills, channel)
+        prompt_hash, prompt_snapshot = build_prompt_snapshot(selected, channel)
         try:
-            run = await self.store.one("INSERT INTO kubedoor_ai_runs(id,session_id,username,permission,status,scope,origin,skill_ids,idempotency_key,rewindable,prompt_hash) VALUES($1::uuid,$2::uuid,$3,$4,'running',$5,$6,$7,$8,true,$9) RETURNING *", str(uuid.uuid4()), session_id, identity.username, identity.permission_for(scope["env"]), scope, origin, skills, key, prompt_hash)
+            run = await self.store.one("INSERT INTO kubedoor_ai_runs(id,session_id,username,permission,status,scope,origin,skill_ids,idempotency_key,rewindable,prompt_hash) VALUES($1::uuid,$2::uuid,$3,$4,'running',$5,$6,$7,$8,true,$9) RETURNING *", str(uuid.uuid4()), session_id, identity.username, identity.permission_for(scope["env"]), scope, origin, selected, key, prompt_hash)
         except asyncpg.UniqueViolationError:
             if key:
                 existing = await self.store.one("SELECT * FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND idempotency_key=$2", session_id, key)
                 if existing:
-                    return existing, False
+                    return with_effective_skills(existing), False
             raise AIError("该会话有正在运行或等待批准的任务", 409, "run_active") from None
         try:
             await self.store.execute(
@@ -428,7 +445,8 @@ class Service:
             run["_memories"] = memories
         if servers is not None:
             run["_mcp"] = servers
-        return run, True
+        # 本轮模型能看到的 Skill：内置 visual + 选中的；SkillFilterMiddleware 和 build_turn_context 都读它
+        return with_effective_skills(run), True
 
     async def search_sessions(self, identity, text, all=False):
         """按标题和消息内容搜索网页会话，附上最近一条命中消息的片段；all=True 时管理员搜全部（含已删除）"""
@@ -1050,6 +1068,8 @@ class Service:
             if rid in self.runtime.tasks:
                 raise AIError("任务正在恢复，请稍后重试", 409, "run_active")
             run["capabilities"] = self.capabilities(await self.ensure_env(identity, run["scope"]["env"]))
+            # 从库里读回的 run 没有 _effective_skill_ids：按 skill_ids 补上，恢复的这一轮和提问时看到同一份 Skills
+            with_effective_skills(run)
             self.runtime.start(run, identity, provider, resume={action["interrupt_id"]: {"decision": decision, "action_id": action_id}})
         return {"run_id": rid, "status": "running"}
 

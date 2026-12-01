@@ -8,10 +8,12 @@ name、arguments、result、status、source、error。lint_session 只读这些�
 规则（严重度）：
 
 - duplicate_call（P1）：同一 operation + 规范化参数出现多次
+- duplicate_pod_logs（P2）：同一 namespace+pod 的 logs 调用了多次（参数不同也算）
+- log_sources_first（P1）：log_sources 是第一个工具调用，随后 5 个调用内才去解析入口 / 路由 / Pod
 - subset_query（P1）：ingresses {} 之后又按 namespace 查；pod_list {} 之后又按 namespace/namespaces 查
 - full_scan（P1）：pod_list 无 namespace/namespaces/node_name；kubectl get -A 查
   pods/svc/services/virtualservice(s)/deployments；kubectl/istioctl -o yaml/json 且 -A
-- huge_output（P2）：单个结果 JSON 序列化后超过 100KB
+- huge_output：单个结果 JSON 序列化后超过 1MB 为 P1，100KB–1MB 为 P2
 - empty_result（P2）：result.data == [] 或 count/total == 0
 - zero_then_retry（P2）：空结果后同一 operation 换参数再调用
 - wrong_service_name（P1）：trace_search 的 service 不在 trace_services 返回的服务名里
@@ -26,7 +28,11 @@ from __future__ import annotations
 import json
 
 HUGE_OUTPUT_CHARS = 100 * 1024
+CRITICAL_OUTPUT_CHARS = 1024 * 1024
 LONG_SESSION_CALLS = 30
+LOG_SOURCES_WINDOW = 5  # log_sources 之后再看几个调用
+ENTRY_RESOLUTION_CALLS = frozenset({"ingresses", "istio_routes", "service_endpoints", "pods", "logs"})
+KUBECTL_ENTRY_RESOURCES = ("virtualservice", "ingress", "pods")
 FULL_SCAN_RESOURCES = frozenset({
     "pods", "pod", "po", "svc", "services", "service",
     "virtualservice", "virtualservices", "vs", "deployments", "deployment", "deploy",
@@ -38,7 +44,8 @@ def lint_session(messages: list[dict]) -> list[dict]:
     calls = _collect_calls(messages)
     findings = []
     for rule in (
-        _duplicate_calls, _subset_queries, _full_scans, _huge_outputs, _empty_results,
+        _duplicate_calls, _log_sources_first, _duplicate_pod_logs,
+        _subset_queries, _full_scans, _huge_outputs, _empty_results,
         _zero_then_retries, _wrong_service_names, _missing_fallbacks,
         _long_sessions, _repeated_tool_errors,
     ):
@@ -217,6 +224,53 @@ def _duplicate_calls(calls):
     return findings
 
 
+def _resolves_entry(call):
+    """入口 / 路由 / Pod 解析类调用：结构化工具，或 kubectl 查 virtualservice/ingress/pods"""
+    if call["name"] in ENTRY_RESOLUTION_CALLS:
+        return True
+    if call["name"] != "kubectl":
+        return False
+    return any(kind in token.lower() for token in _argv(call) for kind in KUBECTL_ENTRY_RESOURCES)
+
+
+def _log_sources_first(calls):
+    """先查了历史日志源，随后才解析域名对应的 Service/Pod：应该反过来"""
+    if not calls or calls[0]["name"] != "log_sources":
+        return []
+    first = calls[0]
+    later = next((call for call in calls[1:LOG_SOURCES_WINDOW + 1] if _resolves_entry(call)), None)
+    if later is None:
+        return []
+    return [_finding(
+        "log_sources_first", "P1",
+        f"log_sources 是第一个工具调用，随后又用 {later['name']} 解析入口/路由/Pod，顺序反了",
+        [_evidence(first), _evidence(later)],
+        "先解析域名到 Service/Pod，再查历史日志",
+    )]
+
+
+def _duplicate_pod_logs(calls):
+    groups = {}
+    for call in calls:
+        if call["name"] != "logs":
+            continue
+        namespace, pod = call["arguments"].get("namespace"), call["arguments"].get("pod")
+        if not namespace or not pod:
+            continue
+        groups.setdefault((str(namespace), str(pod)), []).append(call)
+    findings = []
+    for (namespace, pod), group in groups.items():
+        if len(group) < 2:
+            continue
+        findings.append(_finding(
+            "duplicate_pod_logs", "P2",
+            f"logs 对 {namespace}/{pod} 调用了 {len(group)} 次（参数不同也算重复）",
+            [_evidence(call) for call in group],
+            "复用第一次结果或缩小条件",
+        ))
+    return findings
+
+
 def _subset_queries(calls):
     findings = []
     unscoped = None
@@ -273,13 +327,18 @@ def _full_scans(calls):
 def _huge_outputs(calls):
     findings = []
     for call in calls:
-        if call["size"] > HUGE_OUTPUT_CHARS:
-            findings.append(_finding(
-                "huge_output", "P2",
-                f"单个工具结果 {call['size']} 字符，超过 {HUGE_OUTPUT_CHARS} 字符",
-                [_evidence(call)],
-                "加过滤条件或分页，避免把全量结果塞进上下文",
-            ))
+        if call["size"] > CRITICAL_OUTPUT_CHARS:      # 超过 1MB：几乎肯定把全量结果拉进来了
+            severity, limit = "P1", CRITICAL_OUTPUT_CHARS
+        elif call["size"] > HUGE_OUTPUT_CHARS:
+            severity, limit = "P2", HUGE_OUTPUT_CHARS
+        else:
+            continue
+        findings.append(_finding(
+            "huge_output", severity,
+            f"单个工具结果 {call['size']} 字符，超过 {limit} 字符",
+            [_evidence(call)],
+            "加过滤条件或分页，避免把全量结果塞进上下文",
+        ))
     return findings
 
 

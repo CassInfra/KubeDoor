@@ -1,15 +1,20 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain.agents.middleware import AgentMiddleware, ModelRequest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
-from kubedoor_ai.domain import CredentialCipher, Identity, Provider
+from kubedoor_ai.domain import AIError, CredentialCipher, Identity, Provider
 from kubedoor_ai.gateway import Gateway, RunContext
-from kubedoor_ai.runtime import Runtime, SecretStreamRedactor, SecretRedactionMiddleware, make_model
+from kubedoor_ai.runtime import (MAX_MODEL_CALLS, MODEL_CALL_NOTICE, MODEL_CALL_WARN, Runtime, SecretStreamRedactor,
+                                 SecretRedactionMiddleware, UsageMiddleware, make_model)
 from fakes import FakeStore, ScriptedModel, stub_control
 
 
@@ -228,3 +233,116 @@ async def test_reused_tool_id_does_not_revive_cancelled_later_turn():
     snapshot = await runtime.graph(third, provider).aget_state({"configurable": {"thread_id": "session-1"}})
     assert "previous_run_interrupted" in str(snapshot.values["messages"])
     await runtime.gateway.close()
+
+
+# ---------------------------------------------------------------- 模型调用预算 / 步数预算
+
+def test_usage_middleware_ends_the_turn_past_the_model_call_budget():
+    runtime, ctx, provider = setup([])
+    middleware = UsageMiddleware(ctx)
+    response = SimpleNamespace(result=[AIMessage(content="再来一次")])
+    ctx.usage["model_calls"] = MAX_MODEL_CALLS - 1
+    middleware.record(response)              # 第 60 次还行
+    assert ctx.usage["model_calls"] == MAX_MODEL_CALLS
+    with pytest.raises(AIError) as caught:
+        middleware.record(response)          # 第 61 次结束本轮
+    assert caught.value.code == "model_call_limit" and caught.value.status == 429
+    assert f"超过 {MAX_MODEL_CALLS} 次" in str(caught.value) and "缩小问题范围" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_primary_agent_is_reminded_to_wrap_up_near_the_budget_and_children_are_not():
+    runtime, ctx, provider = setup([])
+    ctx.usage["model_calls"] = MODEL_CALL_WARN
+    seen = []
+
+    def handler(request):
+        seen.append(request.messages)
+        return SimpleNamespace(result=[AIMessage(content="好")])
+
+    async def async_handler(request):
+        return handler(request)
+
+    request = ModelRequest(model=None, messages=[HumanMessage(content="问题")], state={})
+    primary, child = UsageMiddleware(ctx), UsageMiddleware(ctx, primary=False)
+    primary.wrap_model_call(request, handler)
+    await child.awrap_model_call(request, async_handler)
+    assert isinstance(seen[0][0], SystemMessage) and seen[0][0].content == MODEL_CALL_NOTICE
+    assert seen[0][1:] == request.messages          # 提醒只在这次请求里，原消息不动
+    assert seen[1] == request.messages              # 子 Agent 不加提醒，但同样计入预算
+    assert ctx.usage["model_calls"] == MODEL_CALL_WARN + 2
+    ctx.usage["model_calls"] = 0
+    primary.wrap_model_call(request, handler)
+    assert seen[2] == request.messages
+
+
+class LoopingRead(BaseChatModel):
+    """每次都去读 Skill 文件、永不收尾的模型：用来把一轮的模型调用预算跑满。"""
+    calls: int = 0
+    histories: list = []
+
+    @property
+    def _llm_type(self):
+        return "looping-read"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def get_num_tokens_from_messages(self, messages, **kwargs):
+        return len(messages) * 100
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        self.histories.append(list(messages))
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[
+            {"name": "read_file", "args": {"file_path": "/skills/kubedoor-visual/SKILL.md"}, "id": f"call-{self.calls}", "type": "tool_call"}]))])
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        return self._generate(messages, stop, run_manager, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_run_ends_with_model_call_limit_after_warning_the_model():
+    store = FakeStore()
+    gateway = Gateway(store, CredentialCipher("ab" * 32), "http://master", "internal")
+    stub_control(gateway)
+    model = LoopingRead()
+    runtime = Runtime(store, gateway, InMemorySaver(), model_factory=lambda _: model)
+    provider = Provider("http://model/v1", "provider-private-key", "test-model")
+    run = {"id": "run-1", "session_id": "session-1", "scope": {"env": "cluster-a", "namespace": None, "deployment": None, "pod": None}, "skill_ids": []}
+    await runtime.run_graph(RunContext(run, Identity("operator", "rw")), provider, "查一下", None)
+    assert model.calls == MAX_MODEL_CALLS + 1 and runtime.store.statuses[-1] == "failed"
+    assert runtime.store.messages[-1]["content"] == f"本轮模型调用超过 {MAX_MODEL_CALLS} 次，请缩小问题范围"
+    assert next(event for event in runtime.store.events if event["type"] == "error")["data"]["code"] == "model_call_limit"
+    assert runtime.store.usage["run-1"]["model_calls"] == MAX_MODEL_CALLS + 1
+    noticed = [index for index, messages in enumerate(model.histories)
+               if any(isinstance(m, SystemMessage) and m.content == MODEL_CALL_NOTICE for m in messages)]
+    assert noticed == list(range(MODEL_CALL_WARN, MAX_MODEL_CALLS + 1))   # 第 49 次调用起每次都提醒
+    await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_recursion_limit_reports_the_step_budget_and_keeps_partial_findings():
+    runtime, ctx, provider = setup([])
+    runtime.store.actions["a-1"] = {"id": "a-1", "run_id": "run-1", "operation": "istio_routes", "source": "kubedoor",
+                                    "state": "completed", "arguments": {}, "preview": {}, "result": {"data": []}}
+
+    class ExplodingGraph:
+        """astream 一开始就抛 GraphRecursionError；其余接口够 run_graph 走到那里。"""
+        async def aget_state(self, config):
+            return SimpleNamespace(values={"messages": []})
+
+        async def astream(self, *args, **kwargs):
+            ctx.usage["model_calls"] = 7
+            raise GraphRecursionError("Recursion limit of 300 reached without hitting END")
+            yield
+
+    runtime.graph = lambda ctx, provider, turn_context=None: ExplodingGraph()
+    await runtime.run_graph(ctx, provider, "查一下", None)
+    assert runtime.store.statuses[-1] == "failed"
+    saved = runtime.store.messages[-1]
+    assert "步数超限" in saved["content"] and "模型调用 7 次" in saved["content"] and "工具调用 1 次" in saved["content"]
+    assert "缩小问题范围" in saved["content"] and "继续" in saved["content"]
+    assert [tool["id"] for tool in saved["tools"]] == ["a-1"]          # 已记录的工具调用作为部分发现
+    assert next(event for event in runtime.store.events if event["type"] == "error")["data"]["code"] == "step_limit_exceeded"
+    assert runtime.store.usage["run-1"]["model_calls"] == 7

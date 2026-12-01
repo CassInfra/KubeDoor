@@ -12,6 +12,7 @@ import asyncio
 from datetime import datetime, timedelta
 import gzip
 import json
+import re
 from fastapi import FastAPI, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
@@ -840,25 +841,148 @@ async def get_task_status(task_id: str):
         return {"status": "未找到"}
 
 
+# 日志接口的参数范围:lines 行数、since_seconds 时间窗口、grep 子串、limit_bytes 返回字节上限
+LOG_LINES_DEFAULT = 100
+LOG_LINES_MAX = 5000
+LOG_SINCE_SECONDS_MAX = 7 * 24 * 60 * 60  # 604800
+LOG_LIMIT_BYTES_DEFAULT = 256 * 1024
+LOG_LIMIT_BYTES_MIN = 1024
+LOG_LIMIT_BYTES_MAX = 1024 * 1024
+LOG_GREP_MAX_LENGTH = 200
+_LOG_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _check_log_params(lines: int, since_seconds: int | None, grep: str | None, limit_bytes: int):
+    """校验日志接口的查询参数,合法返回 None,否则返回给调用方看的错误信息"""
+    if not 1 <= lines <= LOG_LINES_MAX:
+        return f"lines 必须在 1 到 {LOG_LINES_MAX} 之间"
+    if since_seconds is not None and not 1 <= since_seconds <= LOG_SINCE_SECONDS_MAX:
+        return f"since_seconds 必须在 1 到 {LOG_SINCE_SECONDS_MAX} 之间"
+    if grep is not None:
+        if len(grep) > LOG_GREP_MAX_LENGTH:
+            return f"grep 最长 {LOG_GREP_MAX_LENGTH} 个字符"
+        if _LOG_CONTROL_CHARS.search(grep):
+            return "grep 不能包含控制字符"
+    if not LOG_LIMIT_BYTES_MIN <= limit_bytes <= LOG_LIMIT_BYTES_MAX:
+        return f"limit_bytes 必须在 {LOG_LIMIT_BYTES_MIN} 到 {LOG_LIMIT_BYTES_MAX} 之间"
+    return None
+
+
+def _filter_logs(logs: str, grep: str | None, limit_bytes: int):
+    """日志先按行做 grep 子串过滤,再按 limit_bytes 逐行累计,放不下的行不再返回。
+
+    返回 (日志, 是否截断, 提示);截断时提示里带省略的行数,方便调用方缩小范围或调大上限
+    """
+    lines = logs.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # 末尾的换行不算一行
+    if grep:
+        lines = [line for line in lines if grep in line]
+
+    kept: List[str] = []
+    size = 0
+    for index, line in enumerate(lines):
+        line_size = len(line.encode("utf-8")) + (1 if kept else 0)  # 行之间还有 1 个换行
+        if size + line_size > limit_bytes:
+            omitted = len(lines) - index
+            hint = (
+                f"日志超过 {limit_bytes} 字节上限，已截断，省略 {omitted} 行；"
+                f"可缩小 grep / lines 范围或调大 limit_bytes（最大 {LOG_LIMIT_BYTES_MAX}）"
+            )
+            return "\n".join(kept), True, hint
+        kept.append(line)
+        size += line_size
+    return "\n".join(kept), False, None
+
+
+async def _read_pod_logs(
+    v1,
+    ns: str,
+    pod: str,
+    *,
+    lines: int,
+    previous: bool,
+    container: str | None = None,
+    since_seconds: int | None = None,
+    grep: str | None = None,
+    limit_bytes: int = LOG_LIMIT_BYTES_DEFAULT,
+):
+    """读 Pod 当前容器(previous=False)或上一个容器(previous=True)的日志,再按 grep / limit_bytes 整理。
+
+    成功返回 {"message", "success", "truncated"}(截断时多一个 "hint");Pod 不存在返回 500,
+    previous=True 而没有上一个容器返回 404;其它 ApiException 原样抛给调用方
+    """
+    try:
+        await v1.read_namespaced_pod(name=pod, namespace=ns, _request_timeout=30)
+    except Exception:
+        error_msg = f"在命名空间 [{ns}] 中未找到pod [{pod}]"
+        logger.error(error_msg)
+        return JSONResponse(status_code=500, content={"message": error_msg})
+
+    try:
+        logs = await v1.read_namespaced_pod_log(
+            name=pod,
+            namespace=ns,
+            container=container or None,
+            tail_lines=lines,
+            previous=previous or None,
+            since_seconds=since_seconds,
+            _request_timeout=30,
+        )
+    except ApiException as e:
+        # 没有 previous 容器时 apiserver 回 400 / 404,不是服务端故障
+        if previous and (e.status in (400, 404) or "previous terminated container" in str(e).lower()):
+            error_msg = f"Pod [{pod}] 没有重启前的日志记录，可能该pod从未重启过"
+            logger.warning(error_msg)
+            return JSONResponse(status_code=404, content={"message": error_msg, "success": False})
+        raise
+
+    message, truncated, hint = _filter_logs(logs, grep, limit_bytes)
+    result = {"message": message, "success": True, "truncated": truncated}
+    if hint:
+        result["hint"] = hint
+    return result
+
+
 @app.get("/api/pod/get_logs")
-async def get_pod_logs(env: str, ns: str, pod: str, lines: int = 100):
+async def get_pod_logs(
+    env: str,
+    ns: str,
+    pod: str,
+    lines: int = LOG_LINES_DEFAULT,
+    container: str | None = None,
+    since_seconds: int | None = None,
+    grep: str | None = None,
+    previous: bool = False,
+    limit_bytes: int = LOG_LIMIT_BYTES_DEFAULT,
+):
+    """读 Pod 日志,默认最近 100 行。
+
+    container 指定容器(不传取默认容器);since_seconds 只取最近 N 秒;previous=true 取上一个容器的日志;
+    grep 按行做子串过滤;limit_bytes 按行累计截断,超出时 truncated=True 并带 hint。参数不合法返回 400
+    """
+    error = _check_log_params(lines, since_seconds, grep, limit_bytes)
+    if error:
+        return JSONResponse(status_code=400, content={"message": error, "success": False})
     try:
         async with K8sClientManager() as k8s_manager:
             v1 = k8s_manager.core_v1
-
-            # 检查pod是否存在
-            try:
-                await v1.read_namespaced_pod(name=pod, namespace=ns, _request_timeout=30)
-            except Exception as e:
-                error_msg = f"在命名空间 [{ns}] 中未找到pod [{pod}]"
-                logger.error(error_msg)
-                return JSONResponse(status_code=500, content={"message": error_msg})
-
-            # 获取pod日志
-            logs = await v1.read_namespaced_pod_log(name=pod, namespace=ns, tail_lines=lines, _request_timeout=30)
-            return {"message": logs, "success": True}
+            return await _read_pod_logs(
+                v1,
+                ns,
+                pod,
+                lines=lines,
+                previous=previous,
+                container=container,
+                since_seconds=since_seconds,
+                grep=grep,
+                limit_bytes=limit_bytes,
+            )
     except ApiException as e:
         logger.exception(f"获取Pod日志时出现异常: {e}")
+        return JSONResponse(status_code=500, content={"message": f"获取Pod日志失败: {str(e)}"})
+    except Exception as e:
+        logger.exception(f"获取Pod日志时出现未知异常: {e}")
         return JSONResponse(status_code=500, content={"message": f"获取Pod日志失败: {str(e)}"})
 
 
@@ -917,43 +1041,38 @@ async def download_pod_logs(env: str, ns: str, pod: str, container: str = None):
 
 
 @app.get("/api/pod/get_previous_logs")
-async def get_pod_previous_logs(env: str, ns: str, pod: str, lines: int = 100):
+async def get_pod_previous_logs(
+    env: str,
+    ns: str,
+    pod: str,
+    lines: int = LOG_LINES_DEFAULT,
+    container: str | None = None,
+    since_seconds: int | None = None,
+    grep: str | None = None,
+    limit_bytes: int = LOG_LIMIT_BYTES_DEFAULT,
+):
     """
-    获取pod重启前的日志（previous container logs）
+    获取pod重启前的日志（previous container logs，previous 固定为 true）
     等同于命令: kubectl logs --tail=100 pod_name --previous
+    container / since_seconds / grep / limit_bytes 的含义和 get_logs 一样；没有重启前的日志返回 404
     """
+    error = _check_log_params(lines, since_seconds, grep, limit_bytes)
+    if error:
+        return JSONResponse(status_code=400, content={"message": error, "success": False})
     try:
         async with K8sClientManager() as k8s_manager:
             v1 = k8s_manager.core_v1
-
-            # 检查pod是否存在
-            try:
-                await v1.read_namespaced_pod(name=pod, namespace=ns, _request_timeout=30)
-            except Exception as e:
-                error_msg = f"在命名空间 [{ns}] 中未找到pod [{pod}]"
-                logger.error(error_msg)
-                return JSONResponse(status_code=500, content={"message": error_msg})
-
-            # 获取pod重启前的日志
-            try:
-                logs = await v1.read_namespaced_pod_log(
-                    name=pod,
-                    namespace=ns,
-                    tail_lines=lines,
-                    previous=True,  # 关键参数：获取前一个容器的日志
-                    _request_timeout=30,
-                )
-                # send_md(f"获取pod重启前日志成功，共{lines}行", env, ns, pod)
-                return {"message": logs, "success": True}
-            except ApiException as api_e:
-                # 如果没有previous容器或者previous容器没有日志
-                if api_e.status == 400 or "previous terminated container" in str(api_e).lower():
-                    error_msg = f"Pod [{pod}] 没有重启前的日志记录，可能该pod从未重启过"
-                    logger.warning(error_msg)
-                    return JSONResponse(status_code=404, content={"message": error_msg})
-                else:
-                    raise api_e
-
+            return await _read_pod_logs(
+                v1,
+                ns,
+                pod,
+                lines=lines,
+                previous=True,
+                container=container,
+                since_seconds=since_seconds,
+                grep=grep,
+                limit_bytes=limit_bytes,
+            )
     except ApiException as e:
         logger.exception(f"获取Pod重启前日志时出现异常: {e}")
         return JSONResponse(status_code=500, content={"message": f"获取Pod重启前日志失败: {str(e)}"})

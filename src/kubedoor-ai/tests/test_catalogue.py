@@ -20,6 +20,9 @@ ENV = "cluster-a"
 YAML = "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: backup\n  namespace: ops\nspec:\n  schedule: '0 2 * * *'\n"
 CONTRACTS = [
     ("pod_list", {"namespaces": ["ops", "apps"], "node_name": "n1"}, "GET", "/api/agent/pods", {"namespaces": "ops,apps", "node_name": "n1"}, None),
+    ("logs", {"namespace": "ops", "pod": "app-1"}, "GET", "/api/pod/get_logs", {"ns": "ops", "pod": "app-1", "lines": "200", "limit_bytes": "262144"}, None),
+    ("logs", {"namespace": "ops", "pod": "app-1", "lines": 1000, "container": "istio-proxy", "since": "5m", "grep": "example.com", "previous": True, "limit_bytes": 4096}, "GET", "/api/pod/get_logs", {"ns": "ops", "pod": "app-1", "lines": "1000", "container": "istio-proxy", "since_seconds": "300", "grep": "example.com", "previous": "true", "limit_bytes": "4096"}, None),
+    ("previous_logs", {"namespace": "ops", "pod": "app-1", "lines": 50, "container": "app", "since": "30s", "grep": "error", "limit_bytes": 1024}, "GET", "/api/pod/get_previous_logs", {"ns": "ops", "pod": "app-1", "lines": "50", "container": "app", "since_seconds": "30", "grep": "error", "limit_bytes": "1024"}, None),
     ("delete_pods", {"pods": [{"namespace": "ops", "pod": "app-1", "path": "/admin"}]}, "DELETE", "/api/pod/delete_pods", {}, {"pods": [{"ns": "ops", "pod_name": "app-1"}]}),
     ("node_list", {"simple": True}, "GET", "/api/nodes/list", {"simple": "true"}, None),
     ("cordon_nodes", {"node_names": ["n1"]}, "POST", "/api/nodes/cordon", {}, {"node_names": ["n1"]}),
@@ -232,12 +235,66 @@ def test_request_defaults_and_source_arguments_are_not_mutated():
     assert build_request("alert_detail", {}, ENV)[1] == {"env": [ENV], "page": 1, "pageSize": 20}
 
 
+def test_log_schemas_declare_filters_and_limits():
+    for operation in ("logs", "previous_logs"):
+        required, arguments, description = EXTRA_SCHEMAS[operation]
+        assert required == ["namespace", "pod"]
+        assert {"lines", "container", "since", "grep", "limit_bytes"} <= set(arguments)
+        assert "默认 200" in arguments["lines"] and "最大 1000" in description
+        assert "limit_bytes" in description
+    assert "previous" in EXTRA_SCHEMAS["logs"][1]
+    assert "previous" not in EXTRA_SCHEMAS["previous_logs"][1]
+
+
+def test_log_requests_expand_filters_and_limits():
+    query, body = build_request("logs", {"namespace": "ops", "pod": "app-1", "lines": 5000, "container": "istio-proxy",
+                                       "since": "5m", "grep": "example.com", "previous": True, "limit_bytes": 1048576}, ENV)
+    assert body is None
+    assert query == {"env": ENV, "ns": "ops", "pod": "app-1", "lines": 1000, "container": "istio-proxy",
+                     "since_seconds": 300, "grep": "example.com", "previous": "true", "limit_bytes": 1048576}
+    query, body = build_request("logs", {"namespace": "ops", "pod": "app-1", "since": "2d", "previous": False}, ENV)
+    assert body is None
+    assert query == {"env": ENV, "ns": "ops", "pod": "app-1", "lines": 200, "since_seconds": 172800,
+                     "previous": "false", "limit_bytes": 262144}
+    query, body = build_request("previous_logs", {"namespace": "ops", "pod": "app-1", "lines": 50, "since": "30"}, ENV)
+    assert body is None
+    assert query == {"env": ENV, "ns": "ops", "pod": "app-1", "lines": 50, "since_seconds": 30, "limit_bytes": 262144}
+
+
+@pytest.mark.parametrize("args", [
+    {"namespace": "ops", "pod": "app-1", "since": "yesterday"},
+    {"namespace": "ops", "pod": "app-1", "since": "5x"},
+    {"namespace": "ops", "pod": "app-1", "container": "bad\nline"},
+    {"namespace": "ops", "pod": "app-1", "container": "x" * 201},
+    {"namespace": "ops", "pod": "app-1", "grep": "x" * 201},
+    {"namespace": "ops", "pod": "app-1", "lines": "10"},
+    {"namespace": "ops", "pod": "app-1", "previous": "true"},
+    {"namespace": "ops", "pod": "app-1", "limit_bytes": 1023},
+    {"namespace": "ops", "pod": "app-1", "limit_bytes": 1048577},
+])
+def test_invalid_log_arguments_are_rejected(args):
+    with pytest.raises(AIError):
+        build_request("logs", args, ENV)
+
+
+def test_pod_list_defaults_to_simple_without_a_scope():
+    assert build_request("pod_list", {}, ENV) == ({"env": ENV, "simple": "true"}, None)
+    assert build_request("pod_list", {"namespace": "ops"}, ENV) == ({"env": ENV, "namespaces": "ops"}, None)
+    assert build_request("pod_list", {"node_name": "n1"}, ENV) == ({"env": ENV, "node_name": "n1"}, None)
+    assert build_request("pod_list", {"namespaces": ["a", "b"]}, ENV) == ({"env": ENV, "namespaces": "a,b"}, None)
+    assert build_request("pod_list", {"simple": False}, ENV) == ({"env": ENV, "simple": "false"}, None)
+    assert build_request("pod_list", {"namespace": "ops", "simple": True}, ENV) == ({"env": ENV, "namespaces": "ops", "simple": "true"}, None)
+
+
 def agent_module(filename):
     # Import the actual existing handlers with mocked Kubernetes clients. These
     # dependencies are agent dependencies, so optional in the AI-only image.
     pytest.importorskip("kubernetes_asyncio")
     pytest.importorskip("aiohttp")
     path = Path(__file__).resolve().parents[2] / "kubedoor-agent" / filename
+    # The handlers import sibling agent modules (k8s_client_manager, utils, ...).
+    if str(path.parents[1]) not in sys.path:
+        sys.path.insert(0, str(path.parents[1]))
     spec = importlib.util.spec_from_file_location("contract_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

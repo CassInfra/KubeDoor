@@ -20,7 +20,7 @@ description: 通过 KubeDoor 排查和操作 Kubernetes：资源与 JVM、日志
 2. **只判断一次入口类型**，不要 Ingress 和 Istio 各查一遍：`namespaces` 里有 `istio-system`，或存在 `virtualservices.networking.istio.io` CRD，就按 Istio 处理；否则查一次 `ingresses {}`（全集群）。
 3. **Istio 集群**：先用 `istio_routes`（可按 `host` / `namespace` / `name` 过滤）拿路由摘要：gateways、hosts、每条规则的 match 和 destination，服务端已过滤，不用拉全量。需要完整对象或 agent 版本旧时才退回 `kubectl get virtualservice -A -o wide` 定位，再取单个 `kubectl get virtualservice <name> -n <ns> -o yaml`。**不要用 `-o yaml` / `-o json` 拉全集群**。要看网关实际生效的路由用 `istioctl proxy-config routes <网关 Pod> -n istio-system -o json`（先用 `kubectl get pods -n istio-system` 找名字含 `ingressgateway` 的 Pod）；`istioctl` 没有 `get virtualservice`，规则定义只能读 CRD。
 4. **Ingress 集群**：`ingresses {}` 已覆盖全集群，空就是没有，不要再按 namespace 重复查；用户明确问 Ingress 时才用 `ingress_rules`。
-5. **域名对不上时**：VirtualService 的 hosts 可能只是内部域名，用户访问的域名在 ELB / 另一层网关被转发或改写。以链路里的 `host`、`peer` 和网关实际路由为准，不要因为 hosts 不匹配就否定这条链路。
+5. **域名对不上时**：VirtualService 的 hosts 可能只是内部域名，用户访问的公网域名在外部 nginx / CLB / ELB 被转发或改写。按架构说明先查集群内的内部域名路由（`istio_routes` / `ingresses` 按 host 过滤），以链路里的 `host`、`peer` 和网关实际路由为准；公网 DNS 解析出的 IP 和 ingressgateway IP 不一致是正常的，不要据此判断域名不在这个集群，也不要因为 hosts 不匹配就否定这条链路。只有架构说明明确写了域名不属于当前集群，才告诉用户去别的集群查。
 
 排查 DNS / 端口连通性用 `net_resolve` / `net_tcp`（从 agent Pod 发起，结构化结果），不要用 `diagnostic` 的 dig / nc：`nc` 退出码 1 会被网关当成 `outcome_unknown`。
 

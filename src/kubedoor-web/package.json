@@ -17,7 +17,7 @@
     "test:setup": "node --test tests/setup.test.cjs",
     "test:general-settings": "node --test tests/general-settings.test.cjs",
     "test:event-alert-rules": "node --test tests/event-alert-rules.test.cjs",
-    "test:ai": "node --test tests/ai.test.cjs tests/ai-approval.test.cjs tests/ai-sessions.test.cjs tests/ai-session-delete.test.cjs tests/ai-scope.test.cjs tests/ai-memory.test.cjs tests/ai-mcp.test.cjs tests/ai-model-share.test.cjs tests/ai-session-export.test.cjs tests/ai-quality.test.cjs",
+    "test:ai": "node --test tests/ai.test.cjs tests/ai-approval.test.cjs tests/ai-sessions.test.cjs tests/ai-session-delete.test.cjs tests/ai-scope.test.cjs tests/ai-memory.test.cjs tests/ai-mcp.test.cjs tests/ai-model-share.test.cjs tests/ai-session-export.test.cjs tests/ai-quality.test.cjs tests/ai-skills.test.cjs",
     "test:ai-markdown": "node --test tests/ai-markdown.test.cjs",
     "test:ai-sessions": "node --test tests/ai-sessions.test.cjs",
     "svgo": "svgo -f . -r",

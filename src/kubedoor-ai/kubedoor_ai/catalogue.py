@@ -19,6 +19,8 @@ from .domain import AIError, BEIJING_TZ
 
 EXTRA_CATALOG = {
     "pod_list": ("GET", "/api/agent/pods", "live", True),
+    "logs": ("GET", "/api/pod/get_logs", "live", True),
+    "previous_logs": ("GET", "/api/pod/get_previous_logs", "live", True),
     "delete_pods": ("DELETE", "/api/pod/delete_pods", "live", False),
     "node_list": ("GET", "/api/nodes/list", "live", True),
     "cordon_nodes": ("POST", "/api/nodes/cordon", "live", False),
@@ -179,7 +181,26 @@ _LOG_FILTER = {
 _LOG_SAME_FILTER = dict.fromkeys(_LOG_FILTER, "同 log_search")
 _LOG_SAME_FILTER["source"] = _LOG_SOURCE["source"]
 EXTRA_SCHEMAS = {
-    "pod_list": ([], {**_NS, "namespaces": "string[]；多个命名空间；空数组表示全部，优先于 namespace", "node_name": "string；筛选节点"}, "集群 Pod 列表与容器状态、CPU/内存，支持多个命名空间和指定节点；无需自己拼 K8S API"),
+    "pod_list": ([], {**_NS, "namespaces": "string[]；多个命名空间；空数组表示全部，优先于 namespace", "node_name": "string；筛选节点",
+                       "simple": "boolean；true 只返回摘要；不指定 namespace/namespaces/node_name 时默认 true"},
+               "集群 Pod 列表与容器状态、CPU/内存，支持多个命名空间和指定节点；不指定 namespace/namespaces/node_name 时默认 simple=true 只返回摘要；详细 Pod 用 pods"),
+    "logs": (["namespace", "pod"],
+             {**_NS, "pod": "string；Pod 名称",
+              "lines": "integer 1..1000；最近多少行，默认 200，最大 1000",
+              "container": "string；容器名；多容器 Pod 建议指定，例如 istio-proxy",
+              "since": "string；只看最近多久，例如 30s、5m、1h、2d，或纯数字秒",
+              "grep": "string；只保留包含该子串的行（服务端过滤）",
+              "previous": "boolean；true 查看上一次（重启前）的日志，默认 false",
+              "limit_bytes": "integer 1024..1048576；返回内容字节上限，默认 262144"},
+             "容器标准输出（最近 N 行，默认 200，最大 1000）；支持 container/since/grep/previous；结果超过 limit_bytes 会截断并提示；入口网关日志建议 container=istio-proxy、since=5m、grep=域名；查历史日志用 log_sources/log_search"),
+    "previous_logs": (["namespace", "pod"],
+                      {**_NS, "pod": "string；Pod 名称",
+                       "lines": "integer 1..1000；最近多少行，默认 200，最大 1000",
+                       "container": "string；容器名；多容器 Pod 建议指定",
+                       "since": "string；只看最近多久，例如 30s、5m、1h、2d，或纯数字秒",
+                       "grep": "string；只保留包含该子串的行（服务端过滤）",
+                       "limit_bytes": "integer 1024..1048576；返回内容字节上限，默认 262144"},
+                      "容器上一次运行（重启 / 崩溃前）的标准输出（最近 N 行，默认 200，最大 1000）；支持 container/since/grep；结果超过 limit_bytes 会截断并提示；查更早的历史日志用 log_sources/log_search"),
     "delete_pods": (["pods"], {"pods": "非空 object[]；每项 {namespace:string,pod:string}，批量删除目标 Pod"}, "批量删除指定 Pod；控制器可能创建替代 Pod"),
     "node_list": ([], {"simple": "boolean；true 只返回节点名称；默认 false 返回系统、资源、磁盘、Pod 数量及调度状态"}, "现有节点管理页面的详细节点列表"),
     "cordon_nodes": (["node_names"], {"node_names": "非空 string[]；节点名称"}, "批量禁止节点接受新调度（cordon），不会驱逐现有 Pod"),
@@ -309,6 +330,10 @@ _TRACE_STATS_CONTAINS = ("operation", "path", "query", "host", "k8s_pod")
 # 写进 contains 会被当成属性名、什么都匹配不到的键：服务、命名空间、Deployment、Pod 用精确匹配的参数
 _TRACE_CONTAINS_MISUSE = ("service", "namespace", "k8s_namespace", "deployment", "k8s_deployment", "pod")
 _LOOKBACK = re.compile(r"([0-9]{1,7})([smhd])")
+_SINCE = re.compile(r"([0-9]{1,7})([smhd])")
+_LOG_TEXT_LIMIT = 200
+_LOG_LINE_MAX = 1000
+_LOG_LIMIT_BYTES = (1024, 1048576)
 _LOOKBACK_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _GO_DURATION = re.compile(r"(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:ns|us|µs|μs|ms|s|m|h))+")
 _GO_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
@@ -329,6 +354,39 @@ def _resource_type(operation, value):
     if operation == "resource_delete" and value == "persistentvolumeclaim":
         value = "pvc"
     return value
+
+
+def _since_seconds(value, field="since") -> int:
+    """30s/5m/1h/2d 或纯数字秒；非法值直接拒绝"""
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[0-9]{1,7}", text):
+            return int(text)
+        match = _SINCE.fullmatch(text)
+        if match:
+            return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    raise AIError(f"{field} 必须为 30s/5m/1h/2d 或纯数字秒")
+
+
+def _validate_log_tail(operation: str, args: dict) -> None:
+    """logs / previous_logs 的参数：行数、容器、时间窗口、过滤和字节上限。"""
+    _string(args.get("namespace"), "namespace")
+    _string(args.get("pod"), "pod")
+    for field in ("container", "grep"):
+        if field in args and args[field] is not None:
+            value = args[field]
+            if not isinstance(value, str) or not value or len(value) > _LOG_TEXT_LIMIT or not _control_free(value):
+                raise AIError(f"{field} 必须为 1..{_LOG_TEXT_LIMIT} 个字符的字符串，不能有换行等控制字符")
+    if args.get("since") is not None:
+        _since_seconds(args["since"])
+    # 行数在 build_request 里按 1..1000 截断；这里只拦住非整数，模型沿用过时的 5000 也能用
+    if args.get("lines") is not None and type(args["lines"]) is not int:
+        raise AIError("lines 必须为整数")
+    if operation == "logs" and args.get("previous") is not None and type(args["previous"]) is not bool:
+        raise AIError("previous 必须为 boolean")
+    low, high = _LOG_LIMIT_BYTES
+    if args.get("limit_bytes") is not None and (type(args["limit_bytes"]) is not int or not low <= args["limit_bytes"] <= high):
+        raise AIError(f"limit_bytes 必须为 {low}..{high} 的整数")
 
 
 def _control_free(value: str) -> bool:
@@ -719,6 +777,9 @@ def validate_arguments(operation: str, args: dict) -> None:
     for field in required:
         if field not in args or args[field] is None:
             raise AIError(f"{operation} 需要 {field}")
+    if operation in ("logs", "previous_logs"):
+        _validate_log_tail(operation, args)
+        return
     if operation in TRACE_OPERATIONS:
         _validate_trace(operation, args)
         return
@@ -848,10 +909,27 @@ def build_request(operation: str, args: dict, env: str) -> tuple[dict, dict | No
     values = {key: copy.deepcopy(args[key]) for key in allowed if key in args}
     if operation == "pod_list":
         namespaces = values.get("namespaces", [values["namespace"]] if values.get("namespace") else [])
+        scoped = bool(values.get("namespace")) or bool(namespaces) or bool(values.get("node_name"))
         if namespaces:
             query["namespaces"] = ",".join(namespaces)
         if values.get("node_name"):
             query["node_name"] = values["node_name"]
+        if "simple" in values:
+            query["simple"] = "true" if values["simple"] else "false"
+        elif not scoped:
+            query["simple"] = "true"
+    elif operation in ("logs", "previous_logs"):
+        query.update({"ns": values["namespace"], "pod": values["pod"],
+                       "lines": min(_LOG_LINE_MAX, max(1, int(values.get("lines", 200))))})
+        if values.get("container"):
+            query["container"] = values["container"]
+        if values.get("since"):
+            query["since_seconds"] = _since_seconds(values["since"])
+        if values.get("grep"):
+            query["grep"] = values["grep"]
+        if operation == "logs" and "previous" in values:
+            query["previous"] = "true" if values["previous"] else "false"
+        query["limit_bytes"] = values.get("limit_bytes", 262144)
     elif operation == "node_list":
         if "simple" in values:
             query["simple"] = "true" if values["simple"] else "false"
