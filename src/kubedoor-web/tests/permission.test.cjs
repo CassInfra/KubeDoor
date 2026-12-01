@@ -412,3 +412,126 @@ test("选项和标签覆盖新角色、新集群权限", () => {
     assert.ok(perm.PERM_TAG[value], value);
   }
 });
+
+test("权限汇总:全部集群权限相同显示「全部（N个）」", () => {
+  const summary = perm.summarizeClusterPermissions({
+    prod: "read",
+    staging: "read",
+    test: "read"
+  });
+  assert.equal(summary.hiddenCount, 0);
+  assert.deepEqual(summary.rows, [
+    {
+      label: "全部（3个）",
+      permission: "read",
+      envs: ["prod", "staging", "test"],
+      aggregated: true
+    }
+  ]);
+});
+
+test("权限汇总:最多的权限合并成「其它（N个）」,其余集群逐个列出", () => {
+  const summary = perm.summarizeClusterPermissions({
+    "prod-a": "read",
+    "prod-b": "read",
+    "prod-c": "read",
+    "staging-a": "rw",
+    "staging-b": "admin"
+  });
+  assert.equal(summary.hiddenCount, 0);
+  assert.deepEqual(summary.rows, [
+    {
+      label: "staging-b",
+      permission: "admin",
+      envs: ["staging-b"],
+      aggregated: false
+    },
+    {
+      label: "staging-a",
+      permission: "rw",
+      envs: ["staging-a"],
+      aggregated: false
+    },
+    {
+      label: "其它（3个）",
+      permission: "read",
+      envs: ["prod-a", "prod-b", "prod-c"],
+      aggregated: true
+    }
+  ]);
+});
+
+test("权限汇总:数量并列时按管理员 → 读写 → 只读取先出现的一种", () => {
+  const summary = perm.summarizeClusterPermissions({
+    a: "read",
+    b: "read",
+    c: "rw",
+    d: "rw"
+  });
+  assert.deepEqual(
+    summary.rows.map(row => [row.label, row.permission]),
+    [
+      ["a", "read"],
+      ["b", "read"],
+      ["其它（2个）", "rw"]
+    ]
+  );
+});
+
+test("权限汇总:「无」权限的集群不列出,只统计数量", () => {
+  const summary = perm.summarizeClusterPermissions({
+    a: "read",
+    b: "read",
+    hidden1: "none",
+    hidden2: "none"
+  });
+  assert.equal(summary.hiddenCount, 2);
+  assert.deepEqual(summary.rows, [
+    {
+      label: "全部（2个）",
+      permission: "read",
+      envs: ["a", "b"],
+      aggregated: true
+    }
+  ]);
+});
+
+test("权限汇总:空值、全部不可见、未知权限", () => {
+  assert.deepEqual(perm.summarizeClusterPermissions({}), {
+    rows: [],
+    hiddenCount: 0
+  });
+  assert.deepEqual(perm.summarizeClusterPermissions(null), {
+    rows: [],
+    hiddenCount: 0
+  });
+  assert.deepEqual(perm.summarizeClusterPermissions(undefined), {
+    rows: [],
+    hiddenCount: 0
+  });
+  assert.deepEqual(perm.summarizeClusterPermissions({ a: "none" }), {
+    rows: [],
+    hiddenCount: 1
+  });
+  assert.deepEqual(perm.summarizeClusterPermissions({ a: "weird" }), {
+    rows: [],
+    hiddenCount: 1
+  });
+});
+
+test("权限汇总:每种权限都只有一个集群时不合并,全部逐个列出", () => {
+  const summary = perm.summarizeClusterPermissions({
+    "prod-a": "read",
+    "prod-b": "rw",
+    "prod-c": "admin"
+  });
+  assert.deepEqual(
+    summary.rows.map(row => [row.label, row.permission, row.aggregated]),
+    [
+      ["prod-c", "admin", false],
+      ["prod-b", "rw", false],
+      ["prod-a", "read", false]
+    ]
+  );
+  assert.equal(summary.hiddenCount, 0);
+});

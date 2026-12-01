@@ -84,6 +84,91 @@ export const PERM_TAG: Record<
   none: "danger"
 };
 
+/** 权限汇总里的一行:一个集群,或者「全部（N个）」/「其它（N个）」 */
+export interface PermissionSummaryRow {
+  /** 集群名,或者「全部（N个）」/「其它（N个）」 */
+  label: string;
+  permission: ClusterPermission;
+  /** 这一行包含的集群(聚合行是被合并的全部集群) */
+  envs: string[];
+  /** 是否「全部 / 其它」聚合行 */
+  aggregated: boolean;
+}
+
+export interface PermissionSummary {
+  rows: PermissionSummaryRow[];
+  /** 权限是「无」(看不到)的集群数,不展开集群名 */
+  hiddenCount: number;
+}
+
+/** 并列时按 管理员 → 读写 → 只读 的顺序取先出现的一种 */
+const PERM_RANK: Record<string, number> = { admin: 0, rw: 1, read: 2 };
+
+/**
+ * 汇总当前用户各集群的有效权限:
+ * - 「无」权限(看不到)的集群不列出,只统计数量;
+ * - 所有可见集群权限相同:一行「全部（N个）」;
+ * - 否则把数量最多的一种权限合并成「其它（N个）」,其余集群逐个列出;
+ * - 最多的一种也只有 1 个集群时(每种权限都不同)不合并,全部逐个列出。
+ */
+export function summarizeClusterPermissions(
+  clusterPermissions: Record<string, string> | null | undefined
+): PermissionSummary {
+  const groups = new Map<ClusterPermission, string[]>();
+  let hiddenCount = 0;
+  for (const [env, raw] of Object.entries(clusterPermissions ?? {})) {
+    const permission = (
+      raw === "admin" || raw === "rw" || raw === "read" ? raw : "none"
+    ) as ClusterPermission;
+    if (permission === "none") {
+      hiddenCount += 1;
+      continue;
+    }
+    const envs = groups.get(permission);
+    if (envs) envs.push(env);
+    else groups.set(permission, [env]);
+  }
+  if (!groups.size) return { rows: [], hiddenCount };
+
+  const sorted = [...groups.entries()].sort(
+    ([aPerm, aEnvs], [bPerm, bEnvs]) =>
+      bEnvs.length - aEnvs.length || PERM_RANK[aPerm] - PERM_RANK[bPerm]
+  );
+  const [topPermission, topEnvs] = sorted[0];
+  const count = topEnvs.length;
+  if (sorted.length === 1) {
+    return {
+      rows: [
+        {
+          label: `全部（${count}个）`,
+          permission: topPermission,
+          envs: [...topEnvs].sort((a, b) => a.localeCompare(b)),
+          aggregated: true
+        }
+      ],
+      hiddenCount
+    };
+  }
+
+  const rows: PermissionSummaryRow[] = [];
+  // 最多的一种也只有 1 个集群时,没有可合并的「同类」,全部逐个列出
+  const rest = count === 1 ? sorted : sorted.slice(1);
+  for (const [permission, envs] of rest) {
+    for (const env of [...envs].sort((a, b) => a.localeCompare(b))) {
+      rows.push({ label: env, permission, envs: [env], aggregated: false });
+    }
+  }
+  if (count > 1) {
+    rows.push({
+      label: `其它（${count}个）`,
+      permission: topPermission,
+      envs: [...topEnvs].sort((a, b) => a.localeCompare(b)),
+      aggregated: true
+    });
+  }
+  return { rows, hiddenCount };
+}
+
 /** 角色对应的「没有单独授权时」的集群权限 */
 export function roleDefaultPermission(role: string): ClusterPermission {
   if (role === "admin" || role === "cluster_admin") return "admin";
