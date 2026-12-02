@@ -45,6 +45,8 @@ const TERMINAL = new Set<RepairStatus>([
   "skipped",
   "failed"
 ]);
+/** 同时建任务、预检的集群数 */
+const REPAIR_CONCURRENCY = 5;
 
 const visible = defineModel<boolean>({ default: false });
 const props = defineProps<{
@@ -244,8 +246,11 @@ async function start() {
       await repairOne(item);
     }
   };
-  // 同时最多两个：预检要连目标集群，太多会挤占 master 和 Agent
-  await Promise.all(Array.from({ length: Math.min(2, queue.length) }, worker));
+  // 同时最多 5 个：预检要连目标集群，太多会挤占 master 和 Agent；
+  // 和后端的安装名额（service.INSTALL_CONCURRENCY）一致，多出的任务在后端排队
+  await Promise.all(
+    Array.from({ length: Math.min(REPAIR_CONCURRENCY, queue.length) }, worker)
+  );
   if (current !== generation) return;
   await pollActive(current);
   if (current !== generation) return;

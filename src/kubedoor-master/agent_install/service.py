@@ -45,6 +45,8 @@ OWNER = 'kubedoor.io/installation'
 MANAGED = 'kubedoor.io/managed-by'
 WEBHOOK_TLS_SECRET = 'kubedoor-agent-webhook-tls'
 MAX_CONFIG = 1024 * 1024
+# 同时执行的安装 / 修复 / 重新验证指标的任务数（从应用资源到指标验证全程占一个名额，多出的排队）
+INSTALL_CONCURRENCY = 5
 STEP_NAMES = ['验证安装计划', '创建命名空间和凭据', '应用安装资源', '等待工作负载就绪', '等待 Agent 上线', '验证指标采集']
 METRICS_STEP = len(STEP_NAMES) - 1
 # 安装了 vmagent 时要验证的抓取任务：vmagent 自采集、对象状态、节点、容器，都要有 Agent 上线后的成功样本
@@ -339,7 +341,7 @@ class Service:
         self.call_agent = call_agent
         self.tasks = {}
         self.locks = {}
-        self.slots = asyncio.Semaphore(2)
+        self.slots = asyncio.Semaphore(INSTALL_CONCURRENCY)
         self.cleanup_task = None
         self.poll_interval = 3
         self.ready_timeout = 300
