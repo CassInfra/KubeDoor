@@ -25,7 +25,7 @@ from loguru import logger
 from notify import api as notify_api
 from notify import channels
 
-from . import health
+from . import dedupe, health
 from .backup import backup_existing
 from .bundle import (
     AGENT_NAMESPACE,
@@ -729,12 +729,7 @@ class Service:
             raise InstallError(saved['error'], 409)
         parsed = await asyncio.to_thread(parse, saved['content'], saved['context'])
         async with self.kubernetes(parsed) as kube:
-            config = await kube.request('GET', f'/api/v1/namespaces/{AGENT_NAMESPACE}/configmaps/{AGENT_CONFIG}', missing_ok=True)
-            name = agent_cluster_name(config)
-            if name != env:
-                where = f'属于集群 {name[:64]}' if name else '不存在'
-                raise InstallError(f'无法确认这个 kubeconfig 连的是集群 {env}：命名空间 {AGENT_NAMESPACE} 里的 Agent 配置{where}，'
-                                   f'没有删除任何资源', 409)
+            await self.confirm_cluster(kube, env)
             plan = []
             for component in names:
                 for version, kind, resource_name in CLEANUP_RESOURCES[component]:
@@ -770,6 +765,237 @@ class Service:
                                     'deleted': [f'{item["kind"]}/{item["name"]}' for item in items if item['state'] == 'deleted'],
                                     'failed': [f'{item["kind"]}/{item["name"]}' for item in failed]})
             return result
+
+    async def confirm_cluster(self, kube, env):
+        """清理类操作的前提：kubedoor/kubedoor-agent-config 里的集群名就是 env，连错集群什么都不删"""
+        config = await kube.request('GET', f'/api/v1/namespaces/{AGENT_NAMESPACE}/configmaps/{AGENT_CONFIG}', missing_ok=True)
+        name = agent_cluster_name(config)
+        if name != env:
+            where = f'属于集群 {name[:64]}' if name else '不存在'
+            raise InstallError(f'无法确认这个 kubeconfig 连的是集群 {env}：命名空间 {AGENT_NAMESPACE} 里的 Agent 配置{where}，'
+                               f'没有删除任何资源', 409)
+
+    async def dedupe_components(self, env, username, scope, dry_run=True, confirm=None):
+        """Agent 管理页「清理重复组件」：同一个采集组件在 kubedoor 命名空间和其他命名空间各有一套时删掉一边（规则见 dedupe.py）。
+
+        和组件弹层里的清理一样用这个集群保存的 AI Kubeconfig 连接，先核对集群身份。dry_run（默认）只返回计划；
+        页面确认后传 dry_run=false 和 confirm（检查结果里要删的资源 uid），重新检查后只删 uid 在 confirm 里的，
+        删除请求带 uid 前置条件。ConfigMap 先备份，备份失败什么都不删。
+        """
+        env = repair_target(env)
+        if scope not in dedupe.SCOPES:
+            raise InstallError('清理范围只能是 kubedoor（kubedoor 命名空间里的）或 others（其他命名空间里的）')
+        if not dry_run and (not isinstance(confirm, list) or not confirm
+                            or not all(isinstance(uid, str) and uid for uid in confirm)):
+            raise InstallError('请先检查，并确认要删除的资源')
+        if not await health.registered(env, self.clients):
+            raise InstallError(f'集群 {env} 还没有接入 KubeDoor', 404)
+        if any(task['env'] == env and task['status'] == 'running' for task in await self.repo.list()):
+            raise InstallError('这个集群正在安装或修复，等它结束再清理', 409)
+        lock = self.locks.setdefault(('cleanup', env), asyncio.Lock())
+        if not dry_run and lock.locked():
+            raise InstallError('这个集群正在清理，等它结束再试', 409)
+        saved = await self.saved_kubeconfig(env, username)
+        if 'error' in saved:
+            raise InstallError(saved['error'], 409)
+        parsed = await asyncio.to_thread(parse, saved['content'], saved['context'])
+        async with self.kubernetes(parsed) as kube:
+            await self.confirm_cluster(kube, env)
+            if dry_run:
+                return dedupe.result(env, scope, True, await self.dedupe_plan(kube, env, scope))
+            if lock.locked():
+                raise InstallError('这个集群正在清理，等它结束再试', 409)
+            async with lock:
+                plan = await self.dedupe_plan(kube, env, scope)
+                return await self.dedupe_execute(kube, env, username, scope, plan, confirm)
+
+    async def dedupe_plan(self, kube, env, scope):
+        """连着目标集群算出清理计划：{'items', 'skipped', 'warnings', 'actions', 'follow'}（follow 是删除之后要做的事）"""
+        workloads = []
+        for version, kind, plural in dedupe.WORKLOADS:
+            for obj in await kube.list(f'/apis/{version}/{plural}'):
+                obj.update(apiVersion=version, kind=kind)
+                workloads.append(obj)
+        found = dedupe.locate(workloads)
+        ksm_services, node_pods, linux_nodes = [], [], set()
+        if dedupe.has_both(found, 'kube-state-metrics'):
+            ksm_services = await kube.list('/api/v1/services', {'labelSelector': f'{dedupe.KSM_LABEL}=kube-state-metrics'})
+        if scope == 'kubedoor' and dedupe.has_both(found, 'node-exporter'):
+            # 删 kubedoor 里的 node-exporter 前，确认留下的在所有 Linux 节点上都用主机网络监听 9100
+            linux_nodes = {node['metadata']['name'] for node in await kube.list('/api/v1/nodes')
+                           if (node['metadata'].get('labels') or {}).get('kubernetes.io/os', 'linux') == 'linux'}
+            for namespace in sorted({item['metadata']['namespace'] for item in dedupe.sides(found, 'node-exporter')[1]}):
+                node_pods += await kube.list(f'/api/v1/namespaces/{quote(namespace, safe="")}/pods')
+        tag = f'{general_settings.value("prom_k8s_tag_key")}="{env}"'
+        deletions, skipped, warnings = dedupe.choose(scope, found, ksm_services=ksm_services, node_pods=node_pods,
+                                                     linux_nodes=linux_nodes, tag=tag)
+        namespaces = {}
+        for namespace in sorted({workload['metadata']['namespace'] for _, workload in deletions}):
+            deleting = [workload for _, workload in deletions if workload['metadata']['namespace'] == namespace]
+            namespaces[namespace] = await self.namespace_state(kube, namespace, deleting, workloads, scope)
+        items, notes = dedupe.resources(scope, deletions, namespaces)
+        pin = saved = None
+        if dedupe.sides(found, 'vmagent')[0] and any(component == 'kube-state-metrics' for component, _ in deletions):
+            pin = dedupe.current_pin(await kube.get(dedupe.VMAGENT_CONFIG))
+        if scope == 'kubedoor' and any(workload['metadata']['namespace'] == AGENT_NAMESPACE for _, workload in deletions):
+            previous = await self.repo.installed(env)
+            if previous:
+                saved = (previous.get('payload') or {}).get('options') or {}
+            elif any(component == 'vmagent' for component, _ in deletions):
+                warnings.append('这个集群没有网页安装记录，以后「修复」会按默认重新安装 vmagent：'
+                                '修复时请把采集组件里的 vmagent 改成不安装')
+        actions, follow = dedupe.follow_up(scope, deletions, found, ksm_services, pin, saved)
+        return {'items': items, 'skipped': skipped, 'warnings': warnings + notes, 'actions': actions, 'follow': follow}
+
+    async def namespace_state(self, kube, namespace, deleting, workloads, scope):
+        """判断「只有它在用」要看的东西：同命名空间的其他工作负载、Service、Pod、CronJob，
+        以及要删的工作负载引用的 ConfigMap、ServiceAccount（只有清理 kubedoor 里的才删 ServiceAccount）"""
+        path = quote(namespace, safe='')
+        services = await kube.list(f'/api/v1/namespaces/{path}/services')
+        for service in services:
+            service.update(apiVersion='v1', kind='Service')
+        state = {'workloads': [item for item in workloads if item['metadata'].get('namespace') == namespace],
+                 'services': services, 'pods': await kube.list(f'/api/v1/namespaces/{path}/pods'),
+                 'cronjobs': await self.cronjobs(kube, path), 'configmaps': {}, 'serviceaccounts': {}}
+        for workload in deleting:
+            spec = dedupe.pod_spec(workload)
+            for name in sorted(dedupe.configmap_refs(spec)):
+                if name not in state['configmaps']:
+                    state['configmaps'][name] = await self.get_object(kube, 'ConfigMap', name, namespace)
+            account = dedupe.service_account(spec)
+            if scope == 'kubedoor' and account != 'default' and account not in state['serviceaccounts']:
+                state['serviceaccounts'][account] = await self.get_object(kube, 'ServiceAccount', account, namespace)
+        return state
+
+    @staticmethod
+    async def get_object(kube, kind, name, namespace):
+        obj = await kube.get({'apiVersion': 'v1', 'kind': kind, 'metadata': {'name': name, 'namespace': namespace}})
+        if obj:
+            obj.update(apiVersion='v1', kind=kind)
+        return obj
+
+    @staticmethod
+    async def cronjobs(kube, namespace):
+        """命名空间里的 CronJob；没有 batch/v1（1.21 以前的集群）时用 v1beta1，都列不出来返回 None（ConfigMap 就不删）"""
+        for version in ('batch/v1', 'batch/v1beta1'):
+            try:
+                return await kube.list(f'/apis/{version}/namespaces/{namespace}/cronjobs')
+            except InstallError:
+                continue
+        return None
+
+    async def dedupe_execute(self, kube, env, username, scope, plan, confirm):
+        """按重新检查的计划执行：只删 uid 在 confirm 里的；先查权限、备份 ConfigMap，再按工作负载 → Service →
+        ConfigMap → ServiceAccount 的顺序删（带 uid 前置条件），最后做改抓 kube-state-metrics、更新安装选项"""
+        confirmed = set(confirm)
+        run = [entry for entry in plan['items'] if entry['uid'] in confirmed]
+        for entry in plan['items']:
+            if entry['uid'] not in confirmed:
+                entry.update(state='skipped', error='检查时没有这一项（检查之后集群有变化），没有删除；需要时重新检查')
+        stale = sorted(confirmed - {entry['uid'] for entry in plan['items']})
+        follow = plan['follow']
+        ksm_run = any(entry['component'] == 'kube-state-metrics' and entry['kind'] in dedupe.WORKLOAD_KINDS for entry in run)
+        repin = follow['repin'] if ksm_run else None
+        for entry in run:
+            if not await kube.allowed(entry['_resource'], 'delete'):
+                raise InstallError(f'缺少删除 {entry["namespace"]}/{entry["kind"]}/{entry["name"]} 的权限，没有删除任何资源', 403)
+        if repin:
+            for resource in (dedupe.VMAGENT_CONFIG, dedupe.VMAGENT_DEPLOYMENT):
+                if not await kube.allowed(resource, 'patch'):
+                    raise InstallError(f'缺少修改 {AGENT_NAMESPACE}/{resource["kind"]}/{resource["metadata"]["name"]} 的权限，'
+                                       '没有删除任何资源', 403)
+        tag = f'dedupe-{uuid.uuid4().hex}'
+        configs = [entry['_resource'] for entry in run if entry['kind'] == 'ConfigMap']
+        backups = await backup_existing(kube, configs, tag) if configs else []
+        named = {(backup['namespace'], backup['name']): backup['backup'] for backup in backups}
+        for entry in run:
+            if entry['kind'] == 'ConfigMap':
+                entry['backup_name'] = named.get((entry['namespace'], entry['name']), '')
+        gone = set()   # 已经删掉（或本来就不在了）的工作负载：(命名空间, 'Kind/名称')
+        for entry in sorted(run, key=lambda item: dedupe.DELETE_ORDER.get(item['kind'], len(dedupe.DELETE_ORDER))):
+            workload = entry['kind'] in dedupe.WORKLOAD_KINDS
+            if not workload and (entry['namespace'], entry['workload']) not in gone:
+                # 工作负载没删掉（失败、或检查之后被重建没确认）：它还在用这些 Service / ConfigMap，不能删
+                entry.update(state='skipped', error=f'{entry["workload"]} 没有删除，它用的资源也不删')
+                continue
+            options = {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'propagationPolicy': 'Background',
+                       'preconditions': {'uid': entry['uid']}}
+            try:
+                response = await kube.request('DELETE', resource_path(entry['_resource']), body=options, missing_ok=True)
+            except InstallError as exc:
+                entry.update(state='failed', error='检查之后被删掉重建过（uid 变了），没有删除' if exc.http_status == 409 else str(exc))
+                continue
+            if response is None:
+                entry.update(state='skipped', error='已经不存在')
+            else:
+                entry['state'] = 'deleted'
+            if workload:
+                gone.add((entry['namespace'], entry['workload']))
+        done = {(entry['namespace'] == AGENT_NAMESPACE, entry['component']) for entry in run
+                if entry['kind'] in dedupe.WORKLOAD_KINDS and entry['state'] == 'deleted'}
+        actions = []
+        if repin and any(component == 'kube-state-metrics' for _, component in done):
+            action = next(action for action in plan['actions'] if action['key'] == 'repin_ksm')
+            try:
+                backups += await self.repin_ksm(kube, repin, tag)
+                action['state'] = 'done'
+            except (InstallError, ValueError) as exc:
+                action.update(state='failed', error=f'{exc}；KubeDoor 的 vmagent 可能采不到 kube-state-metrics，请「修复」这个集群')
+            actions.append(action)
+        changes, texts = {}, []
+        for component, (key, value, text) in dedupe.OPTION_CHANGES.items():
+            if (True, component) in done and key in follow['options']:
+                changes[key] = value
+                texts.append(text)
+        if changes:
+            action = {'key': 'options', 'state': 'done', 'message': '以后修复这个集群时' + '、'.join(texts) + '（更新上次安装的采集选项）'}
+            try:
+                await self.update_install_options(env, changes, username)
+            except Exception as exc:
+                action.update(state='failed', error=f'更新安装选项失败（{error_message(exc)}），以后修复时请手动改采集组件')
+            actions.append(action)
+        plan['actions'] = actions
+        failed = [entry for entry in run if entry['state'] == 'failed']
+        audit.record_bg(username, 'agent.components.dedupe', env=env, target=scope,
+                        success=not failed and all(action['state'] == 'done' for action in actions),
+                        detail={'scope': scope,
+                                'deleted': [f'{e["namespace"]}/{e["kind"]}/{e["name"]}' for e in run if e['state'] == 'deleted'],
+                                'failed': [f'{e["namespace"]}/{e["kind"]}/{e["name"]}' for e in failed],
+                                'backups': [backup['backup'] for backup in backups],
+                                'actions': [{'key': action['key'], 'state': action['state']} for action in actions]})
+        return dedupe.result(env, scope, False, plan, backups, stale)
+
+    async def repin_ksm(self, kube, target, tag):
+        """KubeDoor 的 vmagent 改抓 target 的 kube-state-metrics：备份 vmagent-config → 改抓取任务 → 重启 vmagent。
+
+        ConfigMap 用安装器同一个字段管理器做服务端 apply（带上现有的全部 data 和 labels），以后安装 / 修复不会字段冲突；
+        重启用单独的字段管理器改 Pod 模板注解（和 kubectl rollout restart 一样）。返回 vmagent-config 的备份。
+        """
+        config = await kube.get(dedupe.VMAGENT_CONFIG)
+        if not config:
+            raise InstallError(f'找不到 {AGENT_NAMESPACE}/vmagent-config')
+        data = dict(config.get('data') or {})
+        data['scrape.yml'] = dedupe.repin(data.get('scrape.yml') or '', target)
+        backups = await backup_existing(kube, [dedupe.VMAGENT_CONFIG], tag)
+        labels = (config.get('metadata') or {}).get('labels') or {}
+        await kube.apply({'apiVersion': 'v1', 'kind': 'ConfigMap',
+                          'metadata': {**copy.deepcopy(dedupe.VMAGENT_CONFIG['metadata']), **({'labels': labels} if labels else {})},
+                          'data': data}, force=True)
+        restarted = {'spec': {'template': {'metadata': {'annotations': {'kubectl.kubernetes.io/restartedAt': utcnow().isoformat()}}}}}
+        await kube.request('PATCH', resource_path(dedupe.VMAGENT_DEPLOYMENT), body=restarted,
+                           params={'fieldManager': 'kubedoor-dedupe'}, content_type='application/merge-patch+json')
+        return backups
+
+    async def update_install_options(self, env, changes, username):
+        """清理了 kubedoor 里的采集组件后，改这个集群「上次安装」记录的采集选项（修复时沿用它，见 repair_options）"""
+        previous = await self.repo.installed(env)
+        if not previous:
+            raise InstallError('没有这个集群的网页安装记录')
+        payload = previous['payload']
+        payload['options'] = {**(payload.get('options') or {}), **changes}
+        payload.setdefault('collector_changes', []).append(
+            {'by': username, 'at': utcnow().isoformat(), 'source': 'dedupe', 'changes': changes})
+        await self.repo.save(previous)
 
     async def resource_conflicts(self, task, kube, resources):
         """目标集群里已有、但不属于这次安装的资源：没有确认强制覆盖时不能接管"""

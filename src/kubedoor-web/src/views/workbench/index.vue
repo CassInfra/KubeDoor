@@ -50,6 +50,24 @@
             >
               批量修复 ({{ selectedRows.length }})
             </el-button>
+            <el-tooltip
+              v-if="isAdmin"
+              :disabled="!dedupeDisabledReason"
+              :content="dedupeDisabledReason"
+              placement="bottom"
+            >
+              <!-- 按钮禁用时收不到鼠标事件，悬停提示挂在外层 span 上 -->
+              <span class="batch-dedupe">
+                <el-button
+                  type="danger"
+                  plain
+                  :disabled="!!dedupeDisabledReason"
+                  @click="openDedupe"
+                >
+                  清理重复组件 ({{ selectedRows.length }})
+                </el-button>
+              </span>
+            </el-tooltip>
           </el-form-item>
         </el-form>
       </div>
@@ -509,6 +527,13 @@
         :rows="batchRepairTargets"
         @changed="batchRepairChanged"
       />
+      <AgentDedupeDialog
+        v-if="dedupeDialogMounted && isAdmin"
+        v-model="dedupeDialogVisible"
+        :rows="dedupeTargets"
+        :components="componentData"
+        @changed="dedupeChanged"
+      />
 
       <!-- 采集历史数据对话框 -->
       <el-dialog
@@ -814,7 +839,8 @@ import {
   componentChips,
   componentIssueCount as countComponentIssues,
   componentLabel,
-  hasComponentIssue
+  hasComponentIssue,
+  hasDuplicateComponents
 } from "./component-utils";
 
 const KubeconfigDialog = defineAsyncComponent(
@@ -828,6 +854,9 @@ const AgentHealthDialog = defineAsyncComponent(
 );
 const AgentBatchRepairDialog = defineAsyncComponent(
   () => import("./AgentBatchRepairDialog.vue")
+);
+const AgentDedupeDialog = defineAsyncComponent(
+  () => import("./AgentDedupeDialog.vue")
 );
 const installDialogMounted = ref(false);
 const installDialogVisible = ref(false);
@@ -875,6 +904,34 @@ function openBatchRepair() {
 async function batchRepairChanged() {
   tableRef.value?.clearSelection();
   await getAgentData();
+}
+// 勾选后清理重复组件：先检查列出要删的资源，核对确认后再删；目标在打开时固定下来，避免表格刷新后勾选变化
+const dedupeDialogMounted = ref(false);
+const dedupeDialogVisible = ref(false);
+const dedupeTargets = ref<AgentData[]>([]);
+/** 「清理重复组件」按钮为什么不能点；空串表示能点 */
+const dedupeDisabledReason = computed(() => {
+  if (!aiAvailable.value)
+    return "AI 服务未启用或无法连接：清理要用各集群保存的 AI Kubeconfig 连接集群";
+  if (aiPermission.value !== "admin") return "没有管理 AI Kubeconfig 的权限";
+  if (componentLoadingAll.value) return "正在检查组件，稍后再试";
+  if (
+    !selectedRows.value.some(row =>
+      hasDuplicateComponents(componentData.value[row.key])
+    )
+  )
+    return "勾选的集群里没有重复组件（按「组件」列的检查结果）";
+  return "";
+});
+function openDedupe() {
+  if (!selectedRows.value.length || dedupeDisabledReason.value) return;
+  dedupeTargets.value = [...selectedRows.value];
+  dedupeDialogMounted.value = true;
+  dedupeDialogVisible.value = true;
+}
+/** 清理过的集群：强制重新检查组件列 */
+async function dedupeChanged(envs: string[]) {
+  await Promise.all(envs.map(env => loadComponents(env, true)));
 }
 const aiAvailable = ref(false);
 const aiPermission = ref("");
@@ -1759,6 +1816,12 @@ onMounted(() => {
 .search-section {
   padding: 16px;
   border-radius: 8px;
+}
+
+/* 「清理重复组件」外面包了一层 span（禁用时也能显示原因），间距照相邻按钮 */
+.batch-dedupe {
+  display: inline-block;
+  margin-left: 12px;
 }
 
 /* 表头不换行：各列的最小宽度都按表头文字算过（table-layout.ts） */

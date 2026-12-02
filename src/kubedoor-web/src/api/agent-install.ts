@@ -168,6 +168,78 @@ export interface ComponentCleanupResult {
   summary: string;
 }
 
+/**
+ * 「清理重复组件」的范围：kubedoor 删除 KubeDoor 安装的那套（kubedoor 命名空间）、保留其他命名空间的；
+ * others 删除其他命名空间里的、保留 KubeDoor 安装的
+ */
+export type DedupeScope = "kubedoor" | "others";
+/** planned：检查列出的、待删除；deleted / failed / skipped：执行之后的结果 */
+export type DedupeState = "planned" | "deleted" | "failed" | "skipped";
+
+/** 「清理重复组件」要删 / 已删的一个资源 */
+export interface DedupeItem {
+  /** vmagent / kube-state-metrics / node-exporter */
+  component: string;
+  namespace: string;
+  /** Deployment / DaemonSet / StatefulSet / Service / ConfigMap / ServiceAccount */
+  kind: string;
+  name: string;
+  uid: string;
+  /** 属于哪套工作负载，例如 "Deployment/vmagent"（工作负载自己也填自己） */
+  workload: string;
+  /** ConfigMap：删除前先备份 */
+  backup: boolean;
+  /** 执行后：备份对象名 */
+  backup_name?: string;
+  /** Helm 安装的：release 名（下次 helm upgrade 会装回来，建议 helm uninstall） */
+  helm?: string;
+  state: DedupeState;
+  /** failed / skipped 的原因 */
+  error?: string;
+}
+
+/** 检查时发现、但不处理的重复（kubedoor-agent、Prometheus、operator / GitOps 管理的等） */
+export interface DedupeSkip {
+  /** 也可能是 kubedoor-agent / prometheus */
+  component: string;
+  namespace: string;
+  /** 例如 "StatefulSet/prometheus-k8s" */
+  workload: string;
+  /** 为什么不处理 */
+  reason: string;
+}
+
+/** 删除之外要做的操作 */
+export interface DedupeAction {
+  /** repin_ksm：vmagent 改抓剩下的 kube-state-metrics 并重启；options：更新这个集群的安装选项 */
+  key: string;
+  message: string;
+  state: "planned" | "done" | "failed";
+  error?: string;
+}
+
+/** 一个集群的检查（dry_run）或执行结果 */
+export interface DedupeResult {
+  env: string;
+  scope: DedupeScope;
+  dry_run: boolean;
+  items: DedupeItem[];
+  skipped: DedupeSkip[];
+  /** 要醒目显示的提醒（例如删了 KubeDoor 的 vmagent 之后指标只靠另一套采集器） */
+  warnings: string[];
+  actions: DedupeAction[];
+  backups: {
+    kind: string;
+    name: string;
+    namespace: string;
+    backup: string;
+    backup_at: string;
+  }[];
+  /** 执行时：确认过、但检查之后集群有变化不再需要删的 uid */
+  stale: string[];
+  summary: string;
+}
+
 /** 「修复」弹框里的健康检查结果 */
 export interface AgentHealth {
   env: string;
@@ -253,6 +325,22 @@ export const agentInstallApi = {
       env,
       components,
       dry_run: dryRun
+    }),
+  /**
+   * 清理重复组件：dryRun=true 只检查、列出要删的资源；dryRun=false 时 confirm 必填，
+   * 是检查结果里 state=planned 的 uid（服务端重新检查，只删 confirm 里的）
+   */
+  dedupeComponents: (
+    env: string,
+    scope: DedupeScope,
+    dryRun: boolean,
+    confirm?: string[]
+  ) =>
+    request<DedupeResult>("post", "/components/dedupe", {
+      env,
+      scope,
+      dry_run: dryRun,
+      ...(dryRun ? {} : { confirm: confirm || [] })
     }),
   /** force：确认接管目标集群里已有的 Agent 资源（预检报「已有 Agent 资源」后的强制覆盖安装） */
   preflight: (

@@ -20,6 +20,7 @@ class InstallError(Exception):
 
 
 # 安装器只接受发布包里的这些资源，不提供任意 Kubernetes API 转发。
+# StatefulSet 不在发布包里：清理重复组件时其他命名空间的采集组件可能是 StatefulSet（dedupe.py）。
 RESOURCES = {
     ('v1', 'Namespace'): ('namespaces', False),
     ('v1', 'ServiceAccount'): ('serviceaccounts', True),
@@ -28,6 +29,7 @@ RESOURCES = {
     ('v1', 'Service'): ('services', True),
     ('apps/v1', 'Deployment'): ('deployments', True),
     ('apps/v1', 'DaemonSet'): ('daemonsets', True),
+    ('apps/v1', 'StatefulSet'): ('statefulsets', True),
     ('rbac.authorization.k8s.io/v1', 'Role'): ('roles', True),
     ('rbac.authorization.k8s.io/v1', 'RoleBinding'): ('rolebindings', True),
     ('rbac.authorization.k8s.io/v1', 'ClusterRole'): ('clusterroles', False),
@@ -109,13 +111,14 @@ class Kubernetes:
         if self.directory:
             self.directory.cleanup()
 
-    async def request(self, method, path, *, body=None, params=None, missing_ok=False, apply=False):
+    async def request(self, method, path, *, body=None, params=None, missing_ok=False, apply=False, content_type=None):
+        # content_type：PATCH 时指定补丁类型（例如 application/merge-patch+json）；默认按 apply 决定
         options = {'params': params, 'allow_redirects': False}
         if self.server_name:
             options['server_hostname'] = self.server_name
         if body is not None:
             options['data'] = json.dumps(body)
-            options['headers'] = {'Content-Type': 'application/apply-patch+yaml' if apply else 'application/json'}
+            options['headers'] = {'Content-Type': content_type or ('application/apply-patch+yaml' if apply else 'application/json')}
         try:
             async with self.session.request(method, self.server + path, **options) as response:
                 if response.status == 404 and missing_ok:

@@ -1595,3 +1595,549 @@ test("组件列的简称和异常计数", () => {
     []
   );
 });
+
+// ---------------------------------------------------------------- 清理重复组件
+const componentRow = (name, workloads, namespaces = ["kubedoor"]) => ({
+  name,
+  status: workloads > 1 ? "warning" : "success",
+  message: "",
+  workloads,
+  ready: workloads,
+  total: workloads,
+  namespaces,
+  duplicate: workloads > 1
+});
+const componentSummary = (env, rows, extra = {}) => ({
+  env,
+  status: rows.some(row => row.duplicate) ? "warning" : "success",
+  summary: "",
+  components: rows,
+  checked_at: "2026-12-03T08:00:00Z",
+  ...extra
+});
+const dedupeItem = (extra = {}) => ({
+  component: "vmagent",
+  namespace: "kubedoor",
+  kind: "Deployment",
+  name: "vmagent",
+  uid: "uid-vmagent",
+  workload: "Deployment/vmagent",
+  backup: false,
+  state: "planned",
+  ...extra
+});
+const dedupeResult = (env, extra = {}) => ({
+  env,
+  scope: "kubedoor",
+  dry_run: true,
+  items: [],
+  skipped: [],
+  warnings: [],
+  actions: [],
+  backups: [],
+  stale: [],
+  summary: "",
+  ...extra
+});
+
+test("清理重复组件：按组件检查结果判断重复、生成摘要和跳过原因", () => {
+  const duplicated = componentSummary("prod", [
+    componentRow("kubedoor-agent", 1),
+    componentRow("vmagent", 2, ["kubedoor", "monitoring"]),
+    componentRow("kube-state-metrics", 2, ["kubedoor", "monitoring"]),
+    componentRow("node-exporter", 1)
+  ]);
+  assert.deepEqual(
+    componentUtils.duplicateComponents(duplicated).map(row => row.name),
+    ["vmagent", "kube-state-metrics"]
+  );
+  assert.equal(componentUtils.hasDuplicateComponents(duplicated), true);
+  // 用组件列的简称
+  assert.equal(
+    componentUtils.duplicateSummary(duplicated),
+    "vmagent ×2、ksm ×2"
+  );
+  assert.equal(componentUtils.dedupeSkipReason(duplicated), "");
+
+  const clean = componentSummary("test", [componentRow("vmagent", 1)]);
+  assert.equal(componentUtils.hasDuplicateComponents(clean), false);
+  assert.equal(componentUtils.duplicateSummary(clean), "");
+  assert.equal(componentUtils.dedupeSkipReason(clean), "没有重复组件，跳过");
+  // 没检查过、Agent 离线、检查失败（只有 summary）都跳过，并说明原因
+  assert.equal(componentUtils.hasDuplicateComponents(undefined), false);
+  assert.match(
+    componentUtils.dedupeSkipReason(undefined),
+    /还没有组件检查结果/
+  );
+  assert.equal(
+    componentUtils.dedupeSkipReason(
+      componentSummary("off", [], { status: "skipped" })
+    ),
+    "Agent 离线，跳过"
+  );
+  assert.equal(
+    componentUtils.dedupeSkipReason({
+      env: "bad",
+      status: "error",
+      summary: "检查超时（15 秒）"
+    }),
+    "组件检查没有结果（检查超时（15 秒）），跳过"
+  );
+  // 只有 kubedoor-agent 重复也算（后端说明不处理的原因）
+  assert.equal(
+    componentUtils.hasDuplicateComponents(
+      componentSummary("agent2", [
+        componentRow("kubedoor-agent", 2, ["kubedoor", "old"])
+      ])
+    ),
+    true
+  );
+});
+
+test("清理重复组件：资源说明、Helm、状态标签和检查 / 清理结果的汇总", () => {
+  // 工作负载自己不写「属于」；ConfigMap 先备份，执行后显示备份名
+  assert.deepEqual(componentUtils.dedupeItemNotes(dedupeItem()), []);
+  assert.deepEqual(
+    componentUtils.dedupeItemNotes(
+      dedupeItem({ kind: "ConfigMap", name: "vmagent-config", backup: true })
+    ),
+    ["属于 Deployment/vmagent", "删除前先备份"]
+  );
+  assert.deepEqual(
+    componentUtils.dedupeItemNotes(
+      dedupeItem({
+        kind: "ConfigMap",
+        name: "vmagent-config",
+        backup: true,
+        backup_name: "kubedoor-backup-configmap-vmagent-config-20261203-080000",
+        state: "deleted"
+      })
+    ),
+    [
+      "属于 Deployment/vmagent",
+      "已备份为 kubedoor-backup-configmap-vmagent-config-20261203-080000"
+    ]
+  );
+  // Helm 装的：工作负载那一行提醒会被装回来，同一套的其他资源只写属于谁
+  assert.deepEqual(
+    componentUtils.dedupeItemNotes(dedupeItem({ helm: "kube-prom" })),
+    ["下次 helm upgrade 会装回来"]
+  );
+  assert.deepEqual(
+    componentUtils.dedupeItemNotes(
+      dedupeItem({ helm: "kube-prom", kind: "Service" })
+    ),
+    ["属于 Deployment/vmagent"]
+  );
+  assert.deepEqual(
+    componentUtils.dedupeHelmReleases([
+      dedupeItem({ helm: "kube-prom" }),
+      dedupeItem({ helm: "kube-prom", kind: "Service" }),
+      dedupeItem({ helm: "a-ksm" }),
+      dedupeItem()
+    ]),
+    ["a-ksm", "kube-prom"]
+  );
+  assert.deepEqual(componentUtils.dedupeHelmReleases(undefined), []);
+
+  assert.deepEqual(
+    ["planned", "deleted", "failed", "skipped"].map(state => [
+      componentUtils.DEDUPE_STATE_TEXT[state],
+      componentUtils.dedupeStateType(state)
+    ]),
+    [
+      ["待删除", "warning"],
+      ["已删除", "success"],
+      ["失败", "danger"],
+      ["跳过", "info"]
+    ]
+  );
+  assert.deepEqual(
+    ["planned", "done", "failed"].map(state => [
+      componentUtils.DEDUPE_ACTION_TEXT[state],
+      componentUtils.dedupeActionType(state)
+    ]),
+    [
+      ["将执行", "info"],
+      ["已完成", "success"],
+      ["失败", "danger"]
+    ]
+  );
+
+  // 检查结果：待删除几项
+  const plan = dedupeResult("prod", {
+    items: [
+      dedupeItem(),
+      dedupeItem({ uid: "uid-cm", kind: "ConfigMap", backup: true })
+    ]
+  });
+  assert.deepEqual(
+    componentUtils.dedupePlanned(plan).map(item => item.uid),
+    ["uid-vmagent", "uid-cm"]
+  );
+  assert.deepEqual(componentUtils.dedupePlanned(null), []);
+  assert.deepEqual(componentUtils.dedupeOutcome(plan), {
+    type: "warning",
+    text: "将删除 2 项"
+  });
+  assert.deepEqual(componentUtils.dedupeOutcome(dedupeResult("prod")), {
+    type: "info",
+    text: "没有要删除的资源"
+  });
+  // 清理结果：删了几项、失败几项、跳过几项；后续操作失败也算失败
+  const done = (items, actions = []) =>
+    dedupeResult("prod", { dry_run: false, items, actions });
+  assert.deepEqual(
+    componentUtils.dedupeOutcome(
+      done([
+        dedupeItem({ state: "deleted" }),
+        dedupeItem({ state: "deleted", uid: "b" })
+      ])
+    ),
+    { type: "success", text: "已删除 2 项" }
+  );
+  assert.deepEqual(
+    componentUtils.dedupeOutcome(
+      done([
+        dedupeItem({ state: "deleted" }),
+        dedupeItem({ state: "failed", uid: "b", error: "HTTP 403" }),
+        dedupeItem({ state: "skipped", uid: "c" })
+      ])
+    ),
+    { type: "danger", text: "已删除 1 项，失败 1 项，跳过 1 项" }
+  );
+  assert.deepEqual(
+    componentUtils.dedupeOutcome(
+      done(
+        [dedupeItem({ state: "deleted" })],
+        [{ key: "repin_ksm", message: "改抓", state: "failed", error: "x" }]
+      )
+    ),
+    { type: "danger", text: "已删除 1 项，1 个后续操作失败" }
+  );
+  assert.deepEqual(componentUtils.dedupeOutcome(done([])), {
+    type: "info",
+    text: "没有删除任何资源"
+  });
+  assert.equal(
+    componentUtils.dedupeStaleText(
+      dedupeResult("prod", { dry_run: false, stale: ["a", "b"] })
+    ),
+    "2 项检查之后集群有变化，没有处理"
+  );
+  assert.equal(componentUtils.dedupeStaleText(null), "");
+});
+
+test("清理重复组件接口：检查不带 confirm，清理带上核对过的 uid", async () => {
+  const requests = [];
+  const api = compile("../src/api/agent-install.ts", {
+    "@/utils/http": {
+      http: {
+        request: async (...args) => {
+          requests.push(args);
+          return { success: true, data: dedupeResult("prod") };
+        }
+      }
+    }
+  }).agentInstallApi;
+  await api.dedupeComponents("prod", "others", true);
+  assert.deepEqual(requests[0].slice(0, 3), [
+    "post",
+    "/api/admin/agent-installations/components/dedupe",
+    { data: { env: "prod", scope: "others", dry_run: true } }
+  ]);
+  assert.equal(requests[0][3].silent, true);
+  await api.dedupeComponents("prod", "kubedoor", false, ["u1", "u2"]);
+  assert.deepEqual(requests[1][2].data, {
+    env: "prod",
+    scope: "kubedoor",
+    dry_run: false,
+    confirm: ["u1", "u2"]
+  });
+});
+
+function mountDedupe(t, rows, components, api) {
+  const component = compile(
+    "../src/views/workbench/AgentDedupeDialog.vue",
+    {
+      "@/api/agent-install": { agentInstallApi: api },
+      "./install-utils": utils,
+      "./component-utils": componentUtils
+    },
+    true
+  ).default;
+  const renderer = createRenderer({
+    createElement: () => ({}),
+    createText: () => ({}),
+    createComment: () => ({}),
+    setText() {},
+    setElementText() {},
+    parentNode: () => null,
+    nextSibling: () => null,
+    insert() {},
+    remove() {},
+    patchProp() {}
+  });
+  const events = { changed: [] };
+  const container = {};
+  const dialog = { ...component, render: () => null };
+  const props = {
+    modelValue: true,
+    rows,
+    components,
+    onChanged: envs => events.changed.push(envs)
+  };
+  const vnode = h(dialog, props);
+  renderer.render(vnode, container);
+  t.after(() => renderer.render(null, container));
+  // 改 props（例如关闭弹框）：同一个容器重新渲染
+  const update = extra =>
+    renderer.render(h(dialog, { ...props, ...extra }), container);
+  return { vm: vnode.component.setupState, events, update };
+}
+
+const DEDUPE_COMPONENTS = {
+  "prod-a": componentSummary("prod-a", [
+    componentRow("vmagent", 2, ["kubedoor", "monitoring"]),
+    componentRow("kube-state-metrics", 2, ["kubedoor", "monitoring"])
+  ]),
+  "prod-b": componentSummary("prod-b", [
+    componentRow("node-exporter", 2, ["kubedoor", "monitoring"])
+  ]),
+  clean: componentSummary("clean", [componentRow("vmagent", 1)])
+};
+const DEDUPE_ROWS = [
+  { key: "prod-a", online: true },
+  { key: "prod-b", online: true },
+  { key: "clean", online: true },
+  { key: "unknown", online: true }
+];
+
+test("清理重复组件弹框：没有重复组件的集群跳过，选范围后检查、核对确认再清理", async t => {
+  const calls = [];
+  const api = {
+    dedupeComponents: async (env, scope, dryRun, confirm) => {
+      calls.push({ env, scope, dryRun, confirm });
+      if (env === "prod-b" && dryRun)
+        throw {
+          response: { data: { message: "这个集群还没有保存 AI Kubeconfig" } }
+        };
+      if (dryRun)
+        return dedupeResult(env, {
+          scope,
+          items: [
+            dedupeItem(),
+            dedupeItem({
+              uid: "uid-cm",
+              kind: "ConfigMap",
+              name: "vmagent-config",
+              backup: true
+            })
+          ],
+          warnings: [
+            "删了 KubeDoor 的 vmagent 后，指标只靠 monitoring 里的采集器"
+          ],
+          actions: [
+            { key: "options", message: "更新安装选项", state: "planned" }
+          ]
+        });
+      return dedupeResult(env, {
+        scope,
+        dry_run: false,
+        items: [
+          dedupeItem({ state: "deleted" }),
+          dedupeItem({
+            uid: "uid-cm",
+            kind: "ConfigMap",
+            name: "vmagent-config",
+            backup: true,
+            backup_name: "kubedoor-backup-configmap-vmagent-config-x",
+            state: "deleted"
+          })
+        ],
+        actions: [{ key: "options", message: "更新安装选项", state: "done" }],
+        summary: "已删除 2 个资源"
+      });
+    }
+  };
+  const { vm, events } = mountDedupe(t, DEDUPE_ROWS, DEDUPE_COMPONENTS, api);
+  await flush();
+  // 没有重复组件 / 没有组件检查结果的不发请求
+  assert.deepEqual(
+    vm.skippedEntries.map(entry => entry.env),
+    ["clean", "unknown"]
+  );
+  assert.deepEqual(
+    vm.activeViews.map(row => [row.entry.env, row.duplicates, row.tag.text]),
+    [
+      ["prod-a", "重复：vmagent ×2、ksm ×2", "待检查"],
+      ["prod-b", "重复：node-exporter ×2", "待检查"]
+    ]
+  );
+  assert.equal(vm.overview, "共 4 个集群：2 个有重复组件，2 个跳过");
+  // 没选范围不能检查
+  await vm.check();
+  assert.equal(calls.length, 0);
+
+  vm.scope = "kubedoor";
+  await flush();
+  await vm.check();
+  assert.deepEqual(
+    calls.map(call => [call.env, call.scope, call.dryRun]),
+    [
+      ["prod-a", "kubedoor", true],
+      ["prod-b", "kubedoor", true]
+    ]
+  );
+  assert.deepEqual(
+    vm.entries.map(entry => [entry.env, entry.phase]),
+    [
+      ["prod-a", "checked"],
+      ["prod-b", "check-failed"],
+      ["clean", "idle"],
+      ["unknown", "idle"]
+    ]
+  );
+  assert.equal(vm.entries[1].error, "这个集群还没有保存 AI Kubeconfig");
+  assert.deepEqual([...vm.expanded], ["prod-a", "prod-b"]);
+  assert.equal(vm.activeViews[0].tag.text, "将删除 2 项");
+  assert.equal(vm.plannedTotal, 2);
+  assert.equal(
+    vm.overview,
+    "检查结果：1 个集群共要删除 2 项，1 个集群检查失败，2 个跳过"
+  );
+  // 没勾选「已核对」不能清理
+  assert.equal(vm.canStart, false);
+  await vm.start();
+  assert.equal(calls.length, 2);
+
+  vm.confirmed = true;
+  assert.equal(vm.canStart, true);
+  await vm.start();
+  // 只清理检查成功、有待删除资源的集群，confirm 是核对过的 uid
+  assert.deepEqual(calls.slice(2), [
+    {
+      env: "prod-a",
+      scope: "kubedoor",
+      dryRun: false,
+      confirm: ["uid-vmagent", "uid-cm"]
+    }
+  ]);
+  assert.equal(vm.entries[0].phase, "done");
+  assert.equal(vm.activeViews[0].tag.text, "已删除 2 项");
+  assert.equal(vm.overview, "清理结果：已删除 2 项");
+  assert.equal(vm.confirmed, false);
+  assert.equal(vm.plannedTotal, 0);
+  // 结束后让页面刷新清理过的集群
+  assert.deepEqual(events.changed, [["prod-a"]]);
+});
+
+test("清理重复组件弹框：改范围清空检查结果；清理失败可以重新确认后重试", async t => {
+  const calls = [];
+  let failRun = true;
+  const api = {
+    dedupeComponents: async (env, scope, dryRun, confirm) => {
+      calls.push({ env, scope, dryRun, confirm });
+      if (dryRun)
+        return dedupeResult(env, {
+          scope,
+          items: [dedupeItem({ uid: `${env}-uid` })]
+        });
+      if (failRun) throw new Error("请求超时");
+      return dedupeResult(env, {
+        scope,
+        dry_run: false,
+        items: [dedupeItem({ uid: `${env}-uid`, state: "deleted" })],
+        stale: []
+      });
+    }
+  };
+  const { vm, events } = mountDedupe(t, DEDUPE_ROWS, DEDUPE_COMPONENTS, api);
+  await flush();
+  vm.scope = "others";
+  await flush();
+  await vm.check();
+  assert.equal(vm.plannedTotal, 2);
+  // 改范围：检查结果清空，要重新检查
+  vm.scope = "kubedoor";
+  await flush();
+  assert.deepEqual(
+    vm.entries.map(entry => entry.phase),
+    ["idle", "idle", "idle", "idle"]
+  );
+  assert.equal(vm.plannedTotal, 0);
+  assert.deepEqual([...vm.expanded], []);
+  await vm.check();
+  vm.confirmed = true;
+  await vm.start();
+  assert.deepEqual(
+    vm.entries.slice(0, 2).map(entry => [entry.phase, entry.error]),
+    [
+      ["run-failed", "请求超时"],
+      ["run-failed", "请求超时"]
+    ]
+  );
+  assert.equal(vm.overview, "清理结果：已删除 0 项，2 个集群清理失败");
+  // 请求失败时可能已经删了一部分：也让页面刷新
+  assert.deepEqual(events.changed, [["prod-a", "prod-b"]]);
+  // 重新勾选后重试失败的集群
+  failRun = false;
+  assert.equal(vm.plannedTotal, 2);
+  vm.confirmed = true;
+  await vm.start();
+  assert.deepEqual(
+    calls
+      .filter(call => !call.dryRun)
+      .map(call => [call.env, call.scope, call.confirm]),
+    [
+      ["prod-a", "kubedoor", ["prod-a-uid"]],
+      ["prod-b", "kubedoor", ["prod-b-uid"]],
+      ["prod-a", "kubedoor", ["prod-a-uid"]],
+      ["prod-b", "kubedoor", ["prod-b-uid"]]
+    ]
+  );
+  assert.deepEqual(
+    vm.entries.slice(0, 2).map(entry => entry.phase),
+    ["done", "done"]
+  );
+});
+
+test("清理重复组件弹框：关闭后旧请求不再改列表，已经清理过的集群照样通知页面刷新", async t => {
+  const pending = deferred();
+  const api = {
+    dedupeComponents: async (env, scope, dryRun) => {
+      if (dryRun)
+        return dedupeResult(env, {
+          scope,
+          items: [dedupeItem({ uid: `${env}-uid` })]
+        });
+      return pending.promise;
+    }
+  };
+  const rows = [{ key: "prod-a", online: true }];
+  const { vm, events, update } = mountDedupe(t, rows, DEDUPE_COMPONENTS, api);
+  await flush();
+  vm.scope = "kubedoor";
+  await flush();
+  await vm.check();
+  vm.confirmed = true;
+  const running = vm.start();
+  await flush();
+  assert.equal(vm.entries[0].phase, "running");
+  // 清理中不能改范围
+  assert.equal(vm.busy, true);
+  // 关闭弹框：列表停止更新
+  update({ modelValue: false });
+  await flush();
+  pending.resolve(
+    dedupeResult("prod-a", {
+      dry_run: false,
+      items: [dedupeItem({ uid: "prod-a-uid", state: "deleted" })]
+    })
+  );
+  await running;
+  assert.equal(vm.entries[0].phase, "running");
+  assert.equal(vm.entries[0].result, null);
+  // 但清理已经发生：马上通知页面刷新这个集群
+  assert.deepEqual(events.changed, [["prod-a"]]);
+});

@@ -115,6 +115,31 @@ Agent 列表的版本号是一个菜单：更新、重启、修复。「修复�
 - 之后的检测、安装、等待上线和普通安装一样。开始安装前会再核对一次，Agent 在这期间离开 `kubedoor` 命名空间就停下，要求重新检测。
 - 这个集群有正在执行的安装或修复时，点「修复」直接显示那个任务的进度。建修复任务记审计 `agent.repair.start`（detail 带来源 `ai-connection` / `upload`），之后的开始、结束和安装一样记 `agent.install.start` / `agent.install.finish`。
 
+### 清理重复组件
+
+Agent 管理页的「组件」列会标出重复安装的组件，例如 `vmagent ×2`：KubeDoor 装在 `kubedoor` 命名空间的一套，加上集群里原有监控栈的一套，数据会重复采集。勾选集群后点「清理重复组件」，选择范围：
+
+| 范围 | 删除 | 保留 |
+| --- | --- | --- |
+| 清理 kubedoor 命名空间的重复组件 | KubeDoor 安装的那套 | 其他命名空间里已有的 |
+| 清理非 kubedoor 命名空间的重复组件 | 其他命名空间里的那几套 | KubeDoor 安装的 |
+
+先「检查」：逐个集群列出要删的资源，以及跳过的组件和原因。勾选确认后再点「开始清理」，只删检查时列出的资源：按 uid 核对，删除请求带 uid 前置条件，检查之后有变化的跳过。同时最多处理 5 个集群。接口是 `POST /api/admin/agent-installations/components/dedupe`，只有系统管理员能用；`dry_run` 默认为只检查，执行时要带 `confirm`（要删资源的 uid 列表）。连接集群用的是保存的 AI Kubeconfig，先核对连的确实是这个集群；执行时记审计 `agent.components.dedupe`。
+
+- 只处理 vmagent、kube-state-metrics、node-exporter，而且 kubedoor 和其他命名空间两边都有才算重复，永远不删最后一套。以下几种只列出来，需要手动处理：
+  - kubedoor-agent 的重复：另一个可能连着别的控制端，删掉后遗留的准入 webhook 配置还可能拦住全集群的 Deployment 变更；
+  - Prometheus 服务端；
+  - 两套都在同一边的重复。
+- 删一套 = 工作负载 + 只有它在用的 Service、ConfigMap。ConfigMap 先备份到同一命名空间（`kubedoor-backup-configmap-<名称>-<时间>`，每个保留 20 份），备份失败就什么都不删。kubedoor 里安装器建的 ServiceAccount 一起删；其他命名空间的 ServiceAccount、RBAC、Secret、PVC 都不动。
+- 由 operator（有 ownerReferences）、集群插件管理器（`addonmanager.kubernetes.io/mode: Reconcile`）、Argo CD、Flux 管理的跳过，因为删了会被重建或同步回来。Helm 装的照删，但会提示下次 `helm upgrade` 会装回来，建议用 `helm uninstall`。
+- 留下的那套必须能用：
+  - 删 kubedoor 里的：另一套要全部就绪。KubeDoor 的 vmagent 还留着时，留下的 kube-state-metrics 要有 vmagent 能抓的 Service（`app.kubernetes.io/name=kube-state-metrics` 标签、8080 端口），留下的 node-exporter 要在所有 Linux 节点上用主机网络监听 9100。
+  - 删其他命名空间的：kubedoor 里的 vmagent、kube-state-metrics 要全部就绪。node-exporter 不要求：两套抢 9100 端口时 kubedoor 那套多半起不来，删掉另一套后会自动恢复。
+- 删掉 KubeDoor 的 vmagent 后，这个集群的指标只靠另一套采集器写进时序库，检查结果里会醒目提示。
+- 清理后对 KubeDoor 自身配置的联动：
+  - KubeDoor 的 vmagent 正在抓的那套 kube-state-metrics 被删时，改成抓留下的那套（vmagent-config 先备份），并重启 vmagent；
+  - 删了 kubedoor 里的组件时，同步修改这个集群上次安装的采集选项（vmagent 改为不安装，kube-state-metrics、node-exporter 改为自动检测），以后修复不会再装回来。
+
 ## 2. 只填一个 master 地址
 
 **用户只配置一个 KubeDoor 连接地址，系统即可生成控制连接；vmagent 直连通用配置里的时序库。** VictoriaMetrics 在 `deploy/victoria-metrics/` 独立部署，或使用已有时序库。

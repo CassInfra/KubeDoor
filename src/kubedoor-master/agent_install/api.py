@@ -132,6 +132,18 @@ async def components_cleanup(request):
 
 
 @endpoint
+async def components_dedupe(request):
+    """清理重复组件（Agent 管理页批量操作）：scope 为 kubedoor（删 kubedoor 命名空间里的）或 others（删其他命名空间里的）。
+
+    dry_run（默认）只列计划；页面确认后传 dry_run=false 和 confirm（检查结果里要删的资源 uid）才真删。
+    """
+    service = request.app[KEY]
+    payload = await body(request)
+    return await service.dedupe_components(payload.get('env'), principal_of(request).username, payload.get('scope'),
+                                           dry_run=payload.get('dry_run') is not False, confirm=payload.get('confirm'))
+
+
+@endpoint
 async def preflight(request):
     service = request.app[KEY]
     payload = await body(request)
@@ -172,6 +184,7 @@ def register_routes(app, clients, call_agent=None):
     app.router.add_get(prefix + '/defaults', get_defaults)
     app.router.add_get(prefix, listing)
     app.router.add_post(prefix + '/components/cleanup', components_cleanup)
+    app.router.add_post(prefix + '/components/dedupe', components_dedupe)
     app.router.add_post(prefix + '/inspect', inspect)
     app.router.add_post(prefix + '/repair', repair)
     app.router.add_get(prefix + '/{id}', get)
