@@ -644,6 +644,38 @@ async def test_repair_backs_up_existing_configmaps(repairing):
 
 
 @pytest.mark.asyncio
+async def test_repair_does_not_back_up_the_service_account_token(repairing):
+    """Secret kubedoor-agent 是服务账号令牌（K8S 令牌控制器生成），不备份；其它 Secret 照常备份。
+    照抄成同类型的备份时缺 kubernetes.io/service-account.name 注解，apiserver 回 422，整个修复就停了"""
+    service, cluster, repo = repairing
+    cluster.add_agent('kubedoor')
+    cluster.resources[('Secret', 'kubedoor-agent')] = {
+        'apiVersion': 'v1', 'kind': 'Secret', 'type': 'kubernetes.io/service-account-token',
+        'metadata': {'name': 'kubedoor-agent', 'namespace': 'kubedoor', 'uid': 'secret-uid', 'annotations': {
+            'kubernetes.io/service-account.name': 'kubedoor-agent', 'kubernetes.io/service-account.uid': 'sa-uid'}},
+        'data': {'token': 'dG9rZW4=', 'ca.crt': 'Q0E=', 'namespace': 'a3ViZWRvb3I='},
+    }
+    cluster.resources[('Secret', 'kubedoor-agent-credentials')] = {
+        'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+        'metadata': {'name': 'kubedoor-agent-credentials', 'namespace': 'kubedoor'},
+        'data': {'OSS_URL': 'b2xk'},
+    }
+    task = await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'})
+    done = await preflight(service, task, force=True, **PRESETS['full'])
+    assert done['status'] == 'ready', done['payload']['checks']
+    await service.start(done['id'], done['revision'])
+    await service.tasks[done['id']]
+    finished = await repo.get(done['id'])
+    assert finished['status'] in ('succeeded', 'partial'), finished['payload'].get('error')
+
+    backed_up = {f'{item["kind"]}/{item["name"]}': item['backup'] for item in finished['payload']['backups']}
+    assert 'Secret/kubedoor-agent' not in backed_up
+    assert cluster.resources[('Secret', backed_up['Secret/kubedoor-agent-credentials'])]['data'] == {'OSS_URL': 'b2xk'}
+    assert not [key for key, value in cluster.resources.items() if key[0] == 'Secret'
+                and (value['metadata'].get('labels') or {}).get('kubedoor.io/backup-of') == 'Secret.kubedoor-agent']
+
+
+@pytest.mark.asyncio
 async def test_repair_stops_when_backup_fails(repairing):
     """备份失败不能继续覆盖：否则用户配置就没了"""
     service, cluster, repo = repairing

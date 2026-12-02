@@ -7,6 +7,7 @@
 
 ConfigMap 备份成 ConfigMap，Secret 备份成 Secret（Secret 的数据保持 base64，不落明文）。
 原对象的 labels / annotations 存在备份的 annotation 里，方便恢复时一并还原。
+服务账号令牌（Secret kubedoor-agent）不备份，见 SKIP_SECRET_TYPES。
 """
 
 import copy
@@ -24,6 +25,10 @@ BACKUP_INSTALLATION = 'kubedoor.io/installation'
 MANAGED_BY = 'kubedoor.io/managed-by'
 BACKUP_INSTALLER = 'kubedoor-installer'
 BACKUP_KEEP = 20
+# K8S 令牌控制器生成的服务账号令牌（清单里的 Secret kubedoor-agent）不备份：安装器的清单不带 data，
+# 覆盖安装不会动已有的令牌；令牌绑定原 Secret 的名字，另存一份也用不上。照抄成同类型的 Secret 时
+# 备份没有 kubernetes.io/service-account.name 注解，apiserver 会回 422，整个安装 / 修复就停了
+SKIP_SECRET_TYPES = frozenset({'kubernetes.io/service-account-token'})
 
 
 def backup_of(kind, name):
@@ -114,7 +119,7 @@ async def backup_existing(kube, resources, installation, keep=BACKUP_KEEP):
         namespace = resource['metadata'].get('namespace') or ''
         try:
             current = await kube.get(resource)
-            if not current:
+            if not current or (kind == 'Secret' and current.get('type') in SKIP_SECRET_TYPES):
                 continue
             # 测试 / 某些 API 返回里可能没有 kind、apiVersion、namespace，按要应用的资源补齐
             current.setdefault('kind', kind)

@@ -167,6 +167,11 @@ class FakeCluster:
                 and resource['kind'] == 'Secret' and resource['metadata']['name'] == 'kubedoor-agent-credentials'):
             raise InstallError('Kubernetes PATCH /api/v1/namespaces/kubedoor/secrets/kubedoor-agent-credentials：'
                                '资源字段由其它管理器拥有，请核对现有安装（HTTP 409）', http_status=409)
+        if (resource['kind'] == 'Secret' and resource.get('type') == 'kubernetes.io/service-account-token'
+                and not (resource['metadata'].get('annotations') or {}).get('kubernetes.io/service-account.name')):
+            # 和 apiserver 一样：服务账号令牌类型的 Secret 必须带这个注解，否则 422
+            raise InstallError(f'Kubernetes PATCH .../secrets/{resource["metadata"]["name"]}：'
+                               '资源校验或准入检查失败（HTTP 422）', http_status=422)
         namespace = resource['metadata'].get('namespace')
         if namespace and ('Namespace', namespace) not in self.resources:
             raise InstallError('不存在的 Namespace')
