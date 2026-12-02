@@ -74,6 +74,8 @@ Agent 上线后（第 5 步之后）顺带做两件事，结果各显示一行�
 - VictoriaMetrics 对比较运算的结果取 `timestamp()`，得到的是按 5 分钟对齐的计算时刻，不是样本时间，写成 `timestamp(up{…} == 1)` 会让刚上线的集群在下一个 5 分钟整点之前一直验证不过；
 - VictoriaMetrics 默认不返回最近 30 秒内写入的数据（`-search.latencyOffset`），`nocache=1` 让刚写入的样本马上可见。Prometheus 会忽略这个参数。
 
+安装标识只打在这四个任务的 `up` 上：vmagent-config 里的 `relabel.yml` 由 vmagent 的 `-remoteWrite.relabelConfig` 在远程写之前加上。`up` 是 vmagent 自动生成的指标，抓取配置里的 `metric_relabel_configs` 对它不起作用；也不放 `external_labels`，那样这个集群的每条样本都会带上安装 UUID。
+
 部分成功时，失败原因列出没采到新指标的抓取任务及已正常的任务；还能连接目标集群时，经 API Server 读取 vmagent 的 `/api/v1/targets`，带上每个抓取任务的目标数和最近一次抓取报错。
 
 关闭弹窗或刷新网页不取消安装。再次打开时恢复任务进度；失败可查看错误步骤并重试，临时凭据过期后重新上传 kubeconfig。

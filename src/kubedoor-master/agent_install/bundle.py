@@ -341,23 +341,26 @@ def ensure_webhook_tls_secret_manifest(namespace: str = AGENT_NAMESPACE) -> dict
 
 # 安装后要验证的抓取任务（和 service.METRICS_JOBS 一致）：只给这些任务的 up 指标打安装标识
 INSTALLATION_UP_JOBS = ('vmagent', 'kube-state-metrics', 'k8s-node-exporter', 'k8s-cadvisor')
+# 安装标识的重标记规则放在 vmagent-config 的这个键里（整个 ConfigMap 挂在 /config），由 -remoteWrite.relabelConfig 读取
+INSTALLATION_RELABEL_KEY = 'relabel.yml'
+INSTALLATION_RELABEL_ARG = f'-remoteWrite.relabelConfig=/config/{INSTALLATION_RELABEL_KEY}'
 
 
-def mark_installation_on_up(scrape, installation):
-    """把安装标识写到 up 指标上（metric_relabel_configs 只匹配 __name__=up）。
+def installation_relabel(installation):
+    """vmagent 远程写之前给这几个抓取任务的 up 打上安装标识（-remoteWrite.relabelConfig 的规则）。
 
-    安装验证按 up{...,kubedoor_installation="<任务 id>"} 找这次安装的抓取任务；只打 up 的话，
-    每个任务只多几条 series，不会把 UUID 塞进这个集群的所有样本。
+    安装验证按 up{...,kubedoor_installation="<任务 id>"} 找这次安装的抓取任务。up 是 vmagent 自动生成的指标，
+    抓取配置里的 metric_relabel_configs 管不到它（只作用于抓到的指标，打了也查不到）；远程写的全局重标记对所有
+    写出去的样本都生效，自动生成的也在内。只打 up：每个任务只多几条 series，不像 external_labels 那样把 UUID
+    塞进这个集群的所有样本。
     """
-    for job in scrape.get('scrape_configs') or []:
-        if job.get('job_name') not in INSTALLATION_UP_JOBS:
-            continue
-        job.setdefault('metric_relabel_configs', []).append({
-            'source_labels': ['__name__'],
-            'regex': 'up',
-            'target_label': 'kubedoor_installation',
-            'replacement': installation,
-        })
+    return [{
+        'source_labels': ['__name__', 'job'],
+        'regex': 'up;(' + '|'.join(INSTALLATION_UP_JOBS) + ')',
+        'action': 'replace',
+        'target_label': 'kubedoor_installation',
+        'replacement': installation,
+    }]
 
 
 def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
@@ -433,8 +436,9 @@ def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
             # 那会让这个集群的每一条样本都带一串 UUID，白白占时序库空间
             scrape["global"]["external_labels"].pop("kubedoor_installation", None)
             pin_ksm_job(scrape, options)
-            mark_installation_on_up(scrape, str(options["installation_id"]))
             obj["data"]["scrape.yml"] = yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
+            obj["data"][INSTALLATION_RELABEL_KEY] = yaml.safe_dump(
+                installation_relabel(str(options["installation_id"])), allow_unicode=True, sort_keys=False)
         if obj["kind"] not in ("Deployment", "DaemonSet"):
             continue
         pod = obj["spec"]["template"]
@@ -454,6 +458,9 @@ def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
                 container["args"] += [f"-remoteWrite.basicAuth.username={rw_user}", "-remoteWrite.basicAuth.passwordFile=/etc/kubedoor-metrics/password"]
                 container["volumeMounts"].append({"name": "metrics-credentials", "mountPath": "/etc/kubedoor-metrics", "readOnly": True})
                 spec["volumes"].append({"name": "metrics-credentials", "secret": {"secretName": "kubedoor-metrics-credentials"}})
+            if options.get("installation_id"):
+                # 和上面 vmagent-config 里的 relabel.yml 同一个条件：只有网页安装才有
+                container["args"].append(INSTALLATION_RELABEL_ARG)
         # 通知配置写进控制端的消息通知，不进目标集群：不算进配置摘要（只改通知不用滚动重启）
         rendered = {k: v for k, v in options.items() if k != "notification"}
         digest = hashlib.sha256(json.dumps({"options": rendered, "credentials": secret_data, "rw_pass": rw_pass}, sort_keys=True).encode()).hexdigest()[:16]

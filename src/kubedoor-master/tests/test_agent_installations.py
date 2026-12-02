@@ -1039,10 +1039,40 @@ async def test_new_marker_is_part_of_frozen_manifest(environment):
     scrape = yaml.safe_load(config['data']['scrape.yml'])
     # 安装标识只打在 up 上，不能放 external_labels 让每条样本都带 UUID
     assert 'kubedoor_installation' not in scrape['global']['external_labels']
-    jobs = {job['job_name']: job.get('metric_relabel_configs') or [] for job in scrape['scrape_configs']}
-    for name in ('vmagent', 'kube-state-metrics', 'k8s-node-exporter', 'k8s-cadvisor'):
-        assert any(rule.get('target_label') == 'kubedoor_installation' and rule.get('regex') == 'up'
-                   and rule.get('source_labels') == ['__name__'] for rule in jobs[name]), name
+    # up 是 vmagent 自动生成的指标，metric_relabel_configs 管不到它：放那里验证永远查不到
+    assert 'kubedoor_installation' not in json.dumps(scrape['scrape_configs'])
+
+    # 改由远程写的全局重标记打标：vmagent 读 /config/relabel.yml（整个 ConfigMap 挂在 /config）
+    vmagent = next(r for r in resources if r['kind'] == 'Deployment' and r['metadata']['name'] == 'vmagent')
+    pod = vmagent['spec']['template']['spec']
+    assert '-remoteWrite.relabelConfig=/config/relabel.yml' in pod['containers'][0]['args']
+    volume = next(v for v in pod['volumes'] if v.get('configMap', {}).get('name') == 'vmagent-config')
+    assert {'name': volume['name'], 'mountPath': '/config'} in pod['containers'][0]['volumeMounts']
+    [rule] = yaml.safe_load(config['data']['relabel.yml'])
+    assert rule['target_label'] == 'kubedoor_installation' and rule['replacement'] == material['options']['installation_id']
+    assert rule['source_labels'] == ['__name__', 'job'] and rule['action'] == 'replace'
+
+    def marked(name, job):
+        # 重标记的 regex 是整串匹配，源标签用 ; 连接
+        return re.fullmatch(rule['regex'], f'{name};{job}') is not None
+
+    jobs = {job['job_name'] for job in scrape['scrape_configs']}
+    assert set(module.METRICS_JOBS) <= jobs
+    for job in jobs:
+        assert marked('up', job) == (job in module.METRICS_JOBS), job
+        assert not marked('scrape_duration_seconds', job) and not marked('node_load1', job)
+
+
+def test_legacy_render_has_no_installation_marker():
+    """旧脚本（没有安装任务 id）照旧：不写 relabel.yml，vmagent 也不带读取它的参数，否则起不来"""
+    options = {**module.defaults(), 'env': 'legacy', 'master_url': 'https://kubedoor.example.test', 'mode': 'full',
+               'vmagent': 'install', 'ksm': 'install', 'node_exporter': 'install',
+               'remote_write_url': 'http://vm.example.test/api/v1/write'}
+    resources = module.render_agent(options, username='agent', password='secret')
+    config = next(r for r in resources if r['kind'] == 'ConfigMap' and r['metadata']['name'] == 'vmagent-config')
+    vmagent = next(r for r in resources if r['kind'] == 'Deployment' and r['metadata']['name'] == 'vmagent')
+    assert 'relabel.yml' not in config['data']
+    assert not any(arg.startswith('-remoteWrite.relabelConfig') for arg in vmagent['spec']['template']['spec']['containers'][0]['args'])
 
 
 @pytest.mark.asyncio
