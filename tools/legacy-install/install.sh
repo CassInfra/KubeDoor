@@ -200,6 +200,7 @@ check_no_quote() {
 }
 
 validate_master() {
+    [[ "$NAMESPACE" == kubedoor ]] || die '控制端命名空间固定为 kubedoor，请检查配置中的 NAMESPACE'
     require_var PG_HOST     "K8S 里的 Pod 能访问到的数据库地址"
     require_var PG_PORT
     require_var PG_USER
@@ -505,7 +506,8 @@ render_file() {
 master_manifests() {
     local d="$MANIFEST_DIR/master"
     # kubedoor-ai(AI 助手 + MCP)是必装组件
-    printf '%s\n' "$d/00-namespace.yaml" "$d/05-ai-security.yaml" "$d/10-config.yaml" "$d/20-master.yaml" "$d/25-alarm.yaml" "$d/30-ai.yaml"
+    printf '%s\n' "$d/00-namespace.yaml" "$SCRIPT_DIR/master-rbac.yaml" "$d/05-ai-security.yaml" \
+        "$d/10-config.yaml" "$d/20-master.yaml" "$d/25-alarm.yaml" "$d/30-ai.yaml"
     [[ "${ENABLE_GRAFANA:-true}" == "true" ]] && printf '%s\n' "$d/35-grafana.yaml"
     printf '%s\n' "$d/40-web.yaml"
     [[ "${ENABLE_VMALERT:-true}"          == "true" ]] && printf '%s\n' "$d/71-vmalert.yaml"

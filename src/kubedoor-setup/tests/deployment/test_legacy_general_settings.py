@@ -100,7 +100,7 @@ def test_fresh_install_writes_settings_once_and_keeps_going(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "after-migrate" in result.stdout and "配置已写入数据库" in result.stdout
     assert calls[0].endswith("get configmap kubedoor-master-file-cfg --ignore-not-found -o jsonpath={.data.alert_rules\\.json}")
-    assert calls[1:] == ["-n ai-render-test exec -i deploy/kubedoor-master -c kubedoor-master -- "
+    assert calls[1:] == ["-n kubedoor exec -i deploy/kubedoor-master -c kubedoor-master -- "
                          "python3 -m general_settings migrate --env-json -"]
     sent = json.loads((tmp_path / "kc.log.payload").read_text(encoding="utf-8"))
     assert sent["AGENT_AUTH_REQUIRED"] == "false" and sent["PROM_URL"] == "http://metrics.example.invalid"
@@ -111,10 +111,10 @@ def test_upgrade_hands_old_rules_to_master_then_deletes_configmap(tmp_path):
     result, calls, _ = migrate(tmp_path, rules=RULES)
     assert result.returncode == 0, result.stderr
     # 先把旧规则放回容器里原来的路径，再执行迁移（同一个命令导入规则），成功后删掉旧 ConfigMap
-    assert calls[1] == ("-n ai-render-test exec -i deploy/kubedoor-master -c kubedoor-master -- "
+    assert calls[1] == ("-n kubedoor exec -i deploy/kubedoor-master -c kubedoor-master -- "
                         "sh -c mkdir -p /k8s_event/rules && cat > /k8s_event/rules/alert_rules.json")
     assert "general_settings migrate" in calls[2]
-    assert calls[3] == "-n ai-render-test delete configmap kubedoor-master-file-cfg --ignore-not-found"
+    assert calls[3] == "-n kubedoor delete configmap kubedoor-master-file-cfg --ignore-not-found"
     assert (tmp_path / "kc.log.rules").read_text(encoding="utf-8") == RULES
     assert "已删除 ConfigMap kubedoor-master-file-cfg" in result.stdout
 

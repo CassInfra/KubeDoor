@@ -109,7 +109,7 @@ Jstack：先显示线程栈，下载地址在最末尾（截图未滚动到底�
 
 ### Q：精简配置里找不到镜像、组件开关或其他高级参数？
 
-镜像仓库和版本放在 `deploy/install.sh` 顶部，独立执行 `sh install.sh` 或 `bash install.sh` 即可启动网页入口，无需 Python、额外配置文件或完整源码。其余运行默认值属于安装器内部，位于 `src/kubedoor-setup/resources/kubedoor.defaults.conf`；网页安装通过向导填写部署信息，启动目标用 `--context`、`--namespace` 指定。旧脚本仍允许在原 `kubedoor.conf` 中覆盖高级参数，并通过 `-c` 加载。
+镜像仓库和版本放在 `deploy/install.sh` 顶部，独立执行 `sh install.sh` 或 `bash install.sh` 即可启动网页入口，无需 Python、额外配置文件或完整源码。其余运行默认值属于安装器内部，位于 `src/kubedoor-setup/resources/kubedoor.defaults.conf`。网页安装通过向导填写部署信息。控制端固定安装在 `kubedoor` 命名空间，可以用 `--context` 选择目标集群。旧脚本仍允许在原 `kubedoor.conf` 中覆盖高级参数，并通过 `-c` 加载。
 
 ### Q：执行 install.sh 报错怎么处理？
 

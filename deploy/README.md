@@ -20,7 +20,7 @@ sh install.sh
 
 执行机器只需要 `sh`（或 `bash`）和已配置的 `kubectl`，不需要 Python、PyYAML、jq 或完整源码。脚本内嵌引导 YAML，通过 `kubectl apply` 创建资源。默认镜像面向 amd64 节点；其他架构需要使用对应架构的镜像。使用包含此安装能力的新版 setup、web、master、AI、alarm 镜像。
 
-命令使用当前 context，在 `kubedoor` 命名空间创建 Web、临时 setup 服务及必要权限。setup 在集群内生成安装密钥，脚本读取并打印密钥和访问地址。打开网页后按步骤操作：
+命令默认使用当前 context。控制端固定安装在 `kubedoor` 命名空间，脚本先在这里创建 Web、临时 setup 服务及必要权限。setup 在集群内生成安装密钥，脚本读取并打印密钥和访问地址。打开网页后按步骤操作：
 
 1. **环境检查**：核对目标集群及部署权限。
 2. **PostgreSQL**：填写地址、库名和凭据，点“测试连接”检查真实连接、认证及建表权限（库不存在时用该账号自动创建），结果显示在本页，通过后再点“继续”。SSL 默认禁用，需要加密连接时改选 SSL 模式。
@@ -35,7 +35,7 @@ sh install.sh
 
 - 创建这个绑定需要集群管理员权限；执行 `install.sh` 的身份没有该权限时只打印警告，控制端照常安装，第 6 步显示“未授予”，可在安装完成后到控制台上传 kubeconfig 接入本集群。
 - 用 `--setup-tag` 指定安装服务镜像时，版本不能低于脚本本身：旧版本的收尾任务不会删除这个绑定。
-- 全新安装发现同名绑定残留时会停止，确认不再使用后手工删除：`kubectl delete clusterrolebinding kubedoor-agent-installer-<命名空间>`。收尾前若有人手工删掉了 `kubedoor-agent-installer` 账号，绑定也需要这样手工删除。
+- 全新安装发现同名绑定残留时会停止，确认不再使用后手工删除：`kubectl delete clusterrolebinding kubedoor-agent-installer-kubedoor`。收尾前若有人手工删掉了 `kubedoor-agent-installer` 账号，绑定也需要这样手工删除。
 - 用 `--export` 导出的引导文件同样包含这个绑定，重新 `kubectl apply` 会重新授予该权限，只用于全新安装。
 
 **集群指标标签名必须与现有监控一致。** 全新部署可以保持 `origin_prometheus`；例如指标为 `cluster="prod-k8s"`，向导填写 `cluster`，接入 Agent 时集群标识填写 `prod-k8s`。新装 Agent 自动继承该标签名。远程读 / 写地址按类型自动生成（单机版 8428，集群版读 8481、写 8480）。各集群的 vmagent 直连第 3 步的远程写地址（账号口令放进目标集群的 Secret），这个地址需要能从各业务集群访问。
@@ -65,13 +65,15 @@ sh install.sh
 镜像仓库、KubeDoor 组件版本和第三方镜像都放在 [install.sh](install.sh) 顶部的镜像配置区，无需额外 `.conf` 文件。安装前可以直接改这里，或者用启动参数覆盖：
 
 ```bash
-sh install.sh --context production --namespace kubedoor --nodeport 30080
+sh install.sh --context production --nodeport 30080
 sh install.sh --image-repo registry.example.com/kubedoor --tag 2.7.0 \
   --image-pull-secret registry-pull
 sh install.sh --render     # 只预览引导资源，不连接集群、不生成凭据
 ```
 
 `--tag` 覆盖 setup、web、master、agent、AI、alarm 的共同版本；第三方组件仍使用脚本中的版本。拉取 Secret 必须已存在于目标命名空间。版本必须已经构建并发布到对应仓库。
+
+旧命令里的 `--namespace kubedoor` 仍可使用，也可以省略。传入其他命名空间会在调用 `kubectl` 前报错。
 
 首次启动会将版本配置传给 setup。`sh install.sh web` 也可使用，`web` 参数可以省略。安装完成后，普通重复运行保留原安装；更新控制端请显式使用下面的 `upgrade` 命令。
 
@@ -82,18 +84,18 @@ sh install.sh --render     # 只预览引导资源，不连接集群、不生成
 先查看升级计划、实际使用的 Deployment 补丁、旧配置的迁移和清理步骤，以及 Grafana 看板的同步：
 
 ```sh
-sh install.sh upgrade --context production --namespace kubedoor --dry-run
+sh install.sh upgrade --context production --dry-run
 ```
 
 备份 PostgreSQL 后，执行升级：
 
 ```sh
-sh install.sh upgrade --context production --namespace kubedoor \
+sh install.sh upgrade --context production \
   --backup kubedoor-before-2.7.0.yaml
 # 自动化执行时添加 --yes，表示已完成数据库备份并确认升级。
 ```
 
-`--context` 可以省略，默认使用当前 context；命名空间默认 `kubedoor`。脚本会打印实际位置和组件版本供确认。升级适用于旧脚本和网页向导创建的 Kubernetes 控制端；网页安装必须已经完成收尾。Docker 或自行改名的控制端 Deployment 需要按原部署方式维护。
+`--context` 可以省略，默认使用当前 context。脚本会打印实际位置和组件版本供确认。升级适用于由旧脚本或网页向导在 `kubedoor` 命名空间安装的 Kubernetes 控制端。网页安装必须已经完成收尾。Docker 或自行改名的控制端 Deployment 需要按原部署方式维护。
 
 升级同步更新已有的 `kubedoor-master`、`kubedoor-ai`、`kubedoor-alarm`、`kubedoor-web` 的**镜像和新版 Deployment 部署规范**，通过按名称合并的 strategic merge patch 加入卷、挂载、探针、更新策略等变更。镜像版本号没变时（例如同一版本重新构建了镜像），补丁不会改动 Deployment，脚本会滚动重启该组件，按 `imagePullPolicy: Always` 拉取这个版本最新的镜像。例如从 2.3.0 升级后，AI 会新增：
 
@@ -176,10 +178,10 @@ sh install.sh --export kubedoor-install.yaml
 kubectl apply -f kubedoor-install.yaml
 ```
 
-命名空间、镜像版本和端口选项同样适用于导出，例如：
+导出和预览的引导清单都固定使用 `kubedoor` 命名空间。导出时可以指定镜像版本和端口。
 
 ```sh
-sh install.sh --namespace kubedoor --tag 2.7.0 --nodeport 30080 \
+sh install.sh --tag 2.7.0 --nodeport 30080 \
   --export kubedoor-install.yaml
 ```
 
@@ -195,11 +197,11 @@ kubectl -n kubedoor get secret kubedoor-setup-auth \
 kubectl -n kubedoor get service kubedoor-web -o 'jsonpath={.spec.ports[0].nodePort}{"\n"}'
 ```
 
-打开 `http://<K8S 节点地址>:<上一步的 NodePort>`，输入安装密钥进入向导。指定其他命名空间时，请替换上述命令中的 `kubedoor`。
+打开 `http://<K8S 节点地址>:<上一步的 NodePort>`，输入安装密钥进入向导。
 
 手边没有 kubectl 时，把导出的文件导入 K8S 管理平台或云厂商控制台的「YAML 创建」部署，在平台里查看 Secret `kubedoor-setup-auth` 的 `SETUP_KEY`（安装密钥）和 Service `kubedoor-web` 的 NodePort；导出时加 `--nodeport` 固定端口会更方便。
 
-导出文件用于首次安装。完成安装后不要用它升级或恢复：再次应用会把 Web 配置改回引导配置。已有安装的进度查看及恢复继续使用 `sh install.sh`，并指定原来的 namespace 和 context。
+导出文件用于首次安装。完成安装后不要用它升级或恢复：再次应用会把 Web 配置改回引导配置。已有安装的进度查看及恢复继续使用 `sh install.sh`，并使用原来的 context。
 
 ## 准备外部数据库
 
@@ -231,7 +233,7 @@ docker compose up -d
 
 安装过程中刷新或关闭网页不会取消任务。失败时查看对应服务和检查项的原因，修复后在页面重试；不会把已有 KubeDoor 数据库当作空库重新初始化。
 
-如果停留在收尾阶段，修复镜像拉取或调度问题后，重新执行原来的 `sh install.sh`，保留原 context 和 namespace。命令会保留正在运行的收尾 Job，只重建本次安装中失败或缺失的收尾 Job。每次 Job 最长运行 10 分钟；恢复不重置数据库、不重新生成安装密钥。已完成的安装不会重新开放初始化。
+如果停留在收尾阶段，修复镜像拉取或调度问题后，重新执行原来的 `sh install.sh`，使用原来的 context。命令会保留正在运行的收尾 Job，只重建本次安装中失败或缺失的收尾 Job。每次 Job 最长运行 10 分钟；恢复不重置数据库、不重新生成安装密钥。已完成的安装不会重新开放初始化。
 
 ## 旧部署与内部资源
 

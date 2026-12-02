@@ -1,0 +1,40 @@
+# Keep the master permissions aligned with master_rbac_yaml in deploy/install.sh.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubedoor-master
+  namespace: '__NAMESPACE__'
+  labels:
+    app: kubedoor-master
+    app.kubernetes.io/part-of: kubedoor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubedoor-master-read
+  namespace: '__NAMESPACE__'
+  labels:
+    app.kubernetes.io/part-of: kubedoor
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubedoor-master-read
+  namespace: '__NAMESPACE__'
+  labels:
+    app.kubernetes.io/part-of: kubedoor
+subjects:
+  - kind: ServiceAccount
+    name: kubedoor-master
+    namespace: '__NAMESPACE__'
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubedoor-master-read

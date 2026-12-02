@@ -7,6 +7,8 @@ cd tools/legacy-install
 ./install.sh master -c /path/to/original/kubedoor.conf
 ```
 
+`master` 和 `render master` 固定使用 `kubedoor` 命名空间。配置中的 `NAMESPACE` 填写其他值会报错。
+
 新建测试配置时可复制本目录的 `kubedoor.conf.example`。旧配置中如有相邻 `.ai-secrets`，请一并保留。旧配置可备份到仓库内忽略目录 `.local/kubedoor/legacy-deploy/`；若使用该位置，可用 `-c ../../.local/kubedoor/legacy-deploy/kubedoor.conf` 指定。网页安装入口不读取此目录。
 
 运行默认值来自 `src/kubedoor-setup/resources/kubedoor.defaults.conf`；镜像版本来自 [deploy/install.sh](../../deploy/install.sh) 顶部的镜像配置区；用户配置最后加载并覆盖默认值。模板由网页安装器和旧脚本共用，不在此目录复制。

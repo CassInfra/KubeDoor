@@ -25,7 +25,7 @@ DRY_RUN=false
 BACKUP_FILE=kubedoor-upgrade-backup.yaml
 BACKUP_OVERRIDE=false
 REPO_OVERRIDE=false
-NAMESPACE=kubedoor
+readonly NAMESPACE=kubedoor
 KUBE_CONTEXT=
 IMAGE_PULL_SECRET=
 WEB_NODEPORT=
@@ -45,7 +45,6 @@ usage() {
         '  upgrade                升级已有控制端，默认使用本脚本内的发布版本' \
         '  --dry-run              查看版本、Deployment 变更、旧配置迁移和清理计划及 Grafana 看板同步，不修改集群、不写备份' \
         '  --backup FILE          升级前保存 Deployment、Nginx、Grafana 看板及旧配置（含 Secret），默认 kubedoor-upgrade-backup-<日期时间>.yaml；同名文件已存在时自动加序号，不覆盖' \
-        '  --namespace NAME       命名空间，默认 kubedoor' \
         '  --context NAME         kubectl context，默认当前 context' \
         '  --image-repo REPO      KubeDoor 镜像仓库' \
         '  --tag VERSION          统一设置 setup/web/master/agent/ai/alarm 版本' \
@@ -57,6 +56,7 @@ usage() {
         '  --render               仅预览模板；可安装文件请用 --export' \
         '  --export FILE          导出可直接 kubectl apply 的 YAML；- 表示标准输出' \
         '  -h, --help             显示帮助' \
+        '控制端固定使用 kubedoor 命名空间。' \
         '首次安装在网页填写数据库及管理员信息；重复运行保留原安装。' \
         '升级示例：sh install.sh upgrade --dry-run；sh install.sh upgrade --tag 2.7.0' \
         'upgrade 保留现有镜像仓库；--image-repo 可覆盖。请先备份 PostgreSQL。' \
@@ -69,7 +69,12 @@ while [ "$#" -gt 0 ]; do
         web|upgrade) ACTION=$1; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
         --backup) need_value "$@"; BACKUP_FILE=$2; BACKUP_OVERRIDE=true; shift 2 ;;
-        --namespace) need_value "$@"; NAMESPACE=$2; shift 2 ;;
+        --namespace)
+            # 兼容旧命令显式传入默认命名空间。
+            need_value "$@"
+            [ "$2" = "$NAMESPACE" ] || die '控制端命名空间固定为 kubedoor，无法指定其他命名空间'
+            shift 2
+            ;;
         --context) need_value "$@"; KUBE_CONTEXT=$2; shift 2 ;;
         --image-repo) need_value "$@"; IMAGE_REPO=$2; REPO_OVERRIDE=true; shift 2 ;;
         --tag) need_value "$@"; TAG_OVERRIDE=$2; shift 2 ;;
@@ -94,10 +99,6 @@ else
     [ "$DRY_RUN" = false ] && [ "$BACKUP_OVERRIDE" = false ] || die '--dry-run/--backup 仅用于 upgrade'
 fi
 
-validate_name() {
-    case "$1" in ''|*[!a-z0-9-]*|-*|*-) die "无效的名称：$1" ;; esac
-    [ "${#1}" -le 63 ] || die '名称不能超过 63 个字符'
-}
 validate_image() {
     case "$1" in ''|*[!A-Za-z0-9._:/@-]*) die '镜像地址包含不支持的字符' ;; esac
 }
@@ -105,7 +106,6 @@ validate_tag() {
     case "$1" in ''|[.-]*|*[!A-Za-z0-9_.-]*) die '镜像版本格式无效' ;; esac
     [ "${#1}" -le 128 ] || die '镜像版本不能超过 128 个字符'
 }
-validate_name "$NAMESPACE"
 if [ -n "$IMAGE_PULL_SECRET" ]; then
     case "$IMAGE_PULL_SECRET" in *[!a-z0-9.-]*|[.-]*|*[.-]) die '镜像拉取 Secret 名称无效' ;; esac
 fi
@@ -313,7 +313,6 @@ EOF
           readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 5}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           env:
-            - {name: SETUP_NAMESPACE, value: '$NAMESPACE'}
             - {name: SETUP_IMAGE, value: '$SETUP_IMAGE'}
             - {name: SETUP_DEFAULTS, value: '$DEFAULTS'}
             - {name: SETUP_IMAGE_REPO, value: '$IMAGE_REPO'}
@@ -402,6 +401,58 @@ AGENT_INSTALLER=kubedoor-agent-installer
 AGENT_BINDING=$AGENT_INSTALLER-$NAMESPACE
 AGENT_RESOURCES="ServiceAccount:$AGENT_INSTALLER ClusterRoleBinding:$AGENT_BINDING"
 
+# master 只读权限（镜像更新检查用）。setup 自己的 ServiceAccount 不管理 RBAC，
+# 所以由 install.sh 引导阶段（web / --export）创建，老版本升级时在这里补建。
+master_rbac_yaml() {
+    yaml <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubedoor-master
+  namespace: '$NAMESPACE'
+  labels:
+    app: kubedoor-master
+    app.kubernetes.io/part-of: kubedoor
+  annotations:
+    $OWNER: '${INSTALL_ID:-}'
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubedoor-master-read
+  namespace: '$NAMESPACE'
+  labels:
+    app.kubernetes.io/part-of: kubedoor
+  annotations:
+    $OWNER: '${INSTALL_ID:-}'
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubedoor-master-read
+  namespace: '$NAMESPACE'
+  labels:
+    app.kubernetes.io/part-of: kubedoor
+  annotations:
+    $OWNER: '${INSTALL_ID:-}'
+subjects:
+  - kind: ServiceAccount
+    name: kubedoor-master
+    namespace: '$NAMESPACE'
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubedoor-master-read
+EOF
+}
+
 write_bundle() {
     if [ "$EXPORT_MODE" = true ]; then
         yaml <<EOF
@@ -422,6 +473,8 @@ EOF
     for item in $RESOURCES $AGENT_RESOURCES; do
         printf '%s\n' '---'; resource_yaml "${item%%:*}" "${item#*:}"
     done
+    # master 只读权限（镜像更新检查用）：setup 自己的 ServiceAccount 不管理 RBAC，由引导脚本创建
+    printf '%s\n' '---'; master_rbac_yaml
 }
 export_id() (
     # 只用 shell 内建从系统随机设备取 128 bit 标识；标识不含任何安装凭据。
@@ -517,7 +570,6 @@ spec:
           image: '$SETUP_IMAGE'
           command: [python, -m, kubedoor_setup.finalize]
           env:
-            - {name: SETUP_NAMESPACE, value: '$NAMESPACE'}
             - {name: SETUP_INSTALLATION_ID, value: '$INSTALL_ID'}
 EOF
     if [ -n "$FINALIZER_PULL_SECRETS" ]; then
@@ -560,6 +612,7 @@ spec:
     rollingUpdate: null
   template:
     spec:
+      serviceAccountName: kubedoor-master
       containers:
       - name: kubedoor-master
         image: ${target}
@@ -936,6 +989,8 @@ upgrade_control() {
         read_phase
         [ "$PHASE" = succeeded ] || die '网页安装尚未完成，请先完成安装及收尾再升级'
     fi
+    # 老版本升级补建 master 只读 RBAC 时带上安装归属注解
+    INSTALL_ID=$(field ConfigMap kubedoor-setup-state '{.metadata.annotations.setup\.kubedoor\.io/installation-id}')
     context=$KUBE_CONTEXT
     [ -n "$context" ] || context=$(kc config current-context)
     printf '控制端升级：context=%s、namespace=%s\n' "$context" "$NAMESPACE"
@@ -947,7 +1002,7 @@ upgrade_control() {
         uid=$(field Deployment "$deployment" '{.metadata.uid}')
         if [ -z "$uid" ]; then
             case "$component" in
-                master|web) die "缺少 deployment/$deployment，请确认 context 和 namespace；upgrade 仅支持已有 Kubernetes 控制端" ;;
+                master|web) die "在 $NAMESPACE 命名空间找不到 deployment/$deployment，请确认 kubectl context" ;;
                 *) printf '跳过未安装组件：%s\n' "$deployment"; continue ;;
             esac
         fi
@@ -1020,6 +1075,8 @@ upgrade_control() {
     printf '%s\n' '升级会重建相关 Pod，master 重启期间 Agent 会重连；请安排维护窗口并先备份 PostgreSQL。'
     printf '%s\n' '补丁没有改动 Deployment 时（例如同一版本号重新构建了镜像），会滚动重启该组件，拉取这个版本最新的镜像。'
     if [ "$DRY_RUN" = true ]; then
+        printf '\n# master 只读权限（镜像更新检查用；老版本升级时补建，kubectl apply -f -）\n'
+        master_rbac_yaml
         for entry in $UPGRADE_PLAN; do
             deployment=${entry%%=*}
             target=${entry#*=}
@@ -1073,6 +1130,8 @@ upgrade_control() {
     (umask 077; set -C; printf '%s\n' "$backup_yaml" > "$BACKUP_FILE") ||
         die "无法创建升级备份 $BACKUP_FILE（目录不存在或不可写），尚未修改集群；请用 --backup 指定可写的位置"
     printf '已保存升级前资源：%s（含数据库连接等 Secret，请妥善保管；不含数据库备份）\n' "$BACKUP_FILE"
+    # 镜像更新检查需要 master 只读本命名空间的 Pod / Deployment；老版本升级时补建
+    master_rbac_yaml | kc -n "$NAMESPACE" apply -f - || die "创建 master 只读权限失败；备份：$BACKUP_FILE"
     if [ "$NGINX_PATCH" = true ]; then
         kc -n "$NAMESPACE" patch configmap nginx-config --type=merge --patch "$(upgrade_nginx_patch)" ||
             die '更新 Nginx 配置失败；已保留升级备份，请检查后重试'
@@ -1202,6 +1261,17 @@ case "$PHASE" in
                 fi
             fi
         done
+        # master 只读权限（镜像更新检查用）：setup 自己的 ServiceAccount 不管理 RBAC，由引导脚本创建。
+        # 三个对象都在时不重复 apply（重复运行不改任何资源）；缺任一个才补建。
+        master_rbac_missing=false
+        for item in ServiceAccount:kubedoor-master Role:kubedoor-master-read RoleBinding:kubedoor-master-read; do
+            uid=$(field "${item%%:*}" "${item#*:}" '{.metadata.uid}')
+            [ -n "$uid" ] || master_rbac_missing=true
+        done
+        if [ "$master_rbac_missing" = true ]; then
+            master_rbac_yaml | kc -n "$NAMESPACE" apply --server-side --field-manager=kubedoor-setup -f - || \
+                printf '%s\n' '警告：创建 master 只读权限失败；「镜像更新」检查将无法读取控制端组件，安装仍会继续' >&2
+        fi
         ;;
     *) printf '%s\n' '已有安装任务，保留当前进度和配置。' ;;
 esac

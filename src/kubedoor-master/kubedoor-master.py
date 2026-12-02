@@ -42,6 +42,7 @@ from notify import api as notify_api
 from notify import notify
 import image_tags_fetcher
 import image_settings
+import image_updates
 import installation_health
 from k8s_event import process_k8s_event_async, init_pg_tables_async
 from k8s_event import rules_api as event_rules_api
@@ -679,11 +680,12 @@ async def start_background_tasks(app):
     """启动后台任务"""
     app["heartbeat_task"] = asyncio.create_task(heartbeat_check())
     app["retention_task"] = asyncio.create_task(data_retention.retention_loop())  # 每天清理过期数据
+    app["image_update_task"] = asyncio.create_task(image_updates.check_loop())  # 每 4 小时检查镜像更新
 
 
 async def cleanup_background_tasks(app):
     """清理后台任务。逐个取消并等待,某个任务抛出 CancelledError 不影响后面的清理"""
-    for name in ("heartbeat_task", "retention_task", "load_balance_task"):
+    for name in ("heartbeat_task", "retention_task", "image_update_task", "load_balance_task"):
         task = app.get(name)
         if task is None:
             continue
@@ -1107,6 +1109,8 @@ logsearch_api.register_routes(app, clients)
 cluster_architecture_api.register_routes(app, clients)
 # 网页安装 / 修复 Agent(/api/admin/agent-installations/*,修复弹框的检查 /api/admin/agent-health)
 agent_install_api.register_routes(app, clients, call_agent_api)
+# 镜像更新检查(系统管理员；顶部通知图标 + 组件列表 + 手动检查 / 批量更新)
+image_updates.register_routes(app, clients, call_agent_api)
 
 # ==================== 消息通知(系统管理 → 消息通知 /api/admin/notification;kubedoor-alarm 取通道 /api/internal/notification) ====================
 notify_api.register_routes(app)

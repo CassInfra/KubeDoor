@@ -245,3 +245,36 @@ workbench:
   confirm2: ⚠️重复执行采集并更新不会导致重复写入数据，请放心使用，每次采集后都会自动将10天内最大资源消耗日的数据写入到管控表。
   confirm3: ⚠️每日凌晨1点会自动采集前一天的数据，并将10天内最大资源消耗日的数据更新到管控表，可在K8S的CronJobs中修改。
   initSuccess: Init success!
+
+imageUpdate:
+  updateTitle: "Image updates ({count} available)"
+  title: Image Updates
+  subtitle: "Auto check every 4 hours · Last check: {time}"
+  check: Check now
+  checking: "Checking..."
+  checkSuccess: Check completed
+  checkFailed: Check failed
+  loadFailed: Failed to load image updates
+  requestFailed: Request failed, please try again later
+  empty: No results yet. Click "Check now" to start
+  notChecked: Not checked yet
+  update: Update
+  applySuccess: "{name} updated"
+  applyFailed: Update failed
+  confirmTitle: Update Image
+  controlPlaneWarning: " (the control plane will be briefly interrupted; you may need to refresh the page)"
+  sameTagConfirm: Restart {name} to pull the new image
+  diffTagConfirm: Update from {from} to {to}
+  batchTitle: Batch Update Agent Images
+  batchSummary: Select clusters to update the Agent image. Offline or unknown clusters are not selectable
+  noSelectable: No clusters available for update
+  batchUpdate: "Update ({count})"
+  batchSuccess: "{count} clusters updated: {envs}"
+  batchFailed: "Update failed: {detail}"
+  cluster: Cluster
+  columns:
+    component: Component
+    status: Status
+    current: Current
+    latest: Latest
+    action: Actions

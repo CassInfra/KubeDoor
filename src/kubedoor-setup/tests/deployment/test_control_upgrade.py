@@ -140,7 +140,7 @@ def test_generated_master_patch_drops_rules_mount_but_keeps_it_until_cleanup():
 def test_upgrade_230_adds_cache_and_preserves_live_configuration(tmp_path, shell):
     cluster = ShellCluster(tmp_path, legacy_objects())
     before = cluster.read()["objects"]
-    result = cluster.run("upgrade", "--yes", "--context", "production", "--namespace", "custom", shell=shell)
+    result = cluster.run("upgrade", "--yes", "--context", "production", shell=shell)
     assert result.returncode == 0, result.stderr
     after = cluster.read()["objects"]
     backup = documents(latest_backup(tmp_path).read_text(encoding="utf-8"))
@@ -186,7 +186,7 @@ def test_upgrade_230_adds_cache_and_preserves_live_configuration(tmp_path, shell
     assert "location /custom { return 200; }" in nginx
     assert "access_log /var/log/nginx/access.log ai_safe;" in nginx
     calls = cluster.read()["calls"]
-    assert all(call["args"][:4] == ["--context", "production", "-n", "custom"] for call in calls)
+    assert all(call["args"][:4] == ["--context", "production", "-n", "kubedoor"] for call in calls)
     first_write = next(i for i, call in enumerate(calls) if call in cluster.mutations())
     assert len([call for call in calls[:first_write] if "--dry-run=server" in call["command"]]) == 4
     assert "kubedoor-setup" not in " ".join(" ".join(call["command"]) for call in cluster.mutations())
@@ -555,6 +555,11 @@ def dashboard_maps(objects):
     return {key: obj for key, obj in objects.items() if key.startswith("configmap/kubedoor-dash-")}
 
 
+def dashboard_applies(calls):
+    return [call for call in calls if call["command"][0] == "apply"
+            and any(obj["kind"] == "ConfigMap" for obj in call.get("objects", []))]
+
+
 def test_upgrade_syncs_grafana_dashboards_keeping_the_installed_tag_key(tmp_path):
     cluster = ShellCluster(tmp_path, with_grafana(legacy_objects()))
     before = cluster.read()["objects"]
@@ -568,7 +573,7 @@ def test_upgrade_syncs_grafana_dashboards_keeping_the_installed_tag_key(tmp_path
     assert f"{TAG_KEY}（沿用集群里现有的看板）" in result.stderr
     assert after["deployment/kubedoor-dash"] == before["deployment/kubedoor-dash"]  # 挂载齐全，不动
     calls = cluster.read()["calls"]
-    applies = [call for call in calls if call["command"][0] == "apply"]
+    applies = dashboard_applies(calls)
     assert len(applies) == 1
     assert {"--server-side", "--force-conflicts", "--field-manager=kubedoor-upgrade"} <= set(applies[0]["command"])
     assert sorted(obj["metadata"]["name"] for obj in applies[0]["objects"]) == [dashboard_name(p) for p in DASHBOARDS]
@@ -622,7 +627,10 @@ def test_unchanged_dashboards_are_not_rewritten(tmp_path):
     result = cluster.run("upgrade", "--yes")
     assert result.returncode == 0, result.stderr
     assert "看板没有变化" in result.stdout
-    assert not any(call["command"][0] == "apply" for call in cluster.read()["calls"])
+    # 唯一的 apply 是升级时补建的 master 只读 RBAC（镜像更新检查用），不碰看板 ConfigMap
+    applies = [call for call in cluster.read()["calls"] if call["command"][0] == "apply"]
+    assert len(applies) == 1
+    assert {obj["kind"] for obj in applies[0]["objects"]} == {"ServiceAccount", "Role", "RoleBinding"}
     assert dashboard_maps(cluster.read()["objects"]) == dashboard_maps(before)
 
 
@@ -640,7 +648,7 @@ def test_dashboard_sync_failure_only_warns_and_the_upgrade_finishes(tmp_path, fa
     assert after["deployment/kubedoor-dash"] == before["deployment/kubedoor-dash"]
     if failure == "old-master":
         assert dashboard_maps(after) == dashboard_maps(before)
-        assert not any(call["command"][0] == "apply" for call in cluster.read()["calls"])
+        assert dashboard_applies(cluster.read()["calls"]) == []
 
 
 def test_preview_shows_dashboard_sync_without_mutations(tmp_path):

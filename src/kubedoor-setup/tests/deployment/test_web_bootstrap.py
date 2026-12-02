@@ -183,7 +183,7 @@ def test_selection_saved_by_previous_wizard_still_renders_grafana(config):
 
 
 def test_bootstrap_has_only_web_installer_and_scoped_permissions():
-    resources = render_bootstrap("--namespace", "example", "--nodeport", "31234")
+    resources = render_bootstrap("--namespace", "kubedoor", "--nodeport", "31234")
     workloads = [obj for obj in resources if obj["kind"] == "Deployment"]
     assert {obj["metadata"]["name"] for obj in workloads} == {"kubedoor-web", "kubedoor-setup"}
     # 唯一的集群级资源：Agent 安装账号的 cluster-admin 绑定（第 6 步签发短期令牌使用，收尾时删除）
@@ -191,18 +191,20 @@ def test_bootstrap_has_only_web_installer_and_scoped_permissions():
     assert len(cluster_scoped) == 1
     binding = cluster_scoped[0]
     assert binding["kind"] == "ClusterRoleBinding"
-    assert binding["metadata"]["name"] == "kubedoor-agent-installer-example"
+    assert binding["metadata"]["name"] == "kubedoor-agent-installer-kubedoor"
     assert "namespace" not in binding["metadata"]
     assert binding["metadata"]["annotations"] == {OWNER: "preview"}
     assert binding["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "kubedoor-setup"
     assert binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"}
-    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "kubedoor-agent-installer", "namespace": "example"}]
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "kubedoor-agent-installer", "namespace": "kubedoor"}]
     accounts = {obj["metadata"]["name"] for obj in resources if obj["kind"] == "ServiceAccount"}
-    assert accounts == {"kubedoor-setup", "kubedoor-setup-finalizer", "kubedoor-agent-installer"}
-    # 两个 RoleBinding 只绑定各自同名账号，安装账号不跑任何工作负载
+    # kubedoor-master 是控制端只读账号（镜像更新检查），由引导脚本创建，不跑安装服务
+    assert accounts == {"kubedoor-setup", "kubedoor-setup-finalizer", "kubedoor-agent-installer", "kubedoor-master"}
+    # 两个 RoleBinding 只绑定各自同名账号；master 的绑定指向 kubedoor-master；安装账号不跑任何工作负载
     for obj in resources:
         if obj["kind"] == "RoleBinding":
-            assert obj["subjects"] == [{"kind": "ServiceAccount", "name": obj["metadata"]["name"], "namespace": "example"}]
+            subject = "kubedoor-master" if obj["metadata"]["name"] == "kubedoor-master-read" else obj["metadata"]["name"]
+            assert obj["subjects"] == [{"kind": "ServiceAccount", "name": subject, "namespace": "kubedoor"}]
     assert all(obj["spec"]["template"]["spec"].get("serviceAccountName") != "kubedoor-agent-installer" for obj in workloads)
     roles = {obj["metadata"]["name"]: obj["rules"] for obj in resources if obj["kind"] == "Role"}
     assert all("*" not in rule["verbs"] and "*" not in rule["resources"] for rules in roles.values() for rule in rules)
@@ -214,6 +216,10 @@ def test_bootstrap_has_only_web_installer_and_scoped_permissions():
                and rule["verbs"] == ["create"] for rule in token_rules)
     setup_resources = {name for rule in roles["kubedoor-setup"] for name in rule["resources"]}
     assert not {"serviceaccounts", "roles", "rolebindings", "clusterroles", "clusterrolebindings"} & setup_resources
+    # master 只读权限只能 get/list Pod 和 Deployment，不能写
+    master_rules = roles["kubedoor-master-read"]
+    assert {frozenset(rule["verbs"]) for rule in master_rules} == {frozenset({"get", "list"})}
+    assert {frozenset(rule["resources"]) for rule in master_rules} == {frozenset({"pods"}), frozenset({"deployments"})}
     account_rule = next(rule for rule in roles["kubedoor-setup-finalizer"] if rule["resources"] == ["serviceaccounts"])
     assert account_rule["resourceNames"] == ["kubedoor-agent-installer"] and account_rule["verbs"] == ["get", "delete"]
     web = next(obj for obj in workloads if obj["metadata"]["name"] == "kubedoor-web")
@@ -226,11 +232,12 @@ def test_bootstrap_has_only_web_installer_and_scoped_permissions():
 def test_standalone_render_uses_no_other_programs_or_configuration(tmp_path, shell):
     cluster = ShellCluster(tmp_path)
     (tmp_path / "kubedoor.conf").write_text("exit 99\n", encoding="utf-8")
-    result = cluster.run("web", "--render", "--namespace", "web-test", shell=shell)
+    result = cluster.run("web", "--render", shell=shell)
     assert result.returncode == 0, result.stderr
     objects = documents(result.stdout)
-    assert objects
-    assert all(obj["metadata"].get("namespace", "web-test") == "web-test" for obj in objects)
+    assert [obj["metadata"]["name"] for obj in objects if obj["kind"] == "Namespace"] == ["kubedoor"]
+    assert {obj["metadata"]["namespace"] for obj in objects
+            if obj["kind"] not in ("Namespace", "ClusterRoleBinding")} == {"kubedoor"}
     assert not any(obj["kind"] == "Secret" for obj in objects)
     assert cluster.read()["calls"] == []
 
@@ -244,8 +251,12 @@ def test_standalone_install_and_repeat_preserve_resources_and_credentials(tmp_pa
     assert "test-install-key" in first.stdout
     assert {obj["metadata"]["name"] for obj in saved["objects"].values() if obj["kind"] == "Deployment"} == {"kubedoor-web", "kubedoor-setup"}
     for obj in saved["objects"].values():
-        if obj["kind"] != "Namespace":
+        if obj["kind"] == "Namespace":
+            assert obj["metadata"]["name"] == "kubedoor"
+        else:
             assert obj["metadata"]["annotations"][OWNER] == INSTALL_ID
+            if obj["kind"] != "ClusterRoleBinding":
+                assert obj["metadata"]["namespace"] == "kubedoor"
     mutations = len(cluster.mutations())
     second = cluster.run("--yes", "--tag", "should-not-replace", shell=shell)
     assert second.returncode == 0, second.stderr
@@ -319,6 +330,19 @@ def test_invalid_options_never_mutate_a_cluster(tmp_path, args):
     result = cluster.run(*args)
     assert result.returncode != 0
     assert cluster.mutations() == []
+
+
+@pytest.mark.parametrize("args", [("web", "--yes"), ("upgrade", "--yes"), ("upgrade", "--dry-run"),
+                                  ("--render",), ("--export", "install.yaml")])
+def test_control_namespace_override_is_rejected_before_side_effects(tmp_path, args):
+    cluster = ShellCluster(tmp_path)
+    result = cluster.run(*args, "--namespace", "custom")
+    assert result.returncode != 0
+    assert "控制端命名空间固定为 kubedoor" in result.stderr
+    assert result.stdout == ""
+    assert cluster.read()["calls"] == []
+    assert not (tmp_path / "install.yaml").exists()
+    assert not list(tmp_path.glob("kubedoor-upgrade-backup*.yaml"))
 
 
 def test_completed_bootstrap_does_not_reopen_installer(tmp_path):
@@ -449,19 +473,12 @@ def test_failed_cluster_reads_never_look_like_missing_resources(tmp_path, resour
     assert cluster.mutations() == []
 
 
-def test_yaml_preserves_numeric_namespace_and_boolean_like_secret_name(tmp_path):
+def test_yaml_preserves_boolean_like_secret_name(tmp_path):
     cluster = ShellCluster(tmp_path)
-    result = cluster.run("--render", "--namespace", "123", "--image-pull-secret", "true")
+    result = cluster.run("--render", "--image-pull-secret", "true")
     assert result.returncode == 0, result.stderr
     resources = documents(result.stdout)
     for obj in resources:
-        if obj["kind"] == "Namespace":
-            assert obj["metadata"]["name"] == "123"
-        elif obj["kind"] == "ClusterRoleBinding":
-            assert obj["metadata"]["name"] == "kubedoor-agent-installer-123"
-            assert obj["subjects"][0]["namespace"] == "123"
-        else:
-            assert obj["metadata"]["namespace"] == "123"
         if obj["kind"] == "Deployment":
             assert obj["spec"]["template"]["spec"]["imagePullSecrets"] == [{"name": "true"}]
 

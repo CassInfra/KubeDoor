@@ -65,7 +65,7 @@ def test_nginx_delegates_authentication_to_master(tmp_path):
     assert "auth_request /_kd_auth/grafana;" in grafana and "X-WEBAUTH-ROLE $kd_grafana_role" in grafana
     assert "X-WEBAUTH-USER $kd_user" in grafana and "$connection_upgrade" in grafana
     alert = block(conf, "location = /api/custom_alert")
-    assert "auth_request /_kd_auth/alert;" in alert and "proxy_pass http://kubedoor-alarm.ai-render-test:80;" in alert
+    assert "auth_request /_kd_auth/alert;" in alert and "proxy_pass http://kubedoor-alarm.kubedoor:80;" in alert
     # 登录、改密、账号管理的请求体里有明文口令,不能进访问日志
     main_log = conf.split("log_format main", 1)[1].split(";", 1)[0]
     assert "$request_body" not in main_log and "$kd_log_body" in main_log and "$kd_user" in main_log

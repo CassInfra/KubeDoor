@@ -245,3 +245,36 @@ workbench:
   confirm2: ⚠️重复执行采集并更新不会导致重复写入数据，请放心使用，每次采集并更新后都会自动将10天内最大资源消耗日的数据更新到管控表。
   confirm3: ⚠️每日凌晨1点会自动采集前一天的数据，并将10天内最大资源消耗日的数据更新到管控表，可在K8S的CronJobs中修改。
   initSuccess: 采集并更新成功!
+
+imageUpdate:
+  updateTitle: "镜像更新（{count} 个可更新）"
+  title: 镜像更新
+  subtitle: 每 4 小时自动检查 · 上次检查：{time}
+  check: 手动检查
+  checking: "检查中..."
+  checkSuccess: 检查完成
+  checkFailed: 检查失败
+  loadFailed: 读取镜像更新失败
+  requestFailed: 请求失败，请稍后重试
+  empty: 还没有检查结果，点手动检查开始
+  notChecked: 尚未检查
+  update: 更新
+  applySuccess: "{name} 更新成功"
+  applyFailed: 更新失败
+  confirmTitle: 更新镜像
+  controlPlaneWarning: "（控制端会短暂中断，页面可能需要刷新）"
+  sameTagConfirm: 将重启 {name} 以拉取新镜像
+  diffTagConfirm: 从 {from} 更新到 {to}
+  batchTitle: 批量更新 Agent 镜像
+  batchSummary: 选择要更新 Agent 镜像的集群，离线或状态未知的集群不可选
+  noSelectable: 没有可更新的集群
+  batchUpdate: "更新 ({count})"
+  batchSuccess: "{count} 个集群更新成功：{envs}"
+  batchFailed: "更新失败：{detail}"
+  cluster: 集群
+  columns:
+    component: 组件
+    status: 状态
+    current: 当前
+    latest: 最新
+    action: 操作

@@ -15,9 +15,9 @@ sh install.sh
 # 也支持：bash install.sh
 ```
 
-脚本兼容 POSIX `sh` 和 `bash`，通过内嵌 YAML 与 `kubectl apply` 启动 Web、setup 及必要权限。setup 在集群内生成安装密钥，脚本读取并打印实际 Web 地址和密钥。安装机器不需要 Python、jq、独立配置文件或完整源码。命名空间默认 `kubedoor`；镜像仓库、版本和第三方镜像放在脚本顶部，可用参数覆盖。运行时模板和看板随安装服务镜像发布，用户无需编辑。
+脚本兼容 POSIX `sh` 和 `bash`，通过内嵌 YAML 与 `kubectl apply` 启动 Web、setup 及必要权限。setup 在集群内生成安装密钥，脚本读取并打印实际 Web 地址和密钥。安装机器不需要 Python、jq、独立配置文件或完整源码。控制端固定安装在 `kubedoor` 命名空间。镜像仓库、版本和第三方镜像放在脚本顶部，可用参数覆盖。运行时模板和看板随安装服务镜像发布，用户无需编辑。
 
-首版专注于将控制端装到 **Web 所在 K8S 集群与命名空间**，自动识别部署身份，不额外要求上传控制端 kubeconfig。其他业务集群在安装完成后由已有的 Agent 安装页面接入。旧配置式入口保留在 `tools/legacy-install/`，继续供已有部署维护使用。
+控制端安装在 **Web 所在 K8S 集群**，安装器自动识别部署身份，无需上传控制端 kubeconfig。其他业务集群在安装完成后由已有的 Agent 安装页面接入。旧配置式入口保留在 `tools/legacy-install/`，继续供已有部署维护使用。
 
 ## 安装流程
 

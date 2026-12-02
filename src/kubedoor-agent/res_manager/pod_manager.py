@@ -162,6 +162,27 @@ def _pod_ready(status: Dict[str, Any] | None) -> bool:
     return bool(containers) and all(cs.get("ready") for cs in containers)
 
 
+def _pod_image(spec: Dict[str, Any] | None, status: Dict[str, Any] | None) -> tuple[str, str, str]:
+    """第一个容器的镜像、运行时 imageID 和 Pod 启动时间,给 KubeDoor 的镜像更新检查用。
+
+    imageID 是容器运行时给的镜像 digest(docker 带 docker-pullable:// 前缀,containerd 可能是
+    repo@sha256 或裸 sha256),master 那边统一归一化后和仓库里的 digest 比较。
+    """
+    containers = (spec or {}).get("containers") or []
+    start_time = (status or {}).get("startTime") or ""
+    if not containers:
+        # spec 里没有容器（脏数据 / 还没渲染完）时不能随便拿第一个 containerStatus 的 imageID
+        return "", "", start_time
+    image = containers[0].get("image", "")
+    image_id = ""
+    for container_status in (status or {}).get("containerStatuses") or []:
+        if container_status.get("name") != containers[0].get("name"):
+            continue
+        image_id = container_status.get("imageID") or ""
+        break
+    return image, image_id, start_time
+
+
 def _get_controlled_by(pod: Dict[str, Any]) -> str:
     """获取Pod的上级控制器（Controlled By）。"""
     owners = (pod.get("metadata") or {}).get("ownerReferences") or []
@@ -201,6 +222,7 @@ def _render_pod_list(
             phase = status.get("reason") or "Failed"
             status_message = status.get("message") or ""
 
+        image, image_id, start_time = _pod_image(spec, status)
         if simple:
             result.append(
                 {
@@ -211,6 +233,9 @@ def _render_pod_list(
                     "node_name": spec.get("nodeName") if spec is not None else "",
                     "restart_count": restart_count,
                     "controlled_by": controlled_by,
+                    "image": image,
+                    "image_id": image_id,
+                    "start_time": start_time,
                 }
             )
             continue
@@ -236,6 +261,9 @@ def _render_pod_list(
                 "status_message": status_message,
                 "current_cpu_cores": cpu_cores,
                 "current_memory_mb": memory_mb,
+                "image": image,
+                "image_id": image_id,
+                "start_time": start_time,
             }
         )
     return json.dumps({"success": True, "data": result, "total": len(result)})

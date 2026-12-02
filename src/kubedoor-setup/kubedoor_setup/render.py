@@ -246,7 +246,10 @@ def render_master(config: dict, secrets: dict, namespace: str, defaults: dict | 
         template = obj["spec"]["template"] if obj["kind"] == "Deployment" else obj["spec"]["jobTemplate"]["spec"]["template"]
         template.setdefault("metadata", {}).setdefault("annotations", {})["checksum/config"] = digest
         pod = template["spec"]
-        pod["automountServiceAccountToken"] = False
+        # master 用自己的 ServiceAccount 读 kubedoor 命名空间的 Pod / Deployment（镜像更新检查），
+        # 需要 token；其余工作负载保持不挂载 token
+        if not pod.get("serviceAccountName"):
+            pod["automountServiceAccountToken"] = False
         if values.get("IMAGE_PULL_SECRET"):
             pod["imagePullSecrets"] = [{"name": values["IMAGE_PULL_SECRET"]}]
         for container in pod.get("containers", []):

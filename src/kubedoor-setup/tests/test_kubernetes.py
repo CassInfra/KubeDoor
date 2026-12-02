@@ -6,6 +6,11 @@ import pytest
 from kubedoor_setup.kubernetes import Kubernetes, workload_ready
 
 
+def test_setup_namespace_is_fixed_even_with_legacy_environment_override(monkeypatch):
+    monkeypatch.setenv('SETUP_NAMESPACE', 'custom')
+    assert Kubernetes().namespace == 'kubedoor'
+
+
 def healthy():
     return {'kind': 'Deployment', 'metadata': {'generation': 4},
             'spec': {'replicas': 2, 'template': {'metadata': {'annotations': {'checksum/config': 'current'}}}},

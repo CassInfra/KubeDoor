@@ -1,6 +1,4 @@
 """Run the first-install HTTP server without importing the master application."""
-import os
-
 from aiohttp import web
 
 from .api import create_app
@@ -11,7 +9,7 @@ from .runner import InstallRunner
 
 
 async def application():
-    k8s = Kubernetes(os.environ.get('SETUP_NAMESPACE', 'kubedoor'))
+    k8s = Kubernetes()
     await k8s.open()
     repo = Repository(k8s)
     try:

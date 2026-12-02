@@ -30,7 +30,7 @@ def setup_config(tmp_path, mcp, extra=()):
     fake.chmod(0o755)
     config = tmp_path / "test.conf"
     lines = [
-        "NAMESPACE=ai-render-test", "IMAGE_REPO=example.invalid/kubedoor",
+        "IMAGE_REPO=example.invalid/kubedoor",
         "TAG_AI=rename-test",
         "PG_HOST=pg.example.invalid", "PG_PORT=5432", "PG_USER=tester",
         "PG_PASSWORD=test-password", "PG_DATABASE=test", "PROM_K8S_TAG_KEY=k8s",
@@ -79,7 +79,7 @@ def test_ai_always_rendered_and_mcp_toggle(tmp_path, mcp, extra):
     proxy = web["data"]["nginx.conf"]
     assert 'location ^~ /api/ai/ {' in proxy
     assert ('location ~ ^/(mcp|sse|messages)' in proxy) == expect_mcp
-    assert "proxy_pass http://kubedoor-ai.ai-render-test:8000;" in proxy
+    assert "proxy_pass http://kubedoor-ai.kubedoor:8000;" in proxy
     assert "kubedoor-mcp" not in proxy
     assert "location ^~ /api/ai/internal/" in proxy
     safe_log = web["data"]["nginx.conf"].split("log_format ai_safe", 1)[1].split(";", 1)[0]

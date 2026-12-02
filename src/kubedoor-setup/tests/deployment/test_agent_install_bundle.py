@@ -178,7 +178,7 @@ def test_master_uses_external_metrics_without_deploying_storage(tmp_path):
     assert all(name != "victoria-metrics" for _, name in docs)
     assert all(kind != "PersistentVolumeClaim" for kind, _ in docs)
     assert not (tmp_path / "rendered" / "70-victoria-metrics.yaml").exists()
-    assert "victoria-metrics.ai-render-test" not in json.dumps(list(docs.values()))
+    assert "victoria-metrics.kubedoor" not in json.dumps(list(docs.values()))
 
 
 @pytest.mark.parametrize("role,missing", [("master", "PROM_URL"), ("agent", "REMOTE_WRITE_URL")])

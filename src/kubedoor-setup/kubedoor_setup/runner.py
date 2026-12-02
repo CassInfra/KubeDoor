@@ -180,8 +180,7 @@ def finalizer_job(setup, namespace, installation_id):
                  'spec': {'restartPolicy': 'OnFailure', 'serviceAccountName': 'kubedoor-setup-finalizer',
                           'containers': [{'name': 'finalize', 'image': image,
                                           'command': ['python', '-m', 'kubedoor_setup.finalize'],
-                                          'env': [{'name': 'SETUP_NAMESPACE', 'value': namespace},
-                                                  {'name': 'SETUP_INSTALLATION_ID', 'value': installation_id}]}],
+                                          'env': [{'name': 'SETUP_INSTALLATION_ID', 'value': installation_id}]}],
                           **({'imagePullSecrets': pod['imagePullSecrets']} if pod.get('imagePullSecrets') else {})}}}}
 
 

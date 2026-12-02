@@ -213,7 +213,7 @@ elif verb in ("apply", "create"):
         objects[object_key] = obj
         if obj["kind"] == "Deployment" and metadata["name"] == "kubedoor-setup":
             objects["secret/kubedoor-setup-auth"] = {
-                "kind": "Secret", "metadata": {"name": "kubedoor-setup-auth", "annotations": {OWNER: ID}},
+                "kind": "Secret", "metadata": {"name": "kubedoor-setup-auth", "namespace": namespace, "annotations": {OWNER: ID}},
                 "data": {"SETUP_KEY": base64.b64encode(b"test-install-key").decode()},
             }
         if obj["kind"] == "Service" and metadata["name"] == "kubedoor-web":

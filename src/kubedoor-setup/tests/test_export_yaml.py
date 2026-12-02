@@ -29,20 +29,21 @@ def bundle_id(objects):
 def test_export_file_is_standalone_and_uses_selected_images(tmp_path, shell):
     cluster = ShellCluster(tmp_path)
     output = tmp_path / 'first install.yaml'
-    result = cluster.run('--export', output.name, '--namespace', 'exported-kd',
+    result = cluster.run('--export', output.name,
                          '--nodeport', '31234', '--tag', 'export-test',
                          '--setup-tag', 'setup-export', '--image-pull-secret', 'pull-key', shell=shell)
     assert result.returncode == 0, result.stderr
     objects = documents(output.read_text(encoding='utf-8'))
     bundle_id(objects)
     assert not any(obj['kind'] == 'Secret' for obj in objects)
-    assert {obj['metadata']['namespace'] for obj in objects if obj['kind'] not in ('Namespace', 'ClusterRoleBinding')} == {'exported-kd'}
+    assert [obj['metadata']['name'] for obj in objects if obj['kind'] == 'Namespace'] == ['kubedoor']
+    assert {obj['metadata']['namespace'] for obj in objects if obj['kind'] not in ('Namespace', 'ClusterRoleBinding')} == {'kubedoor'}
     resources = {(obj['kind'], obj['metadata']['name']): obj for obj in objects}
     # 导出文件同样包含 Agent 安装账号和它的临时集群权限，绑定名称带命名空间
-    binding = resources['ClusterRoleBinding', 'kubedoor-agent-installer-exported-kd']
-    assert binding['subjects'] == [{'kind': 'ServiceAccount', 'name': 'kubedoor-agent-installer', 'namespace': 'exported-kd'}]
+    binding = resources['ClusterRoleBinding', 'kubedoor-agent-installer-kubedoor']
+    assert binding['subjects'] == [{'kind': 'ServiceAccount', 'name': 'kubedoor-agent-installer', 'namespace': 'kubedoor'}]
     assert ('ServiceAccount', 'kubedoor-agent-installer') in resources
-    assert resources['ConfigMap', 'kubedoor-setup-state']['data']['agent-installer'] == 'kubedoor-agent-installer-exported-kd'
+    assert resources['ConfigMap', 'kubedoor-setup-state']['data']['agent-installer'] == 'kubedoor-agent-installer-kubedoor'
     assert resources['Service', 'kubedoor-web']['spec']['ports'][0]['nodePort'] == 31234
     setup = resources['Deployment', 'kubedoor-setup']['spec']['template']['spec']
     assert setup['imagePullSecrets'] == [{'name': 'pull-key'}]

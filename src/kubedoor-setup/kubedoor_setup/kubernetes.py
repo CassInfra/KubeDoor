@@ -98,7 +98,7 @@ def workload_ready(current, expected=None):
 
 class Kubernetes:
     def __init__(self, namespace=None, *, server=None, token_path=None, ca_path=None):
-        self.namespace = namespace or os.environ.get('SETUP_NAMESPACE', 'kubedoor')
+        self.namespace = namespace or 'kubedoor'
         host = os.environ.get('KUBERNETES_SERVICE_HOST', 'kubernetes.default.svc')
         if ':' in host and not host.startswith('['):
             host = '[' + host + ']'

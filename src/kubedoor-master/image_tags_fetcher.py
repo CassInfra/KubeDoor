@@ -179,6 +179,64 @@ class ImageTagsFetcher:
 
         return {'tags': tags_list, 'current_tag_info': current_tag_info}
 
+    def get_tag_digest(self, k8s_name: str, image_url: str, tag: str) -> str:
+        """取指定 tag 的 digest。Registry v2 不通时（私有 SWR / ACR / Harbor）用这里的 SDK / API 兜底。"""
+        image_info = self._parse_image_url(image_url)
+        registry_type = self._determine_registry_type(image_url)
+        credentials = self._get_credentials(k8s_name, image_info['domain'])
+        try:
+            if registry_type == 'acr':
+                return self._get_acr_tag_digest(image_info, credentials, tag)
+            if registry_type == 'swr':
+                return self._get_swr_tag_digest(image_info, credentials, tag)
+            return self._get_harbor_tag_digest(image_info, credentials, tag)
+        except Exception as exc:
+            logger.warning(f'获取镜像 digest 失败：{image_url}:{tag}: {type(exc).__name__}: {exc}')
+            return ''
+
+    def _get_acr_tag_digest(self, image_info: Dict[str, str], credentials: Dict[str, str], tag: str) -> str:
+        region = self._extract_region_from_domain(image_info['domain'])
+        client = AcsClient(credentials['ak'], credentials['sk'], region)
+        request = GetRepoTagsRequest.GetRepoTagsRequest()
+        request.set_RepoNamespace(image_info['namespace'])
+        request.set_RepoName(image_info['repository'])
+        request.set_PageSize('100')
+        request.set_endpoint(f'cr.{region}.aliyuncs.com')
+        response = json.loads(client.do_action_with_exception(request))
+        for tag_info in (response.get('data') or {}).get('tags') or []:
+            if tag_info.get('tag') == tag:
+                return tag_info.get('digest') or ''
+        return ''
+
+    def _get_swr_tag_digest(self, image_info: Dict[str, str], credentials: Dict[str, str], tag: str) -> str:
+        region = self._extract_region_from_domain(image_info['domain'])
+        client = (SwrClient.new_builder()
+                  .with_credentials(BasicCredentials(credentials['ak'], credentials['sk']))
+                  .with_region(SwrRegion.value_of(region))
+                  .build())
+        request = ListRepositoryTagsRequest()
+        request.namespace = image_info['namespace']
+        request.repository = image_info['repository']
+        request.offset = '0'
+        request.limit = '100'
+        request.order_column = 'updated_at'
+        request.order_type = 'desc'
+        response = client.list_repository_tags(request)
+        for tag_info in response.body or []:
+            name = getattr(tag_info, 'tag', '') or getattr(tag_info, 'Tag', '')
+            if name == tag:
+                return getattr(tag_info, 'digest', '') or ''
+        return ''
+
+    def _get_harbor_tag_digest(self, image_info: Dict[str, str], credentials: Dict[str, str], tag: str) -> str:
+        url = (f"https://{image_info['domain']}/api/v2.0/projects/{image_info['namespace']}"
+               f"/repositories/{image_info['repository']}/artifacts/{tag}")
+        auth_string = f"{credentials['ak']}:{credentials['sk']}"
+        headers = {'Authorization': 'Basic ' + base64.b64encode(auth_string.encode('ascii')).decode('ascii')}
+        response = requests.get(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        return (response.json() or {}).get('digest') or ''
+
     def _get_acr_tags(self, image_info: Dict[str, str], credentials: Dict[str, str]) -> List[Tuple[str, str]]:
         """获取阿里云ACR镜像标签"""
         try:

@@ -102,6 +102,7 @@ async def test_rows_are_built_from_raw_json_off_the_event_loop(pod_manager_modul
         "restart_count": 0, "controlled_by": "ReplicaSet", "pod_ip": "10.0.0.1",
         "creation_timestamp": "2026-10-01 11:04:05", "node_name": "node-1", "status": "Running",
         "status_reason": "", "status_message": "", "current_cpu_cores": 0.25, "current_memory_mb": 512,
+        "image": "", "image_id": "", "start_time": "",
     }
     [container] = data["data"][1]["containers"]
     assert (container["state"], container["state_info"]["reason"], data["data"][1]["restart_count"]) == ("Waiting", "CrashLoopBackOff", 7)

@@ -93,6 +93,16 @@ def test_compact_config_renders_from_another_directory(tmp_path, role):
         if obj["kind"] in ("Deployment", "DaemonSet"):
             assert all(c["image"] for c in obj["spec"]["template"]["spec"]["containers"])
     if role == "master":
+        pod = resources["Deployment", "kubedoor-master"]["spec"]["template"]["spec"]
+        account = resources["ServiceAccount", "kubedoor-master"]
+        role_binding = resources["RoleBinding", "kubedoor-master-read"]
+        assert pod["serviceAccountName"] == account["metadata"]["name"]
+        assert role_binding["subjects"] == [{"kind": "ServiceAccount", "name": "kubedoor-master", "namespace": "kubedoor"}]
+        assert role_binding["roleRef"]["name"] == "kubedoor-master-read"
+        assert resources["Role", "kubedoor-master-read"]["rules"] == [
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "list"]},
+        ]
         data = resources["ConfigMap", "kubedoor-config"]["data"]
         assert data["PG_PORT"] == "5432"
         assert data["PG_USER"] == data["PG_DATABASE"] == "kubedoor"
@@ -105,9 +115,23 @@ def test_compact_config_renders_from_another_directory(tmp_path, role):
         assert resources["DaemonSet", "node-exporter"]
 
 
+@pytest.mark.parametrize("args", [("master", "--yes"), ("render", "master")])
+def test_legacy_master_rejects_custom_namespace(tmp_path, args):
+    fake_bin, config = setup_config(tmp_path, True, ('NAMESPACE="custom-kubedoor"',))
+    output = tmp_path / "rendered"
+    result = run_bash(
+        fake_bin, 'exec bash "$@"',
+        bash_path(ROOT / "tools/legacy-install/install.sh"), *args,
+        "-c", bash_path(config), "-o", bash_path(output),
+    )
+    assert result.returncode != 0
+    assert "控制端命名空间固定为 kubedoor" in result.stderr
+    assert "unexpected kubectl call" not in result.stderr
+    assert not output.exists()
+
+
 def test_legacy_overrides_reach_master_and_web_agent_defaults(tmp_path):
     fake_bin, config = setup_config(tmp_path, False, (
-        'NAMESPACE="custom-kubedoor"',
         'IMAGE_VMAGENT="registry.example.invalid/vmagent:pinned"',
         'IMAGE_VMALERT="registry.example.invalid/vmalert:pinned"',
         'ENABLE_VMALERT="true"',
@@ -127,6 +151,6 @@ def test_legacy_overrides_reach_master_and_web_agent_defaults(tmp_path):
     settings = payload(fake_bin, config)
     assert '"image_vmagent": "registry.example.invalid/vmagent:pinned"' in settings["AGENT_INSTALL_DEFAULTS"]
     assert "ALERTMANAGER_EXTURL" not in settings
-    assert resources["ConfigMap", "kubedoor-config"]["metadata"]["namespace"] == "custom-kubedoor"
+    assert resources["ConfigMap", "kubedoor-config"]["metadata"]["namespace"] == "kubedoor"
     assert resources["Deployment", "vmalert"]["spec"]["template"]["spec"]["containers"][0]["image"] == "registry.example.invalid/vmalert:pinned"
     assert "location ~ ^/(mcp|sse|messages)" not in resources["ConfigMap", "nginx-config"]["data"]["nginx.conf"]

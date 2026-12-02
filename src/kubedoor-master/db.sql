@@ -591,3 +591,34 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_created
     ON notification_deliveries (created_at DESC);
+
+-- =============================================================================
+-- 13. image_update_status —— 镜像更新检查结果(每 4 小时 + 手动检查；按 组件×集群 一行)
+--    控制端组件 env 为空串；kubedoor-agent 每个集群一行。页面按 component 聚合。
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS image_update_status (
+    component        text        NOT NULL,
+    env              text        NOT NULL DEFAULT '',
+    image            text        NOT NULL DEFAULT '',
+    current_tag      text        NOT NULL DEFAULT '',
+    current_digest   text        NOT NULL DEFAULT '',
+    started_at       timestamptz,
+    running_status   text        NOT NULL DEFAULT 'unknown',
+    running_detail   text        NOT NULL DEFAULT '',
+    latest_tag       text        NOT NULL DEFAULT '',
+    latest_digest    text        NOT NULL DEFAULT '',
+    status           text        NOT NULL DEFAULT 'unknown',
+    message          text        NOT NULL DEFAULT '',
+    installed        boolean     NOT NULL DEFAULT false,
+    always           boolean     NOT NULL DEFAULT false,
+    online           boolean     NOT NULL DEFAULT true,
+    pod_name         text        NOT NULL DEFAULT '',
+    checked_at       timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (component, env)
+);
+
+-- 早期版本的表可能没有这几列（如果曾经手工建过），补上
+ALTER TABLE image_update_status ADD COLUMN IF NOT EXISTS installed boolean NOT NULL DEFAULT false;
+ALTER TABLE image_update_status ADD COLUMN IF NOT EXISTS always boolean NOT NULL DEFAULT false;
+ALTER TABLE image_update_status ADD COLUMN IF NOT EXISTS online boolean NOT NULL DEFAULT true;
+ALTER TABLE image_update_status ADD COLUMN IF NOT EXISTS pod_name text NOT NULL DEFAULT '';

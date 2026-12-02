@@ -1,6 +1,9 @@
 # 内置账号的初始口令,只在 master 首次启动建账号时使用;留空用出厂口令
 # (kubedoor / kubedoor,首次登录强制改密;Agent 账号 Up4biLko1dNh / qCa22jDkfc9y)。
 # 账号建好后改口令请到 Web 页面操作,改这里不会生效。
+# master 的 ServiceAccount / Role / RoleBinding（kubedoor-master-read，只读 kubedoor 命名空间的
+# Pod / Deployment，用于「镜像更新」检查）由 deploy/install.sh 引导阶段创建：setup 自己的
+# ServiceAccount 没有管理 RBAC 的权限，这里只引用 serviceAccountName。
 apiVersion: v1
 kind: Secret
 metadata:
@@ -40,6 +43,7 @@ spec:
         # 其余配置和事件告警规则存在数据库里,在控制台「系统管理」修改,保存后生效
         checksum/config: '__CONFIG_HASH_MASTER__'
     spec:
+      serviceAccountName: kubedoor-master
       containers:
         - name: kubedoor-master
           image: '__IMAGE_REPO__/kubedoor-master:__TAG_MASTER__'

@@ -88,7 +88,7 @@ def test_legacy_render_keeps_alarm_webhook_and_has_no_notification_settings(tmp_
     for key in LEGACY_KEYS:
         assert key not in text
     assert "已不再生效" not in result.stderr
-    check_notification_resources(docs, "ai-render-test", "k8s")
+    check_notification_resources(docs, "kubedoor", "k8s")
 
 
 @pytest.mark.parametrize("role", ["master", "agent"])
