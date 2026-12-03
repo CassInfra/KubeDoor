@@ -264,8 +264,8 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 
 基于「系统管理 → AI助手 → 网络架构」（master `cluster_architecture.py`）：管理员按集群维护入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源、域名归属 / 例外。一套说明可以绑定多个集群（同一业务的生产 / 测试环境架构一样时共用），一个集群只能属于一套说明。
 
-- 工具 `cluster_architecture` 是只读操作（`GET /api/ai/internal/cluster-architecture?env=`，集群只读及以上，不进「权限与审批」表），返回当前集群的 `summary` + `architecture` + `updated_by/at`；没配置或没启用返回 `not_configured`。
-- 每轮上下文只放 `summary`（master `/api/ai/internal/bootstrap` 的 `architecture_summary`），全文由工具按需取；系统提示和 `kubedoor-k8s` / `kubedoor-logs` Skill 会提醒模型：排查域名 / 路由时先看它，再用 `istio_routes` / `ingresses` 核对实时路由。说明可能过时，以实时查询为准。摘要可以分行（最多 300 字），多行时上下文块里逐行缩进（`runtime.build_turn_context`），单行的格式不变。
+- 工具 `cluster_architecture` 是只读操作（`GET /api/ai/internal/cluster-architecture?env=`，集群只读及以上，不进「权限与审批」表），返回当前集群的 `summary` + `architecture` + `updated_by/at`；没配置或没启用返回 `not_configured`。每套说明可以单独关闭正文（`architecture_enabled`，默认开启）：关闭后工具只返回摘要（`architecture` 为空、`architecture_enabled: false`）。
+- 每轮上下文只放 `summary`（master `/api/ai/internal/bootstrap` 的 `architecture_summary`），全文由工具按需取；系统提示和 `kubedoor-k8s` / `kubedoor-logs` Skill 会提醒模型：排查域名 / 路由时先看它，再用 `istio_routes` / `ingresses` 核对实时路由。说明可能过时，以实时查询为准。摘要可以分行（最多 300 字），多行时上下文块里逐行缩进（`runtime.build_turn_context`），单行的格式不变。正文关闭时 bootstrap 的 `architecture_full_text` 为 false，上下文里不再提示「全文用 cluster_architecture 查看」、也不再让模型先调工具看全文。
 - 管理接口：`GET/PUT /api/admin/cluster-architecture`、`PUT/DELETE /api/admin/cluster-architecture/{group_id}`，只有系统管理员；保存记审计 `cluster_architecture.update`。
 - 配置页的「AI 优化」和「AI 生成明细」（只有系统管理员，模型固定用公共默认模型，约定见 `.cache-ai-tests/cluster-architecture-draft/SPEC.md`）：
   - `POST /api/ai/cluster-architecture/summary`（`architecture_draft.optimize_summary`）：关思考一次调用，把摘要改写清楚（保留事实、不编造、最多 300 字、纯文本可分行），返回 `{summary, model}`，不保存。

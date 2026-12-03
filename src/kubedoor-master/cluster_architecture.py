@@ -87,6 +87,8 @@ def merged_group(item):
         'envs': [str(env) for env in envs if env],
         'summary': str(item.get('summary') or ''),
         'architecture': str(item.get('architecture') or ''),
+        # 正文是否发给 AI：关闭后只发摘要；旧配置没有这个键，按开启处理
+        'architecture_enabled': bool(item.get('architecture_enabled', True)),
         'updated_by': str(item.get('updated_by') or ''),
         'updated_at': str(item.get('updated_at') or ''),
     }
@@ -129,7 +131,11 @@ def _group(item, index):
     summary = _text(item.get('summary'), f'第 {index + 1} 套说明的摘要', MAX_SUMMARY_CHARS, multiline=True)
     if not summary:
         summary = _first_line(architecture, MAX_SUMMARY_CHARS)
-    return {'id': gid, 'name': name, 'envs': clean_envs, 'summary': summary, 'architecture': architecture}
+    architecture_enabled = item.get('architecture_enabled', True)
+    if not isinstance(architecture_enabled, bool):
+        raise ValueError(f'第 {index + 1} 套说明的「正文」开关要是 true 或 false')
+    return {'id': gid, 'name': name, 'envs': clean_envs, 'summary': summary, 'architecture': architecture,
+            'architecture_enabled': architecture_enabled}
 
 
 def normalize_config(raw, existing=None, updated_by=''):
@@ -151,6 +157,11 @@ def normalize_config(raw, existing=None, updated_by=''):
     old_by_id = {item['id']: item for item in old['groups']}
     groups, seen_ids, seen_envs = [], set(), {}
     for index, item in enumerate(raw_groups):
+        # 老客户端 / 旧页面提交时没带正文开关：沿用这套说明原来的值，不要悄悄把正文打开
+        if isinstance(item, dict) and 'architecture_enabled' not in item:
+            previous = old_by_id.get(str(item.get('id') or ''))
+            if previous is not None:
+                item = {**item, 'architecture_enabled': previous.get('architecture_enabled', True)}
         group = _group(item, index)
         if group['id'] in seen_ids:
             raise ValueError(f'网络架构说明 {group["id"]} 重复了')
@@ -160,7 +171,7 @@ def normalize_config(raw, existing=None, updated_by=''):
                 raise ValueError(f'集群 {env} 已经绑定在说明 {seen_envs[env]} 里；一个集群只能属于一套说明')
             seen_envs[env] = group['id']
         old_group = old_by_id.get(group['id'])
-        content = ('name', 'envs', 'summary', 'architecture')
+        content = ('name', 'envs', 'summary', 'architecture', 'architecture_enabled')
         if old_group and all(group[key] == old_group.get(key) for key in content):
             group['updated_by'] = old_group.get('updated_by') or ''
             group['updated_at'] = old_group.get('updated_at') or ''
@@ -187,7 +198,7 @@ def changed_items(existing, stored):
         changed.append('enabled')
     old_by_id = {item['id']: item for item in old['groups']}
     new_by_id = {item['id']: item for item in new['groups']}
-    content = ('name', 'envs', 'summary', 'architecture')
+    content = ('name', 'envs', 'summary', 'architecture', 'architecture_enabled')
     for gid in [*new_by_id, *[item for item in old_by_id if item not in new_by_id]]:
         a, b = old_by_id.get(gid), new_by_id.get(gid)
         if a is None or b is None or any(a.get(key) != b.get(key) for key in content):
@@ -224,6 +235,19 @@ def summary_for(cfg, env):
     if summary:
         return summary[:MAX_SUMMARY_CHARS]
     return _first_line(group.get('architecture') or '', MAX_SUMMARY_CHARS)
+
+
+def full_text_enabled(cfg, env):
+    """正文能不能给 AI：总开关开着、这套说明的正文开关开着、正文不为空。
+
+    关着时每轮仍然给摘要（summary_for），只是 cluster_architecture 不返回正文，
+    上下文里也不再提示「全文用 cluster_architecture 查看」。
+    """
+    if not (cfg or {}).get('enabled', True):
+        return False
+    group = group_for(cfg, env)
+    return bool(group and group.get('architecture_enabled', True)
+                and (group.get('architecture') or '').strip())
 
 
 async def clusters_known(request):
@@ -331,14 +355,33 @@ async def ai_get(request):
         if not cfg['enabled']:
             raise ExtApiError(400, DISABLED, 'not_configured')
         group = group_for(cfg, env)
-        if not group or not (group.get('architecture') or '').strip():
+        if not group:
+            raise ExtApiError(400, NOT_CONFIGURED, 'not_configured')
+        summary = summary_for(cfg, env)
+        # 正文开关关着：只返回摘要，正文不发给模型；摘要也没有时按未配置处理
+        if not group.get('architecture_enabled', True):
+            if not summary:
+                raise ExtApiError(400, NOT_CONFIGURED, 'not_configured')
+            data = {
+                'env': env,
+                'group_id': group['id'],
+                'name': group.get('name') or '',
+                'summary': summary,
+                'architecture': '',
+                'architecture_enabled': False,
+                'updated_by': group.get('updated_by') or '',
+                'updated_at': group.get('updated_at') or '',
+            }
+            return await ext_api.json_response({'success': True, 'data': data}, large=True)
+        if not (group.get('architecture') or '').strip():
             raise ExtApiError(400, NOT_CONFIGURED, 'not_configured')
         data = {
             'env': env,
             'group_id': group['id'],
             'name': group.get('name') or '',
-            'summary': summary_for(cfg, env),
+            'summary': summary,
             'architecture': group['architecture'],
+            'architecture_enabled': True,
             'updated_by': group.get('updated_by') or '',
             'updated_at': group.get('updated_at') or '',
         }

@@ -270,6 +270,7 @@ imageUpdate:
   noSelectable: No clusters available for update
   batchUpdate: "Update ({count})"
   batchSuccess: "{count} clusters updated: {envs}"
+  agentStatusTip: Running status of the control-plane kubedoor-agent (the agent in the master cluster, not an aggregate of business-cluster agents)
   batchFailed: "Update failed: {detail}"
   cluster: Cluster
   columns:

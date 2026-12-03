@@ -870,6 +870,8 @@ export interface ClusterArchitectureGroup {
   summary: string;
   /** 完整 Markdown：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源、域名归属 / 例外 */
   architecture: string;
+  /** 正文是否发给 AI；关闭后每轮只发摘要，cluster_architecture 不返回正文 */
+  architecture_enabled: boolean;
   updated_by: string;
   updated_at: string;
 }

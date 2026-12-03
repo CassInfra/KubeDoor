@@ -363,7 +363,7 @@ def test_build_payload_agent_row_all_up_to_date():
     assert agent['key'] == AGENT_COMPONENT
     assert agent['installed'] is True
     assert agent['status'] == 'up_to_date'
-    assert agent['current'] == {'text': '最新'}
+    assert agent['current'] == {'text': '最新（2个）'}
     assert agent['can_update'] is False
     assert agent['agent_summary']['total'] == 2
     assert agent['agent_summary']['up_to_date'] == 2

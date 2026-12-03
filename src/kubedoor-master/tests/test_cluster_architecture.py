@@ -83,6 +83,7 @@ def test_shared_group_summary_and_defaults():
     assert cfg['enabled'] is True
     assert cfg['groups'][0]['envs'] == ['prod-a', 'test-a']
     assert cfg['groups'][0]['summary'] == '入口'  # 正文第一行，去掉 Markdown #
+    assert cfg['groups'][0]['architecture_enabled'] is True  # 旧配置默认开启正文
     assert cfg['groups'][0]['updated_by'] == 'admin'
     assert cfg['groups'][0]['updated_at']
     assert ca.group_for(cfg, 'prod-a')['id'] == 'wms'
@@ -90,6 +91,31 @@ def test_shared_group_summary_and_defaults():
     assert ca.summary_for(cfg, 'prod-a') == '入口'
     assert ca.summary_for(cfg, 'test-a') == '入口'
     assert ca.summary_for(cfg, 'other') == ''
+
+
+def test_architecture_switch_off_only_sends_summary():
+    cfg = ca.normalize_config({'groups': [{**group(('prod-a',)), 'architecture_enabled': False,
+                                           'summary': 'CLB → 网关'}]})
+    assert cfg['groups'][0]['architecture_enabled'] is False
+    assert ca.summary_for(cfg, 'prod-a') == 'CLB → 网关'
+    assert ca.full_text_enabled(cfg, 'prod-a') is False
+    # 总开关关着时正文也不可用
+    assert ca.full_text_enabled({**cfg, 'enabled': False}, 'prod-a') is False
+    # 开着时正文可用
+    assert ca.full_text_enabled(ca.normalize_config({'groups': [group(('prod-a',))]}), 'prod-a') is True
+
+
+def test_architecture_switch_defaults_and_validation():
+    assert ca.merged_group(group(('prod-a',)))['architecture_enabled'] is True
+    with pytest.raises(ValueError, match='正文'):
+        ca.normalize_config({'groups': [{**group(), 'architecture_enabled': 'yes'}]})
+
+
+def test_architecture_switch_preserved_when_client_omits_it():
+    old = ca.normalize_config({'groups': [{**group(('prod-a',)), 'architecture_enabled': False}]})
+    new = ca.normalize_config({'groups': [group(('prod-a',))]}, old)
+    assert new['groups'][0]['architecture_enabled'] is False
+    assert ca.changed_items(old, new) == []
 
 
 def test_env_belongs_to_one_group_only():
@@ -199,7 +225,22 @@ async def test_ai_internal_read_and_errors(monkeypatch):
     assert ok_body['data']['env'] == 'prod-a' and ok_body['data']['group_id'] == 'wms'
     assert ok_body['data']['summary'] == '入口'
     assert ok_body['data']['architecture'].startswith('## 入口')
+    assert ok_body['data']['architecture_enabled'] is True
     assert ok_body['data']['updated_by'] == 'admin'
+
+
+@pytest.mark.asyncio
+async def test_ai_internal_architecture_switch_off_returns_summary_only(monkeypatch):
+    cfg = ca.normalize_config({'enabled': True, 'groups': [
+        {**group(('prod-a',)), 'architecture_enabled': False, 'summary': 'CLB → 网关'}]}, updated_by='admin')
+    app = make_app(monkeypatch, FakeStore(cfg), principal=internal_admin(), clients={'prod-a': {'online': True}})
+    async with TestClient(TestServer(app)) as client:
+        ok = await client.get('/api/ai/internal/cluster-architecture', params={'env': 'prod-a'})
+        ok_body = await ok.json()
+    assert ok.status == 200
+    assert ok_body['data']['summary'] == 'CLB → 网关'
+    assert ok_body['data']['architecture'] == ''
+    assert ok_body['data']['architecture_enabled'] is False
 
 
 @pytest.mark.asyncio

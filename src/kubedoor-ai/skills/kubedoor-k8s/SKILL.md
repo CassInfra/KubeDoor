@@ -14,7 +14,7 @@ description: 通过 KubeDoor 排查和操作 Kubernetes：资源与 JVM、日志
 
 ## 入口与路由：先判断 Ingress 还是 Istio
 
-先调用 `cluster_architecture` 看当前集群的网络架构说明（管理员维护，可能过时）：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源。它是地图，不是实时状态；下面每一步都用实时工具核对。
+先调用 `cluster_architecture` 看当前集群的网络架构说明（管理员维护，可能过时）：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源。它是地图，不是实时状态；下面每一步都用实时工具核对。管理员可能关闭这套说明的正文，此时工具只返回摘要，不要反复调用找全文。
 
 1. **能查链路就先查链路**：`trace_search` 按 `path` / `status_codes` 直接找到实际处理请求的服务，不依赖入口类型；有 traceId 用 `trace_get`。详见 `/skills/kubedoor-trace/SKILL.md`。
 2. **只判断一次入口类型**，不要 Ingress 和 Istio 各查一遍：`namespaces` 里有 `istio-system`，或存在 `virtualservices.networking.istio.io` CRD，就按 Istio 处理；否则查一次 `ingresses {}`（全集群）。

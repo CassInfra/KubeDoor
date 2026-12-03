@@ -292,7 +292,9 @@ class Service:
         if not scope.get("envs"):
             cluster = await self.ensure_env(identity, scope["env"])
             return {"capabilities": self.capabilities(cluster),
-                    "_architecture_summary": cluster.get("architecture_summary") or ""}
+                    "_architecture_summary": cluster.get("architecture_summary") or "",
+                    # 旧 master 没有这个字段时按正文可用处理
+                    "_architecture_full_text": cluster.get("architecture_full_text", True)}
         identity.require_admin()
         clusters = {row["env"]: row for row in (await self.bootstrap(identity))["clusters"]}
         for env in scope["envs"]:

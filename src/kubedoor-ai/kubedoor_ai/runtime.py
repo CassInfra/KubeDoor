@@ -195,18 +195,26 @@ def build_turn_context(run, question: str = "") -> str:
     if question and TROUBLESHOOT_HINT.search(question):
         lines.append("本轮看起来是排障：如果最终结论里有「哪里断了 / 谁挡住了 / 谁影响谁」，"
                      "配一张图（kubedoor-visual 或 svg）帮用户看清根因；一切正常或一句话能说清就不要画。")
-    # 每轮只放网络架构摘要，全文由 cluster_architecture 工具按需取；摘要可以分行（入口链路一行、例外一行），多行时逐行缩进
+    # 每轮只放网络架构摘要，全文由 cluster_architecture 工具按需取；摘要可以分行（入口链路一行、例外一行），多行时逐行缩进。
+    # 这套说明把正文关掉后，只给摘要，也不再提示模型去调工具看全文。
     architecture_summary = run.get("_architecture_summary") or ""
+    full_text = run.get("_architecture_full_text", True)
+    full_text_hint = "（全文用 cluster_architecture 查看）" if full_text else ""
     summary_lines = [line.strip() for line in architecture_summary.splitlines() if line.strip()]
     if len(summary_lines) > 1:
-        lines.append("网络架构摘要（全文用 cluster_architecture 查看）：\n" + "\n".join("  " + line for line in summary_lines))
+        lines.append("网络架构摘要" + full_text_hint + "：\n" + "\n".join("  " + line for line in summary_lines))
     elif summary_lines:
-        lines.append("网络架构摘要：" + summary_lines[0] + "（全文用 cluster_architecture 查看）")
+        lines.append("网络架构摘要：" + summary_lines[0] + full_text_hint)
     elif not envs and (run.get("scope") or {}).get("env"):
         lines.append("网络架构：当前集群未配置说明；排查域名/入口用 istio_routes / ingresses 查实时路由。")
     if question and NETWORK_HINT.search(question):
-        lines.append("本轮涉及域名/入口/路由：先调用 cluster_architecture 看当前集群的网络架构说明，"
-                     "再用 istio_routes / ingresses 核对实时路由，最后用 logs 看容器日志；"
+        if full_text:
+            lead = "先调用 cluster_architecture 看当前集群的网络架构说明，再用"
+        elif summary_lines:
+            lead = "网络架构说明正文已关闭，只按上面的摘要判断；用"
+        else:
+            lead = "当前集群没有网络架构说明；直接用"
+        lines.append("本轮涉及域名/入口/路由：" + lead + " istio_routes / ingresses 核对实时路由，最后用 logs 看容器日志；"
                      "如果公网域名由外部 nginx / CLB 转发到集群内域名，先查集群内的内部域名路由，"
                      "不要因为公网 DNS 解析出的 IP 和 ingressgateway IP 不一致就判断域名不在这个集群；"
                      "只有架构说明明确写了域名不属于当前集群时才告诉用户，不要继续在当前集群里找。")

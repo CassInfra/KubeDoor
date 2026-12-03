@@ -917,3 +917,7 @@ def test_turn_context_indents_a_multi_line_summary():
     assert "网络架构摘要（全文用 cluster_architecture 查看）：\n  公网 CLB → ext-gw → 各服务\n  beta-wms 不在本集群" in context
     single = build_turn_context({**run, "_architecture_summary": "公网 CLB → 网关"}, "这个服务有几个副本？")
     assert "网络架构摘要：公网 CLB → 网关（全文用 cluster_architecture 查看）" in single
+    # 正文关闭：只保留摘要，不再提示全文
+    off = build_turn_context({**run, "_architecture_full_text": False}, "这个服务有几个副本？")
+    assert "网络架构摘要：\n  公网 CLB → ext-gw → 各服务\n  beta-wms 不在本集群" in off
+    assert "全文用 cluster_architecture 查看" not in off

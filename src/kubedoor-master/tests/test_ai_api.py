@@ -133,6 +133,30 @@ async def test_bootstrap_includes_cluster_architecture_summary(monkeypatch):
     assert response.status == 200
     cluster = next(item for item in body["clusters"] if item["env"] == "prod")
     assert cluster["architecture_summary"] == "CLB → 网关"
+    assert cluster["architecture_full_text"] is True
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_reports_architecture_full_text_disabled(monkeypatch):
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-test-token")
+    utils = fake_utils(get_k8s_aliases=AsyncMock(return_value={"prod": ["生产"]}),
+                       prom_type="", tag_key="origin_prometheus")
+
+    async def load_config():
+        return {"enabled": True, "groups": [{
+            "id": "wms", "envs": ["prod"], "summary": "CLB → 网关", "architecture": "## 入口\n- x",
+            "architecture_enabled": False, "updated_by": "admin", "updated_at": "2026-12-01T00:00:00"
+        }]}
+
+    monkeypatch.setattr(ai_api.cluster_arch_config, "load_config", load_config)
+    app = internal_app(monkeypatch, {"prod": {"online": True}}, utils)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get("/api/ai/internal/bootstrap", headers={
+            "X-Kubedoor-Token": "secret-test-token", "X-User-Name": "viewer"})
+        body = await response.json()
+    cluster = next(item for item in body["clusters"] if item["env"] == "prod")
+    assert cluster["architecture_summary"] == "CLB → 网关"
+    assert cluster["architecture_full_text"] is False
 
 
 @pytest.mark.asyncio

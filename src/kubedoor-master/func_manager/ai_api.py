@@ -174,7 +174,9 @@ def register_routes(app, clients, utils):
                           "ver": clients.get(env, {}).get("ver", ""),
                           "permission": principal.permission(env),
                           "aliases": aliases.get(env, []),
-                          "architecture_summary": cluster_arch_config.summary_for(arch_cfg, env)}
+                          "architecture_summary": cluster_arch_config.summary_for(arch_cfg, env),
+                          # 正文开关关着时 AI 只有摘要：上下文里不再提示用 cluster_architecture 看全文
+                          "architecture_full_text": cluster_arch_config.full_text_enabled(arch_cfg, env)}
                          for env in envs if principal.can_read(env)],
             # 时序库类型和集群标签 key 取通用配置的当前值
             "prom_type": utils.prom_type(), "prom_label_key": utils.tag_key(),

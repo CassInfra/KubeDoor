@@ -191,6 +191,7 @@ function emptyGroup(envs: string[] = []): ClusterArchitectureGroup {
     envs: [...envs],
     summary: "",
     architecture: "",
+    architecture_enabled: true,
     updated_by: "",
     updated_at: ""
   };
@@ -240,7 +241,12 @@ function errorText(reason: unknown, fallback: string): string {
 function applySettings(data: ClusterArchitectureSettings) {
   settings.value = data;
   form.enabled = data.enabled;
-  form.groups = data.groups.map(group => ({ ...group, envs: [...group.envs] }));
+  form.groups = data.groups.map(group => ({
+    ...group,
+    envs: [...group.envs],
+    // 滚动升级时旧 master 可能还没返回这个字段，按开启处理
+    architecture_enabled: group.architecture_enabled !== false
+  }));
   snapshot.value = JSON.stringify(form);
   loaded.value = true;
 }
@@ -729,13 +735,15 @@ onBeforeUnmount(() => {
     <el-alert type="info" show-icon :closable="false" class="page-alert">
       <template #title>
         每个集群可以绑定一套网络架构说明；同一业务的生产 /
-        测试环境架构一样时，可以共用一套。 AI 排查域名 / 路由 /
-        连不上时会先读这段说明，再用 <code>istio_routes</code> /
-        <code>ingresses</code> 核对实时路由。说明可能过时，以实时查询为准。
-        可以用「AI 生成明细」让 AI 读取集群生成初稿，检查修改后保存。
+        测试环境架构一样时，可以共用一套。AI
+        每轮会读这套说明的「摘要」；完整正文只在 AI 排查域名 / 路由 /
+        连不上时按需读取，每套说明可以单独关闭正文（关闭后只传摘要）。
+        说明可能过时，以实时查询为准。可以用「AI 生成明细」让 AI
+        读取集群生成初稿，检查修改后保存。
       </template>
       <div class="alert-tip">
-        不要填写密码、Token、Secret；这段说明会作为上下文发给模型服务商。
+        不要填写密码、Token、Secret；摘要每轮会发给模型服务商，正文只在 AI
+        按需读取时发送。
       </div>
     </el-alert>
 
@@ -911,6 +919,19 @@ onBeforeUnmount(() => {
         </el-form-item>
 
         <el-form-item label="网络架构说明（Markdown）">
+          <div class="architecture-tools">
+            <el-switch
+              v-model="group.architecture_enabled"
+              :disabled="isGenerating(group) || saving"
+            />
+            <span class="hint">
+              {{
+                group.architecture_enabled
+                  ? "正文开启：AI 排查域名 / 路由 / 连不上时可按需读取完整说明"
+                  : "正文关闭：AI 每轮只读摘要，不读取下面的正文"
+              }}
+            </span>
+          </div>
           <div
             v-if="draftView && draftView.groupId === group.id"
             class="draft-status"
@@ -1252,6 +1273,16 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 100%;
   margin-top: 6px;
+  line-height: 1.6;
+}
+
+.architecture-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  margin-bottom: 8px;
   line-height: 1.6;
 }
 

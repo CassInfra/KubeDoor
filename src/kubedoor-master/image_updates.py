@@ -682,7 +682,8 @@ def agent_row_json(agents):
     if update_count:
         status, current_text = 'update_available', f'可更新 ({update_count})'
     elif up_to_date:
-        status, current_text = 'up_to_date', '最新'
+        # 全部最新时把最新 agent 的数量带出来，管理员一眼能看出覆盖了多少集群
+        status, current_text = 'up_to_date', f'最新（{up_to_date}个）'
     else:
         status, current_text = 'unknown', '未知'
     running_status, running_text = _local_agent_running

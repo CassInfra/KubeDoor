@@ -270,6 +270,7 @@ imageUpdate:
   noSelectable: 没有可更新的集群
   batchUpdate: "更新 ({count})"
   batchSuccess: "{count} 个集群更新成功：{envs}"
+  agentStatusTip: 控制端 kubedoor-agent 的运行状态（master 所在集群的 agent，不是各业务集群 agent 的汇总）
   batchFailed: "更新失败：{detail}"
   cluster: 集群
   columns:

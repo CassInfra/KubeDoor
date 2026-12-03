@@ -68,6 +68,30 @@ def test_turn_context_network_hint_for_domain():
     assert "logs" in context
 
 
+def test_turn_context_full_text_disabled_only_summary():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": [],
+         "_architecture_summary": "公网 CLB → 网关", "_architecture_full_text": False},
+        "https://beta-wms.casstime.com 打不开"
+    )
+    assert "网络架构摘要：公网 CLB → 网关" in context
+    assert "全文用 cluster_architecture 查看" not in context
+    assert "先调用 cluster_architecture" not in context
+    assert "正文已关闭" in context
+    assert "istio_routes" in context
+
+
+def test_turn_context_no_architecture_does_not_claim_disabled():
+    context = build_turn_context(
+        {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": [],
+         "_architecture_full_text": False},
+        "https://beta-wms.casstime.com 打不开"
+    )
+    assert "网络架构：当前集群未配置说明" in context
+    assert "当前集群没有网络架构说明" in context
+    assert "正文已关闭" not in context
+
+
 def test_turn_context_without_architecture_summary():
     context = build_turn_context(
         {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": []},

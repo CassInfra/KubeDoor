@@ -83,6 +83,19 @@ function runningTagType(
   }
 }
 
+/** 状态列的悬浮说明：kubedoor-agent 这一行要说明它是控制端 agent 的状态 */
+function statusTip(row: ImageUpdateRow): string {
+  const tip =
+    row.key === "kubedoor-agent" ? t("imageUpdate.agentStatusTip") : "";
+  if (row.message && tip) return `${row.message}；${tip}`;
+  return row.message || tip;
+}
+
+/** 有更新时「最新」列标红 */
+function latestClass(row: { status: string }): string {
+  return row.status === "update_available" ? "is-update" : "";
+}
+
 async function loadData(background = false) {
   if (!background) loading.value = true;
   try {
@@ -322,8 +335,8 @@ onBeforeUnmount(() => {
           <el-table-column :label="t('imageUpdate.columns.status')" width="110">
             <template #default="{ row }">
               <el-tooltip
-                :disabled="!row.message"
-                :content="row.message"
+                :disabled="!statusTip(row)"
+                :content="statusTip(row)"
                 placement="top"
               >
                 <el-tag size="small" :type="runningTagType(row.running_status)">
@@ -345,7 +358,9 @@ onBeforeUnmount(() => {
             min-width="190"
           >
             <template #default="{ row }">
-              <span class="image-update-text">{{ imageText(row.latest) }}</span>
+              <span class="image-update-text" :class="latestClass(row)">
+                {{ imageText(row.latest) }}
+              </span>
             </template>
           </el-table-column>
           <el-table-column
@@ -413,7 +428,9 @@ onBeforeUnmount(() => {
           min-width="220"
         >
           <template #default="{ row }">
-            <span class="image-update-text">{{ imageText(row.latest) }}</span>
+            <span class="image-update-text" :class="latestClass(row)">
+              {{ imageText(row.latest) }}
+            </span>
           </template>
         </el-table-column>
       </el-table>
@@ -500,6 +517,11 @@ onBeforeUnmount(() => {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   word-break: break-all;
+}
+
+.image-update-text.is-update {
+  font-weight: 600;
+  color: var(--el-color-danger);
 }
 
 .image-update-batch-summary {

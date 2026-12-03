@@ -257,7 +257,7 @@ EXTRA_SCHEMAS = {
     "log_sources": ([], {"source": "string；给了就返回这个日志源的字段、说明、关联字段和查询建议"},
                     "列出当前集群能查的历史日志源（库表 / 索引和用途）、集群说明和关联字段；查历史日志前先调用。"
                     "网络架构说明用 cluster_architecture，不要用本工具。日志工具都是只读查询，时间按北京时间，用法见 Skill kubedoor-logs"),
-    "cluster_architecture": ([], {}, "查当前集群的网络架构说明（管理员维护，不是实时探测）：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源。排查域名/路由/连不上时优先调用；再用 istio_routes/ingresses 核对实时路由。说明可能过时，以实时查询为准。一套说明可以绑定多个集群"),
+    "cluster_architecture": ([], {}, "查当前集群的网络架构说明（管理员维护，不是实时探测）：入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源。排查域名/路由/连不上时优先调用；再用 istio_routes/ingresses 核对实时路由。说明可能过时，以实时查询为准。一套说明可以绑定多个集群；管理员可能关闭某套说明的正文，此时只返回摘要"),
     "log_search": (["source"], {**_LOG_FILTER, "fields": "array，最多 50 项；只返回这些字段，默认按日志源配置",
                                 "limit": "integer 1..200；默认 50", "order": "desc/asc；默认 desc（从新到旧）"},
                    "按时间和条件查日志明细；长正文、异常栈已截断，敏感值已打码"),
