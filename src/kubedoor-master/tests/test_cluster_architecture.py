@@ -97,6 +97,21 @@ def test_env_belongs_to_one_group_only():
         ca.normalize_config({'groups': [group(('prod-a',)), {**group(('prod-a',)), 'id': 'other'}]})
 
 
+def test_summary_can_span_lines():
+    """摘要可以分行（入口链路一行、例外一行），首尾空白和 \\r\\n 规范化；控制字符和长度仍然校验"""
+    multi = {**group(), 'summary': '  公网 CLB → istio-ingressgateway-ext → 各服务\r\nbeta-wms 不在本集群\n'}
+    cfg = ca.normalize_config({'groups': [multi]})
+    assert cfg['groups'][0]['summary'] == '公网 CLB → istio-ingressgateway-ext → 各服务\nbeta-wms 不在本集群'
+    assert ca.summary_for(cfg, 'prod-a') == cfg['groups'][0]['summary']
+    with pytest.raises(ValueError, match='摘要不能有控制字符'):
+        ca.normalize_config({'groups': [{**group(), 'summary': 'a\x07b'}]})
+    with pytest.raises(ValueError, match='摘要最长 300'):
+        ca.normalize_config({'groups': [{**group(), 'summary': '行\n' * 151}]})
+    # 名称仍然是单行
+    with pytest.raises(ValueError, match='名称不能换行'):
+        ca.normalize_config({'groups': [{**group(), 'name': 'a\nb'}]})
+
+
 @pytest.mark.parametrize('body, message', [
     ('x', '配置格式不正确'),
     ({'enabled': 'yes'}, '「启用」要是 true 或 false'),

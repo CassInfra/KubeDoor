@@ -265,8 +265,15 @@ Xms、Xmx、Xss、MaxMetaspace 等已入库 JVM 参数；它表示采集或管�
 基于「系统管理 → AI助手 → 网络架构」（master `cluster_architecture.py`）：管理员按集群维护入口、网关、DNS/CLB/WAF、Service 转发关系、各层对应哪个日志源、域名归属 / 例外。一套说明可以绑定多个集群（同一业务的生产 / 测试环境架构一样时共用），一个集群只能属于一套说明。
 
 - 工具 `cluster_architecture` 是只读操作（`GET /api/ai/internal/cluster-architecture?env=`，集群只读及以上，不进「权限与审批」表），返回当前集群的 `summary` + `architecture` + `updated_by/at`；没配置或没启用返回 `not_configured`。
-- 每轮上下文只放 `summary`（master `/api/ai/internal/bootstrap` 的 `architecture_summary`），全文由工具按需取；系统提示和 `kubedoor-k8s` / `kubedoor-logs` Skill 会提醒模型：排查域名 / 路由时先看它，再用 `istio_routes` / `ingresses` 核对实时路由。说明可能过时，以实时查询为准。
+- 每轮上下文只放 `summary`（master `/api/ai/internal/bootstrap` 的 `architecture_summary`），全文由工具按需取；系统提示和 `kubedoor-k8s` / `kubedoor-logs` Skill 会提醒模型：排查域名 / 路由时先看它，再用 `istio_routes` / `ingresses` 核对实时路由。说明可能过时，以实时查询为准。摘要可以分行（最多 300 字），多行时上下文块里逐行缩进（`runtime.build_turn_context`），单行的格式不变。
 - 管理接口：`GET/PUT /api/admin/cluster-architecture`、`PUT/DELETE /api/admin/cluster-architecture/{group_id}`，只有系统管理员；保存记审计 `cluster_architecture.update`。
+- 配置页的「AI 优化」和「AI 生成明细」（只有系统管理员，模型固定用公共默认模型，约定见 `.cache-ai-tests/cluster-architecture-draft/SPEC.md`）：
+  - `POST /api/ai/cluster-architecture/summary`（`architecture_draft.optimize_summary`）：关思考一次调用，把摘要改写清楚（保留事实、不编造、最多 300 字、纯文本可分行），返回 `{summary, model}`，不保存。
+  - `POST /api/ai/cluster-architecture/draft`：SSE（`start` / `status` / `delta` / `done` / `error`，10 秒一次心跳），分析页面传来的集群（适用集群里的第一个）。开始流之前的错误（参数、权限、集群没登记、公共默认模型没配、`cluster_unreachable`）回普通 JSON；同一账号同时 1 个、全站最多 3 个（`too_many_requests` 走 error 事件）；开始读集群时经 master `/api/ai/internal/audit` 记 `cluster_architecture.generate`（只记集群和分析方式）。
+  - 读集群（`architecture_inventory.ClusterReader`）：每次只读 GET 都先走排在前面的通道 —— Agent（在线且 `ai_tools`）或 AI Kubeconfig，都经 `Gateway.k8s_call`，不建会话、不记动作；通道出问题（Agent 离线 / 超时 / 拒绝、kubeconfig 失效）时这一次换另一个通道并把它排到后面，K8S 回的 403 / 404 / 410 不换；Agent 单个结果超过 8 MiB 时这一页换直连或减小分页。不读 Secret，ConfigMap 只读 kube-system/coredns；kubeconfig 直连的执行器会接住 CancelledError，所以每次读前后检查任务是否被取消。
+  - `quick` 快速分析：按 `KINDS` 固定清单分页采集（Istio Gateway / VirtualService / DestinationRule / ServiceEntry / Sidecar / EnvoyFilter / 认证授权、Gateway API、Ingress / IngressClass、Service、Deployment / StatefulSet / DaemonSet、NetworkPolicy、CoreDNS）→ 整理成紧凑文本（`render_digest`：入口网关对上 LB 地址、路由目标对上 Service 和工作负载，超过 12 万字按 `LEVELS` 逐级减细节）→ 连同摘要（分析重点）、原有正文（参考，保留集群里查不到的人工信息）、这个集群绑定的历史日志源，关思考一次流式撰写。
+  - `deep` 深度分析：同样采集后，给模型概览（`render_overview`）和两个只读工具 `k8s_list` / `k8s_get`（`DeepTools`，读到的类型用读到的对象，Endpoints / Node 现查；`k8s_get` 的工作负载给环境变量和启动参数，密码类的值打码），模型自己决定深入看什么（12 轮、40 次调用、结果合计 15 万字、8 分钟上限）；再新开一次调用（不带工具、关思考）把清单和调查记录交给模型流式撰写。不在带工具调用的历史上续写：有的兼容网关不接受没有 tools 定义的工具历史，调查时模型说的话也只进状态行，不进正文。
+  - 正文最多 2 万字（超出截断，`done.truncated`）；去掉包住全文的代码块围栏和开头的 `<think>`；流程在后台任务里跑，浏览器断开（停止）时取消，收尾放在单独的任务里做（Starlette 取消作用域后 finally 里的 await 不可靠）。
 
 ### 历史日志（`kubedoor-logs` Skill）
 

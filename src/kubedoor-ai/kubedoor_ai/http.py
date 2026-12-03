@@ -10,6 +10,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .architecture_draft import draft_stream, open_draft, optimize_summary
 from .domain import AIError, authenticate, normalize_scope, redact
 from .im import IMBotManager, LegacyWeComBridge, SharedModelManager
 from .log_describe import describe as describe_log_sources
@@ -468,6 +469,14 @@ def create_app(service=None, token=None):
                 identity.require_admin()
                 data = await body(request)
                 result = await describe_log_sources(data, svc.provider({"source": "shared"}), svc.runtime.model_factory)
+            # 网络架构说明的「AI 优化」摘要和「AI 生成明细」（SSE）：只有系统管理员，用公共默认模型，逻辑在 architecture_draft.py
+            elif endpoint == "architecture-summary":
+                identity.require_admin()
+                result = await optimize_summary(svc, await body(request))
+            elif endpoint == "architecture-draft":
+                job = await open_draft(svc, identity, await body(request))
+                return StreamingResponse(draft_stream(job), media_type="text/event-stream",
+                                         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
             else:
                 raise AIError("接口不存在", 404, "not_found")
             return _safe_json_response(result)
@@ -551,6 +560,8 @@ def create_app(service=None, token=None):
     route("/tools", "tools", ["GET"])
     route("/tools/execute", "tools-execute", ["POST"])
     route("/log-sources/describe", "log-describe", ["POST"])
+    route("/cluster-architecture/summary", "architecture-summary", ["POST"])
+    route("/cluster-architecture/draft", "architecture-draft", ["POST"])
     async def setup_health(request):
         try:
             await asyncio.wait_for(request.app.state.service.store.one('SELECT 1 AS ready'), 5)

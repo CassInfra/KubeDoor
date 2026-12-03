@@ -677,6 +677,79 @@ export interface LogDescribeResult {
   model: string;
 }
 
+/** 网络架构说明「AI 优化」摘要的请求（摘要和正文至少一个不为空） */
+export interface ArchitectureSummaryRequest {
+  /** 可多行，≤ 300 */
+  summary: string;
+  /** 正文，≤ 20000 */
+  architecture: string;
+  /** 说明名称，≤ 50 */
+  name: string;
+  envs: string[];
+}
+
+export interface ArchitectureSummaryResult {
+  /** 优化后的摘要（≤ 300，可多行，纯文本） */
+  summary: string;
+  model: string;
+}
+
+/** 「AI 生成明细」的分析方式：quick 快速分析（固定清单只读采集 + 一次流式生成），deep 深度分析（AI 自己调只读工具调查，再流式撰写） */
+export type ArchitectureDraftMode = "quick" | "deep";
+
+export interface ArchitectureDraftRequest {
+  /** 分析的集群：这套说明适用集群里的第一个 */
+  env: string;
+  mode: ArchitectureDraftMode;
+  /** ≤ 300，作为分析重点 */
+  summary: string;
+  /** 原有正文（≤ 20000），作为参考发给模型 */
+  architecture: string;
+  /** ≤ 50 */
+  name: string;
+}
+
+/** 读集群的通道：agent 经 Agent，direct 用该集群保存的 AI Kubeconfig 直连 */
+export type ArchitectureDraftSource = "agent" | "direct";
+
+export interface ArchitectureDraftDone {
+  chars: number;
+  /** 正文超过 20000 字，服务端已截断 */
+  truncated: boolean;
+  /** 需要管理员知道的说明（压缩了什么、哪些资源没读到等），可能为空 */
+  notes: string[];
+  elapsed_ms: number;
+  model: string;
+  env: string;
+  mode: ArchitectureDraftMode;
+  /** 两种通道各读了几次 */
+  sources: { agent: number; direct: number };
+  tool_calls: number;
+}
+
+/** 生成明细的 SSE 事件（服务端每帧 `event: <type>` + `data: <JSON>`） */
+export type ArchitectureDraftEvent =
+  | {
+      type: "start";
+      /** source 是首选通道 */
+      data: {
+        env: string;
+        mode: ArchitectureDraftMode;
+        source: ArchitectureDraftSource;
+        model: string;
+      };
+    }
+  | {
+      type: "status";
+      /** text 是一行中文状态，直接显示；quick：collect → write，deep：collect → investigate → write */
+      data: { phase: "collect" | "investigate" | "write"; text: string };
+    }
+  /** 正文增量，按顺序追加 */
+  | { type: "delta"; data: { text: string } }
+  | { type: "done"; data: ArchitectureDraftDone }
+  /** 出错，流随后结束；已发出的 delta 保留 */
+  | { type: "error"; data: { code: string; message: string } };
+
 export class AIRequestError extends Error {
   constructor(
     message: string,
@@ -1296,6 +1369,111 @@ export const describeLogSources = (body: LogDescribeRequest) =>
     undefined,
     200000
   );
+
+/**
+ * 网络架构说明「AI 优化」摘要（仅系统管理员）：用公共默认模型改写摘要，不保存。
+ * 服务端最长等模型 60 秒，浏览器等 90 秒
+ */
+export const optimizeArchitectureSummary = (
+  body: ArchitectureSummaryRequest,
+  signal?: AbortSignal
+) =>
+  request<ArchitectureSummaryResult>(
+    "/cluster-architecture/summary",
+    "POST",
+    body,
+    undefined,
+    signal,
+    90000
+  );
+
+/** 生成明细的流超过这么久没有任何数据（服务端每 10 秒发一行心跳）就按连接中断处理 */
+const DRAFT_IDLE_TIMEOUT = 60000;
+const DRAFT_EVENT_TYPES = new Set([
+  "start",
+  "status",
+  "delta",
+  "done",
+  "error"
+]);
+
+/**
+ * 网络架构说明「AI 生成明细」（仅系统管理员）：服务端只读读取集群，用公共默认模型流式生成正文，不保存。
+ * 开始流之前的错误（400 / 403 / 404 / 409）抛 AIRequestError；之后每帧 `event: <type>` + `data: <JSON>`
+ * 交给 onEvent，不认识的 type、不是 JSON 对象的 data 忽略；读到流结束为止。
+ * signal 中止后服务端停止读集群和生成；超过 1 分钟没有任何数据（含心跳）时中止并抛错
+ */
+export async function streamArchitectureDraft(
+  body: ArchitectureDraftRequest,
+  signal: AbortSignal,
+  onEvent: (event: ArchitectureDraftEvent) => void
+): Promise<void> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  let idle = false;
+  let timer = 0;
+  const arm = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      idle = true;
+      controller.abort();
+    }, DRAFT_IDLE_TIMEOUT);
+  };
+  arm();
+  try {
+    const response = await fetch(`${prefix}/cluster-architecture/draft`, {
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json"
+      },
+      credentials: "same-origin",
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    await assertResponse(response);
+    if (!response.body)
+      throw new Error("浏览器不支持流式响应，请使用现代浏览器。");
+    const parser = createSseParser((frame: SseFrame) => {
+      // 中止后（含调用方在回调里中止）同一块数据里剩下的帧不再交出
+      if (controller.signal.aborted) return;
+      const type = frame.event;
+      if (!type || !DRAFT_EVENT_TYPES.has(type) || !frame.data) return;
+      let data: unknown;
+      try {
+        data = JSON.parse(frame.data);
+      } catch {
+        return;
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
+      onEvent({ type, data } as ArchitectureDraftEvent);
+    });
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        arm();
+        parser.push(decoder.decode(value, { stream: true }));
+      }
+      parser.push(decoder.decode());
+      parser.finish();
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  } catch (error) {
+    if (idle && !signal.aborted)
+      throw new Error("连接中断：超过 1 分钟没有收到服务端的数据");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 export async function streamAIEvents(
   runId: string,

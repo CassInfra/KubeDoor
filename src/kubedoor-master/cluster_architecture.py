@@ -125,7 +125,8 @@ def _group(item, index):
     name = _text(item.get('name'), f'第 {index + 1} 套说明的名称', 50)
     architecture = _text(item.get('architecture'), f'第 {index + 1} 套说明的正文', MAX_ARCHITECTURE_CHARS,
                          multiline=True)
-    summary = _text(item.get('summary'), f'第 {index + 1} 套说明的摘要', MAX_SUMMARY_CHARS)
+    # 摘要可以分行（入口链路一行、例外一行）；AI 每轮上下文里按行缩进展示（kubedoor-ai runtime.build_turn_context）
+    summary = _text(item.get('summary'), f'第 {index + 1} 套说明的摘要', MAX_SUMMARY_CHARS, multiline=True)
     if not summary:
         summary = _first_line(architecture, MAX_SUMMARY_CHARS)
     return {'id': gid, 'name': name, 'envs': clean_envs, 'summary': summary, 'architecture': architecture}
