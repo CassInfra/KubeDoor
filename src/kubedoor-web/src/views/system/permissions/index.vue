@@ -14,8 +14,8 @@
             与具体集群无关的配置(没限定集群的告警屏蔽、节点均衡的全局配置)按全局角色查表:系统管理员、集群管理员看「管理员」列,读写看「读写」列,只读看「只读」列。
           </li>
           <li>
-            网页、企微 AI、外部 MCP
-            都按这张表判断:没有权限直接拒绝,有权限再看「审批」列要不要提问人确认。保存后立即生效。
+            网页、企微 AI
+            按这张表判断;外部 MCP 按「MCP权限与审批」单独判断,两张表互不影响。保存后立即生效。
           </li>
         </ul>
       </template>
@@ -25,7 +25,7 @@
       <template #header>
         <div class="card-header">
           <div>
-            <span class="card-title">操作权限与审批</span>
+            <span class="card-title">人员和AI操作权限与审批</span>
             <span v-if="data" class="sub-text ml-2">{{ updatedText }}</span>
           </div>
           <div>
@@ -291,7 +291,7 @@ const OP_HINTS: Record<string, string> = {
 };
 
 const APPROVAL_HINT =
-  "AI 执行这一类操作前,是否要提问人自己确认后才执行(网页、企微、外部 MCP 一样;网页勾了「自动批准执行」时自动批准)。「—」表示不是 AI 操作,不需要审批;AI 的查询永远不需要审批;高危命令固定需要审批。";
+  "AI 执行这一类操作前,是否要提问人自己确认后才执行(网页、企微 AI 一样;网页勾了「自动批准执行」时自动批准;MCP 的审批单独在「MCP权限与审批」里配置)。「—」表示不是 AI 操作,不需要审批;AI 的查询永远不需要审批;高危命令固定需要审批。";
 
 const loading = ref(false);
 const saving = ref(false);

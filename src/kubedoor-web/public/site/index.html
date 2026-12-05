@@ -510,8 +510,8 @@ sql: SELECT status FROM orders WHERE id = 123</pre>
           <li><code>/sse</code><span>SSE · 兼容旧客户端</span></li>
         </ul>
         <ul class="tick-list">
-          <li>复用 Web 账号（本地或 LDAP，Basic 认证），按集群权限与「权限与审批」执行，规则与网页 AI 助手一致；「无」权限的集群不可见</li>
-          <li>保留 1.x 的 16 个工具名，新增统一工具 <code>kubedoor_tool</code> 与 Skill 资源 <code>skills://kubedoor-k8s</code></li>
+          <li>复用 Web 账号（本地或 LDAP，Basic 认证），按集群权限与「MCP权限与审批」执行，和网页 AI 的「人员和AI权限与审批」相互独立；「无」权限的集群不可见</li>
+          <li>只有一个统一入口 <code>kubedoor_tool</code>（<code>operation=clusters</code> 列集群，其余按工具目录执行）；目录见 <code>kubedoor://tools</code>，用法见 6 个 Skill 资源</li>
           <li>需要审批的操作返回待批准动作与浏览器链接，用同一账号在 Web 中批准后才执行</li>
           <li>反过来，网页 AI 助手也能在「MCP 管理」接入你自己的 MCP 服务，和集群工具一起用<em class="new-tag">2.6</em></li>
         </ul>

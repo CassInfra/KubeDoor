@@ -24,8 +24,9 @@ def decode(response):
     return response.json()
 
 
-def test_http_identity_and_mcp_lifespan_preserve_all_legacy_tools():
-    fake = SimpleNamespace(bootstrap=AsyncMock(return_value={"clusters": [{"env": "test", "online": True}]}))
+def test_http_identity_and_mcp_expose_one_tool_and_resources():
+    fake = SimpleNamespace(bootstrap=AsyncMock(return_value={"clusters": [{"env": "test", "online": True}]}),
+                           gateway=SimpleNamespace(mcp_skill_allowed=AsyncMock(return_value=True)))
     app = create_app(fake, token="internal")
     with TestClient(app) as client:
         assert client.get("/health").json() == {"ok": True}
@@ -37,12 +38,24 @@ def test_http_identity_and_mcp_lifespan_preserve_all_legacy_tools():
         headers = {**HEADERS, "Mcp-Session-Id": init.headers["mcp-session-id"]}
         listing = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
         tools = {t["name"]: t for t in listing["result"]["tools"]}
-        legacy = {"get_pod_jvm_dump", "get_pod_jvm_mem", "get_pod_jvm_jstack", "get_pod_jvm_jfr", "delete_pod", "modify_pod", "restart_deployment", "scale_deployment", "update_deployment", "get_namespaces_list", "get_deployments_info", "get_k8s_list", "get_k8s_nodes", "get_k8s_events", "get_pods", "get_pods_logs"}
-        assert legacy.issubset(tools)
-        assert tools["scale_deployment"]["inputSchema"]["required"] == ["namespace", "deployment", "replicas", "k8s"]
-        result = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_k8s_list", "arguments": {}}}))
+        assert set(tools) == {"kubedoor_tool"}
+        assert tools["kubedoor_tool"]["inputSchema"]["required"] == ["operation", "arguments"]
+        result = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kubedoor_tool", "arguments": {"operation": "clusters", "arguments": {}}}}))
         assert result["result"]["structuredContent"]["data"]["test"]["online"] is True
         assert fake.bootstrap.await_args.args[0].username == "reader"
+        resources = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}))
+        uris = {str(r["uri"]) for r in resources["result"]["resources"]}
+        assert {"kubedoor://tools", "skills://kubedoor-k8s"} <= uris
+        catalog = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "kubedoor://tools"}}))
+        operations = {item["name"] for item in json.loads(catalog["result"]["contents"][0]["text"])["operations"]}
+        assert {"clusters", "pods", "restart_deployment", "api", "kubectl", "mysql"} <= operations
+        skill = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "skills://kubedoor-k8s"}}))
+        assert "所有集群操作通过" in skill["result"]["contents"][0]["text"]
+        fake.gateway.mcp_skill_allowed.return_value = False
+        denied = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "skills://kubedoor-k8s"}}))
+        assert "error" in denied or denied.get("result", {}).get("isError")
+        gone = decode(client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_k8s_list", "arguments": {}}}))
+        assert "error" in gone or gone.get("result", {}).get("isError")
         assert {"/sse", "/messages", "/mcp"}.issubset({r.path for r in app.routes})
 
 

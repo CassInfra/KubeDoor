@@ -1,11 +1,24 @@
 // 响应式storage
 import type { App } from "vue";
 import Storage from "responsive-storage";
+import { storageLocal } from "@pureadmin/utils";
 import { routerArrays } from "@/layout/types";
 import { responsiveStorageNameSpace } from "@/config";
 
 export const injectResponsiveStorage = (app: App, config: PlatformConfigs) => {
   const nameSpace = responsiveStorageNameSpace();
+  const storedLayout = Storage.getData("layout", nameSpace);
+  const userCollapsed = storageLocal().getItem(
+    `${nameSpace}sidebar-user-collapsed`
+  );
+  // 老版本默认折叠侧边栏；升级后若用户从未手动折叠过，则一次性改为默认展开。
+  if (
+    storedLayout?.sidebarStatus === false &&
+    userCollapsed !== true &&
+    userCollapsed !== "true"
+  ) {
+    storedLayout.sidebarStatus = config.SidebarStatus ?? true;
+  }
   const configObj = Object.assign(
     {
       // 国际化 默认中文zh
@@ -13,7 +26,7 @@ export const injectResponsiveStorage = (app: App, config: PlatformConfigs) => {
         locale: config.Locale ?? "zh"
       },
       // layout模式以及主题
-      layout: Storage.getData("layout", nameSpace) ?? {
+      layout: storedLayout ?? {
         layout: config.Layout ?? "vertical",
         theme: config.Theme ?? "light",
         darkMode: config.DarkMode ?? false,

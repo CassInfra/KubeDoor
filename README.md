@@ -262,7 +262,7 @@ K8S资源总览：多集群资源、风险节点、今日异常告警与事件�
 ### 11. 🔐平台、权限与界面配置
 
 - 🚪**统一入口**：Web、Grafana、AI助手和MCP共用一个NodePort，登录与权限都由master管理。
-- 👥**账号与权限【2.2】**：本地账号 + LDAP，按集群授权「管理员 / 读写 / 只读 / 无」；「权限与审批」【2.6】按27类操作配置每级权限能做什么、AI做哪些操作要人工批准；写操作全部留痕审计。
+- 👥**账号与权限【2.2】**：本地账号 + LDAP，按集群授权「管理员 / 读写 / 只读 / 无」；「人员和AI权限与审批」【2.6】按27类操作配置每级权限能做什么、AI做哪些操作要人工批准；「MCP权限与审批」单独配置外部MCP的工具类别、读写与审批；写操作全部留痕审计。
 - 🖥**界面配置【2.6】**：通用配置、消息通知、事件告警规则、镜像仓库、LDAP、IM机器人等都在「系统管理」里，保存即生效，敏感值加密保存。
 - 🛰**Agent管理**：网页安装Agent，批量更新与重启，配置采集与准入控制。
 
@@ -353,8 +353,8 @@ sh install.sh upgrade
 | 文档 | 内容 |
 | --- | --- |
 | [部署指南](deploy/README.md) | 下载脚本与网页向导安装、启动参数与导出YAML、控制端升级、失败恢复，PostgreSQL和VictoriaMetrics独立部署 |
-| [账号与权限](tools/legacy-install/README.md#账号与权限) | 本地账号与LDAP、全局角色与集群授权、权限与审批、内置账号、操作审计与忘记口令 |
-| [AI助手](docs/ai-assistant.md) | 模型配置、资源范围、多轮对话、权限与审批、全局记忆、kubeconfig直连、接入自己的MCP与外部MCP |
+| [账号与权限](tools/legacy-install/README.md#账号与权限) | 本地账号与LDAP、全局角色与集群授权、人员和AI权限与审批、MCP权限与审批、内置账号、操作审计与忘记口令 |
+| [AI助手](docs/ai-assistant.md) | 模型配置、资源范围、多轮对话、人员和AI权限与审批、MCP权限与审批、全局记忆、kubeconfig直连、接入自己的MCP与外部MCP |
 | [服务源码与运行配置](docs/ai-assistant.md#服务源码查询与分析) | AI读源码定位问题、获取运行配置（密码占位符）与只读查询MySQL / Redis / ES |
 | [企业微信智能机器人](src/kubedoor-ai/README.md#企业微信智能机器人) | 机器人与专用模型配置、成员绑定与默认权限、集群切换与审批卡片 |
 | [Istio VirtualService管理](src/kubedoor-master/istio_route/README.md) | Istio组与组标准、按集群的hosts与域名条件、状态判断、典型流程与接口 |

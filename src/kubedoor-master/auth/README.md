@@ -2,13 +2,13 @@
 
 master 统一负责认证、授权与审计,nginx 不再做认证。本目录是实现,部署和使用说明见
 [deploy/README.md](../../../deploy/README.md#账号与权限)。前端的登录页在 `src/kubedoor-web/src/views/login/`,
-用户与权限、权限与审批、LDAP 设置、操作审计页面在 `src/kubedoor-web/src/views/system/`。
+用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP 设置、操作审计页面在 `src/kubedoor-web/src/views/system/`。
 
 ## 权限模型
 
 | 全局角色 `role` | 没有单独授权时的集群权限 | 说明 |
 |---|---|---|
-| `admin` 系统管理员 | 管理员 | 所有集群都是管理员,不能再设集群授权;另外能做系统管理:用户与权限、LDAP、企微 AI 机器人、Agent 管理、权限与审批(`/api/admin/*` 等) |
+| `admin` 系统管理员 | 管理员 | 所有集群都是管理员,不能再设集群授权;另外能做系统管理:用户与权限、LDAP、企微 AI 机器人、Agent 管理、人员和AI权限与审批、MCP权限与审批(`/api/admin/*` 等) |
 | `cluster_admin` 集群管理员 | 管理员 | 可以按集群单独授权降低;不能做系统管理 |
 | `rw` 读写 | 读写 | |
 | `read` 只读(默认) | 只读 | |
@@ -28,9 +28,9 @@ master 统一负责认证、授权与审计,nginx 不再做认证。本目录是
 - `Up4biLko1dNh`:内置 Agent 账号,出厂口令与旧版 nginx 预置账号相同,已部署的跨集群 agent 升级后不用改。
   不能删除;系统管理员可以重置口令。
 
-## 权限与审批(`permissions.py`)
+## 人员和AI权限与审批(`permissions.py`)
 
-Web「系统管理 → 权限与审批」(`/system/permissions`)配置每种集群权限能做哪些操作、AI 做这些操作前要不要提问人确认。
+Web「系统管理 → 人员和AI权限与审批」(`/system/permissions`)配置每种集群权限能做哪些操作、AI 做这些操作前要不要提问人确认。
 只有系统管理员能看和改,配置和具体集群无关。
 
 **操作权限表**:行是操作类型(`OPERATIONS`,27 行),列是集群有效权限 只读 / 读写 / 管理员,外加「审批」列。
@@ -89,9 +89,22 @@ AI 通用工具(kubectl / istioctl / K8S API / Pod 内命令 / 诊断)怎么归�
 - 前端:`/api/auth/me` 带 `operations: {操作: [允许的集群权限级别]}`,前端 `can(op, env)` 用它和 `cluster_permissions`
   置灰按钮;只给权限,不含审批和命令清单。
 - AI 服务:从 `GET /api/ai/internal/permission-policy`(`{version, ops, commands}`)获取,缓存 5 秒,取不到时修改类一律拒绝、
-  查询不受影响。AI 经 agent 执行时,master 的 `agent-execute` 按 AI 判定的 `ops` 用库里的权限复核,再给 agent 下发
+  查询不受影响。
+- AI 经 agent 执行时,master 的 `agent-execute` 按 AI 判定的 `ops` 用库里的权限复核,再给 agent 下发
   `allowed_ops`、`ops`、`commands`、`env`(agent 用清单重新给 Pod 内命令分类);旧 agent 只认 `permission`(read / rw),
   声明的操作都允许时给 `rw`。
+
+## MCP 权限与审批
+
+`auth/mcp_permissions.py` 是另一张独立的表,只管外部 MCP(Claude Desktop、Cursor 等),和「人员和AI权限与审批」互不影响:
+
+- 行是 MCP 工具类别(查询 / 变更 / 通用 / 定时 下的小类),列是集群有效权限 只读 / 读写 / 管理员,外加「审批」;
+  技能(skills)单独一张表,按账号的全局角色查表(技能不绑定集群)。
+- 存储在 `auth_settings` 的 `mcp_permission_policy`:`{"tools": {key: {"read", "rw", "admin", "approval"}}, "skills": {key: {"read", "rw", "admin"}}}`。
+- 接口:`GET/PUT /api/admin/mcp-permission-policy`(仅系统管理员,保存记审计 `permission.mcp_policy`);
+  AI 服务从 `GET /api/ai/internal/mcp-permission-policy`(`{version, tools, skills}`)获取,缓存 5 秒,取不到时 MCP 工具调用一律拒绝。
+- 判定:没有集群权限的账号,MCP 连集群都看不到;有权限再看对应工具类别的勾选,审批只看这张表的「审批」列。
+  外部 MCP 建的运行(`origin=mcp`)不看「人员和AI权限与审批」;网页 / 企微 AI 不看这张表。
 
 ## 认证
 
@@ -168,12 +181,12 @@ AI 助手、MCP、Grafana、自定义告警不经过 master,nginx 用 `auth_requ
 
 nginx 把这些值写进 `X-User-Name` / `X-User-Permission` / `X-User-Clusters`(AI 服务)或
 `X-WEBAUTH-USER` / `X-WEBAUTH-ROLE`(Grafana auth proxy),客户端自己带的同名头会被覆盖。
-AI 服务据此算出各集群的有效权限,再按「权限与审批」判断能否执行、要不要批准;它回调 master 时 master 再按库里的权限复核一次。
+AI 服务据此算出各集群的有效权限,再按「人员和AI权限与审批」判断能否执行、要不要批准;它回调 master 时 master 再按库里的权限复核一次。
 
 ## 数据表(`db.sql`)
 
 `auth_users`、`auth_user_clusters`、`auth_sessions`、`auth_settings`(LDAP 配置,绑定口令用
-`AI_ENCRYPTION_KEY` 做 AES-GCM 加密;权限与审批 `permission_policy`;通用配置 `general_settings` 等)、`audit_logs`(登录、账号与权限变更、所有写操作和越权被拒,
+`AI_ENCRYPTION_KEY` 做 AES-GCM 加密;人员和AI权限与审批 `permission_policy`、MCP权限与审批 `mcp_permission_policy`;通用配置 `general_settings` 等)、`audit_logs`(登录、账号与权限变更、所有写操作和越权被拒,
 通用配置「审计日志保留天数」天后清理)。旧库升级时 `db.sql` 用 DO 块给 `ck_auth_users_role` 加上 `cluster_admin`、
 给 `ck_auth_user_clusters_perm` 加上 `admin`(按约束定义判断,改过的不再改)。
 

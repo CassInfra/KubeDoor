@@ -145,8 +145,38 @@ test("svg fences render in a sandboxed iframe with a strict CSP and viewBox heig
   assert.match(html, /style-src &#39;unsafe-inline&#39;/);
   assert.match(html, /aspect-ratio:\s*680\s*\/\s*330/);
   assert.match(html, /&lt;svg viewBox=/);
-  assert.doesNotMatch(html, /<svg\b/);
+  // 外层只允许出现下载按钮的图标，模型给的 SVG 只能留在 srcdoc 里
+  assert.doesNotMatch(html, /<svg[^>]*viewBox="0 0 680 330"/);
   assert.doesNotMatch(html, /<script\b/);
+  // 工具栏只保留一个下载图标
+  assert.match(html, /aria-label="下载"/);
+  assert.doesNotMatch(html, /复制代码/);
+  assert.doesNotMatch(html, /ai-visual-kind/);
+  // SVG 文档自身不产生横向滚动条，也不保留行内元素的基线空隙
+  const decoded = html
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'");
+  assert.match(decoded, /overflow-x:\s*hidden/);
+  assert.match(
+    decoded,
+    /body > svg \{ display: block; width: 100%; height: auto; \}/
+  );
+});
+
+test("svg frames use the real viewBox width and height for the aspect ratio", async () => {
+  const html = await render('```svg\n<svg viewBox="0 0 1000 400"></svg>\n```');
+  assert.match(html, /aspect-ratio:\s*1000\s*\/\s*400/);
+  assert.deepEqual(
+    markdown.svgViewBoxSize('<svg viewBox="0 0 1000 400"></svg>'),
+    {
+      width: 1000,
+      height: 400
+    }
+  );
+  assert.equal(markdown.svgViewBoxSize("<svg></svg>"), null);
+  assert.equal(markdown.svgViewBoxSize('<svg viewBox="0 0 0 10"></svg>'), null);
 });
 
 test("html fences run in a sandbox with CDN-only scripts and no network", async () => {

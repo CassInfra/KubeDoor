@@ -431,11 +431,12 @@ async def test_execute_checks_declared_operations(monkeypatch, set_policy):
         assert len(sent) == 1
         # prepare 阶段(没批准)不检查,agent 自己按 allowed_ops 判断
         await execute("staging", 200, operation="pod_exec", phase="prepare", ops=["pod.exec.other"])
-        assert sent[-1]["permission"] == "read" and sent[-1]["allowed_ops"] == []
+        # 只读账号出厂允许 tccli 只读查询(tencentcloud.read),其余操作都不允许
+        assert sent[-1]["permission"] == "read" and sent[-1]["allowed_ops"] == ["tencentcloud.read"]
         # 勾上只读列后,只读集群也能让 AI 执行查看命令
         set_policy({"pod.exec.view": {"read": True}})
         await execute("staging", 200, operation="pod_exec", approved=True, ops=["pod.exec.view"])
-        assert sent[-1]["permission"] == "rw" and sent[-1]["allowed_ops"] == ["pod.exec.view"]
+        assert sent[-1]["permission"] == "rw" and set(sent[-1]["allowed_ops"]) == {"pod.exec.view", "tencentcloud.read"}
         # 升级前建的动作(没有 ops):按集群读写;master 判断不了 Pod 内命令,只读用户不能执行
         await execute("staging", 403, operation="pod_exec")
         await execute("prod", 200, operation="api", approved=True)
@@ -448,6 +449,24 @@ async def test_execute_checks_declared_operations(monkeypatch, set_policy):
         assert "rm" in policy["commands"]["danger"] and "ls" in policy["commands"]["view"]
         # 没有用户身份的内部调用不行
         assert (await client.get("/api/ai/internal/permission-policy",
+                                 headers={"X-Kubedoor-Token": "secret-test-token"})).status == 403
+
+
+@pytest.mark.asyncio
+async def test_mcp_permission_policy_internal(monkeypatch):
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-test-token")
+    utils = fake_utils(get_k8s_aliases=AsyncMock(return_value={"prod": [], "staging": []}),
+                       prom_type="", tag_key="origin_prometheus")
+    app = internal_app(monkeypatch, {}, utils)
+    headers = {"X-Kubedoor-Token": "secret-test-token", "X-User-Name": "boss"}
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get("/api/ai/internal/mcp-permission-policy", headers=headers)
+        policy = await response.json()
+        assert response.status == 200 and policy["version"] == 0
+        assert policy["tools"]["workload"] == {"read": False, "rw": True, "admin": True, "approval": True}
+        assert policy["skills"]["kubedoor-k8s"] == {"read": True, "rw": True, "admin": True}
+        # 没有用户身份的内部调用不行
+        assert (await client.get("/api/ai/internal/mcp-permission-policy",
                                  headers={"X-Kubedoor-Token": "secret-test-token"})).status == 403
 
 

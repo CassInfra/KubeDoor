@@ -11,7 +11,7 @@ import httpx
 import pytest
 import yaml
 
-from fakes import FakeStore, default_policy, stub_control
+from fakes import FakeStore, default_mcp_policy, default_policy, stub_control
 from kubedoor_ai import permissions
 from kubedoor_ai.catalogue import EXTRA_CATALOG
 from kubedoor_ai.domain import AIError, CredentialCipher, Identity
@@ -271,8 +271,8 @@ async def test_web_and_wecom_get_the_same_decision(permission_policy, permission
 
 
 @pytest.mark.asyncio
-async def test_external_mcp_follows_the_same_table(permission_policy):
-    """外部 MCP（/mcp 的 mcp_call）不再特殊处理：没权限拒绝，不用批准的直接执行，要批准的返回待批准"""
+async def test_external_mcp_follows_the_mcp_table(mcp_permission_policy):
+    """外部 MCP（/mcp 的 mcp_call）按「MCP权限与审批」判定：没权限拒绝，不用批准的直接执行，要批准的返回待批准"""
     gateway, _ = make_gateway()
     gateway.execute_action = AsyncMock(return_value={"success": True})
     try:
@@ -281,12 +281,76 @@ async def test_external_mcp_follows_the_same_table(permission_policy):
         assert denied.value.code == "permission_denied"
         with pytest.raises(PendingAction):
             await gateway.invoke(context(origin="mcp"), "delete_pod", POD, call_id="needs-approval", mcp=True)
-        permission_policy.policy["ops"]["pod.delete"]["approval"] = False
+        mcp_permission_policy.policy["tools"]["pod"]["approval"] = False
         result = await gateway.invoke(context(origin="mcp"), "delete_pod", POD, call_id="direct", mcp=True)
         assert result["success"] is True
         gateway.execute_action.assert_awaited_once()
     finally:
         await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_external_mcp_ignores_the_ai_policy(permission_policy, mcp_permission_policy):
+    """MCP 只看自己的表：AI 策略关掉 pod.delete 也不影响 MCP；MCP 表关掉才拒绝"""
+    permission_policy.policy["ops"]["pod.delete"].update(read=False, rw=False, admin=False)
+    gateway, _ = make_gateway()
+    gateway.execute_action = AsyncMock(return_value={"success": True})
+    try:
+        mcp_permission_policy.policy["tools"]["pod"]["approval"] = False
+        assert (await gateway.invoke(context(origin="mcp"), "delete_pod", POD, call_id="still-ok", mcp=True))["success"] is True
+        mcp_permission_policy.policy["tools"]["pod"].update(read=False, rw=False, admin=False)
+        with pytest.raises(AIError) as denied:
+            await gateway.invoke(context(origin="mcp"), "delete_pod", POD, call_id="denied", mcp=True)
+        assert "已被管理员在「MCP权限与审批」里关闭" in str(denied.value)
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_rechecks_the_mcp_policy(mcp_permission_policy):
+    """执行前再查一次 MCP 表：审批期间被降权或表被改都会拦下"""
+    gateway, _ = make_gateway()
+    gateway.execute_action = AsyncMock(return_value={"success": True})
+    try:
+        with pytest.raises(PendingAction) as pending:
+            await gateway.invoke(context(origin="mcp"), "delete_pod", POD, call_id="later", mcp=True)
+        action = gateway.store.actions[pending.value.action["action_id"]]
+        mcp_permission_policy.policy["tools"]["pod"]["rw"] = False
+        result = await gateway.dispatch(context(origin="mcp"), action)
+        assert result["error"]["code"] == "permission_denied"
+        assert gateway.store.actions[action["id"]]["state"] == "failed"
+        gateway.execute_action.assert_not_awaited()
+    finally:
+        await gateway.close()
+
+
+def test_mcp_operation_groups_cover_catalog_and_generic():
+    """工具目录（含通用操作）里的每个 operation 都要归到 MCP 的小类，新增工具时不会漏"""
+    from kubedoor_ai.gateway import tool_catalog
+    from kubedoor_ai.mcp import GENERIC_OPERATIONS
+    names = {item["name"] for item in tool_catalog()} | {item["name"] for item in GENERIC_OPERATIONS}
+    assert set(permissions.MCP_OPERATION_GROUP) == names
+    assert len(permissions.MCP_OPERATION_GROUP) == len(names)
+
+
+def test_mcp_policy_decides_levels_and_approval():
+    policy = permissions.mcp_normalize_policy(default_mcp_policy())
+    # 只读能查询、不能变更；读写能变更，审批看 MCP 表
+    assert permissions.mcp_check(identity("read"), ENV, "pods", policy) is None
+    assert "只读" in permissions.mcp_check(identity("read"), ENV, "restart_deployment", policy)
+    decision = permissions.mcp_evaluate(identity("rw"), ENV, "restart_deployment", policy)
+    assert not decision["denied"] and decision["approval"] is True
+    policy["tools"]["workload"]["approval"] = False
+    assert permissions.mcp_evaluate(identity("rw"), ENV, "restart_deployment", policy)["approval"] is False
+    # 没有集群权限、取不到策略、未登记操作都拒绝
+    assert permissions.mcp_check(Identity("operator", "none", MappingProxyType({})), ENV, "pods", policy)
+    assert permissions.mcp_check(identity("rw"), ENV, "pods", None)
+    assert permissions.mcp_check(identity("rw"), ENV, "no_such_tool", policy)
+    # 技能按全局角色查表
+    assert permissions.mcp_skill_problem(identity("read"), "kubedoor-k8s", policy) is None
+    policy["skills"]["kubedoor-k8s"]["read"] = False
+    assert "只读" in permissions.mcp_skill_problem(identity("read"), "kubedoor-k8s", policy)
+    assert permissions.mcp_skill_problem(Identity("operator", "none", MappingProxyType({})), "kubedoor-k8s", policy)
 
 
 @pytest.mark.asyncio

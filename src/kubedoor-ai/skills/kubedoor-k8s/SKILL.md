@@ -5,7 +5,7 @@ description: 通过 KubeDoor 排查和操作 Kubernetes：资源与 JVM、日志
 
 # KubeDoor Kubernetes 运维
 
-所有集群操作通过 `kubedoor_tool`。先查本轮系统提供的 KubeDoor 工具目录，名称、参数和能力以该目录为准；调度与管控细节见[工具参考](references/tools.md)。
+所有集群操作通过 `kubedoor_tool`。先查本轮系统提供的 KubeDoor 工具目录（外部 MCP 客户端读 `kubedoor://tools` 资源；`operation=clusters` 列出当前账号可访问的集群，不需要 `k8s`），名称、参数和能力以该目录为准；调度与管控细节见[工具参考](references/tools.md)。
 
 - **选工具**：目录里有符合需求的 operation 就用 `source="kubedoor"`（或 `auto`），查询和业务操作都一样；没有、不适用或不可用时才用 `direct` / `agent` 的通用 API、kubectl、istioctl、pod_exec，并说明原因。在线 Agent 的目录接口与通用能力分开判断；失败的写操作不换通道重试，先读实际状态。
 - **定目标**：用户明确指定的 namespace / Deployment / Pod 优先于页面默认；集群是硬边界。定时、周期工具只支持 Deployment。

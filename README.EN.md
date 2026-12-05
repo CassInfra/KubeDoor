@@ -266,7 +266,7 @@ Peak resource dashboard (Grafana): global peak-hour resource statistics with a T
 ### 11. 🔐Platform, Permissions and Console Settings
 
 - 🚪**Single entry point**: the Web UI, Grafana, the AI assistant and MCP share one NodePort, and logins and permissions are managed by the master.
-- 👥**Accounts and permissions [2.2]**: local accounts plus LDAP, with per-cluster grants (Admin / Read-write / Read-only / None); 「权限与审批」 (Permissions & approvals) [2.6] sets, for 27 operation types, what each level may do and which AI operations need human approval; every write operation is audited.
+- 👥**Accounts and permissions [2.2]**: local accounts plus LDAP, with per-cluster grants (Admin / Read-write / Read-only / None); 「人员和AI权限与审批」 (Person & AI permissions & approvals) [2.6] sets, for 27 operation types, what each level may do and which AI operations need human approval; 「MCP权限与审批」 (MCP permissions & approvals) separately controls external MCP tool categories, read/write levels and approvals; every write operation is audited.
 - 🖥**Console settings [2.6]**: general settings, notifications, event alert rules, image registries, LDAP, the IM bots and more live under 「系统管理」 (System), take effect on save, and store sensitive values encrypted.
 - 🛰**Agent management**: install Agents from the Web UI, update and restart them in bulk, and configure collection and admission control.
 
@@ -357,8 +357,8 @@ sh install.sh upgrade
 | Document | Contents |
 | --- | --- |
 | [Deployment guide](deploy/README.md) | Downloading the script and installing with the Web wizard, startup options and YAML export, upgrading the control plane, failure recovery, standalone PostgreSQL and VictoriaMetrics deployments |
-| [Accounts and permissions](tools/legacy-install/README.md#账号与权限) | Local and LDAP accounts, global roles and per-cluster grants, permissions and approvals, built-in accounts, the audit log and password resets |
-| [AI assistant](docs/ai-assistant.md) | Model configuration, resource scope, multi-turn conversations, permissions and approvals, global memory, direct kubeconfig connections, bringing your own MCP servers and external MCP |
+| [Accounts and permissions](tools/legacy-install/README.md#账号与权限) | Local and LDAP accounts, global roles and per-cluster grants, person & AI permissions and approvals, MCP permissions and approvals, built-in accounts, the audit log and password resets |
+| [AI assistant](docs/ai-assistant.md) | Model configuration, resource scope, multi-turn conversations, person & AI permissions and approvals, MCP permissions and approvals, global memory, direct kubeconfig connections, bringing your own MCP servers and external MCP |
 | [Service source code and runtime configuration](docs/ai-assistant.md#服务源码查询与分析) | Reading source code with the AI to pinpoint problems, fetching runtime configuration (with password placeholders) and read-only MySQL / Redis / ES queries |
 | [WeCom smart bot](src/kubedoor-ai/README.md#企业微信智能机器人) | Bot and dedicated model configuration, member binding and the default permission for unbound members, switching clusters and approval cards |
 | [Istio VirtualService management](src/kubedoor-master/istio_route/README.md) | Istio groups and the group standard, per-cluster hosts and domain conditions, status rules, typical workflows and APIs |

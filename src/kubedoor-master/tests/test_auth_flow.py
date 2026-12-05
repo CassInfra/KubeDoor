@@ -551,6 +551,48 @@ async def test_permission_policy_admin_api(fake, monkeypatch):
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_mcp_permission_policy_admin_api(fake, monkeypatch):
+    from auth import admin_api
+
+    audits = []
+    monkeypatch.setattr(admin_api.audit, 'record_bg', lambda username, action, **kw: audits.append((username, action, kw)))
+    client, _ = await admin_client(fake)
+    user_client = TestClient(client.server)
+    await user_client.start_server()
+    try:
+        await add_user(fake, 'bob', 'rw', 'Bob-pass-12')
+        assert (await login(user_client, 'bob', 'Bob-pass-12')).status == 200
+        assert (await user_client.get('/api/admin/mcp-permission-policy')).status == 403  # 只有系统管理员
+
+        data = (await (await client.get('/api/admin/mcp-permission-policy')).json())['data']
+        assert [d['key'] for d in data['definitions']['categories']] == ['query', 'change', 'generic', 'schedule']
+        assert data['policy'] == data['defaults'] and data['updated_at'] is None and data['version'] == 0
+        tools, skills = data['policy']['tools'], data['policy']['skills']
+
+        bad = await client.put('/api/admin/mcp-permission-policy', json={
+            'tools': {**tools, 'workload': {'read': True, 'rw': False, 'admin': True, 'approval': True}},
+            'skills': skills})
+        assert bad.status == 400 and '只读 ⊆ 读写 ⊆ 管理员' in (await bad.json())['message']
+        bad = await client.put('/api/admin/mcp-permission-policy', json={'tools': tools, 'skills': {
+            **skills, 'nope': {'read': True, 'rw': True, 'admin': True}}})
+        assert bad.status == 400 and '未知的技能' in (await bad.json())['message']
+
+        tools['workload']['rw'] = False
+        saved = await client.put('/api/admin/mcp-permission-policy', json={'tools': tools, 'skills': skills})
+        assert saved.status == 200
+        saved_data = (await saved.json())['data']
+        assert saved_data['policy']['tools']['workload']['rw'] is False and saved_data['version'] > 0
+        audits_mcp = [kw for _, action, kw in audits if action == 'permission.mcp_policy']
+        assert len(audits_mcp) == 1  # 校验失败的不记
+        assert audits_mcp[0]['detail']['tools']['workload']['rw'] == {'from': True, 'to': False}
+        again = (await (await client.get('/api/admin/mcp-permission-policy')).json())['data']
+        assert again['policy']['tools']['workload']['rw'] is False and again['updated_by'] == 'kubedoor'
+    finally:
+        await user_client.close()
+        await client.close()
+
+
 # ---------------------------------------------------------------------------
 # 登录与安全(「系统管理 → 通用配置」):每次用时取,页面上改了不用重启 master
 # ---------------------------------------------------------------------------

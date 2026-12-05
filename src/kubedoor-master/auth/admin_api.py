@@ -14,7 +14,7 @@ from datetime import datetime
 
 from aiohttp import web
 
-from . import audit, ldap_auth, passwords, permissions
+from . import audit, ldap_auth, mcp_permissions, passwords, permissions
 from .authn import valid_username
 from .context import client_ip
 from .principal import CLUSTER_PERMS, HUMAN_ROLES, ROLES
@@ -330,6 +330,28 @@ async def put_permission_policy(request):
 
 
 # ---------------------------------------------------------------------------
+# MCP 权限与审批(工具类别 + 技能,见 mcp_permissions.py)
+# ---------------------------------------------------------------------------
+async def get_mcp_permission_policy(request):
+    policy = await mcp_permissions.load_policy(force=True)
+    return web.json_response({'success': True, 'data': mcp_permissions.admin_payload(policy)})
+
+
+async def put_mcp_permission_policy(request):
+    principal = request['principal']
+    body = await _json(request)
+    before = await mcp_permissions.load_policy(force=True)
+    try:
+        saved = await mcp_permissions.save_policy(body.get('tools'), body.get('skills'), principal.username)
+    except mcp_permissions.PolicyError as exc:
+        return _fail(400, str(exc))
+    changes = mcp_permissions.policy_diff(before, saved)
+    if changes:
+        audit.record_bg(principal.username, 'permission.mcp_policy', ip=client_ip(request), detail=changes)
+    return web.json_response({'success': True, 'data': mcp_permissions.admin_payload(saved)})
+
+
+# ---------------------------------------------------------------------------
 # 审计
 # ---------------------------------------------------------------------------
 async def list_audit(request):
@@ -377,5 +399,7 @@ def register_routes(app):
     app.router.add_post('/api/admin/ldap/test', test_ldap)
     app.router.add_get('/api/admin/permission-policy', get_permission_policy)
     app.router.add_put('/api/admin/permission-policy', put_permission_policy)
+    app.router.add_get('/api/admin/mcp-permission-policy', get_mcp_permission_policy)
+    app.router.add_put('/api/admin/mcp-permission-policy', put_mcp_permission_policy)
     app.router.add_get('/api/admin/audit', list_audit)
     app.router.add_get('/api/admin/audit/actions', list_audit_actions)

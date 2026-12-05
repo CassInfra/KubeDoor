@@ -216,16 +216,29 @@ export function renderAIMarkdown(content: string): string {
     .join("");
 }
 
-/** Parse the H in viewBox="0 0 680 H"; returns null when the SVG has no usable viewBox. */
-export function svgViewBoxHeight(code: string): number | null {
+/** Parse W/H in viewBox="0 0 680 H"; returns null when the SVG has no usable viewBox. */
+export function svgViewBoxSize(
+  code: string
+): { width: number; height: number } | null {
   const match =
     /viewBox\s*=\s*["']\s*([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)[\s,]+([-+]?[\d.]+)/i.exec(
       code || ""
     );
   if (!match) return null;
+  const width = Number(match[3]);
   const height = Number(match[4]);
-  if (!Number.isFinite(height) || height <= 0) return null;
-  return Math.min(4000, Math.max(80, height));
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return {
+    width: Math.min(4000, Math.max(80, width)),
+    height: Math.min(4000, Math.max(80, height))
+  };
 }
 
 /** Defense in depth for SVG: scripts, foreign content, handlers and javascript: URLs never render. */

@@ -340,8 +340,9 @@ Deployment，结果里的 `verification` 写明是否和期望一致，不一致
 
 ## 权限与审批
 
-集群上的 AI 操作统一由网关按 master「权限与审批」的配置判定（`kubedoor_ai/permissions.py`），网页 AI、企微 AI 和外部 MCP（`/mcp`）
-完全一样；规则和默认值见 [AI 助手说明](../../docs/ai-assistant.md#权限与审批)，操作类型的定义见 master `auth/permissions.py`。
+集群上的 AI 操作统一由网关按 master「人员和AI权限与审批」的配置判定（`kubedoor_ai/permissions.py`），网页 AI、企微 AI 用这张表；
+外部 MCP（`/mcp`）按「MCP权限与审批」单独判定（`permissions.mcp_evaluate`），两张表互不影响。规则和默认值见
+[AI 助手说明](../../docs/ai-assistant.md#权限与审批)，操作类型的定义见 master `auth/permissions.py`。
 
 - **先算操作类型**：目录工具查 `TOOL_OPS`（`resource_apply` / `resource_delete` 再按目标识别追加 `network.coredns` / `network.istio`，
   `resource_content` 读 Secret 是 `resource.secret`，`runtime_config` 是 `config.view`）；通用工具（api / kubectl / istioctl / diagnostic / pod_exec）由 kubedoor-tools 的
@@ -354,6 +355,9 @@ Deployment，结果里的 `verification` 写明是否和期望一致，不一致
   拒绝只要求是提问人本人。升级前建的动作没有 `ops`，沿用原来的读写权限检查。用户自己接入的 MCP 与集群权限无关，不走这张表。
 - **获取配置**：从 master `GET /api/ai/internal/permission-policy` 取（`PolicyCache`，缓存 5 秒，失败不缓存）；取不到时有操作类型的调用
   一律拒绝，查询不受影响。
+- **外部 MCP 的权限**：`mcp_call` 建的运行（`origin=mcp`）只按 master `GET /api/ai/internal/mcp-permission-policy` 判定
+  （`permissions.mcp_evaluate`）：工具类别 × 集群有效权限，审批也只看这张表；Skill 按全局角色查技能表（`mcp.py` 读资源时校验）。
+  不看「人员和AI权限与审批」；网页 / 企微 AI 也不看 MCP 这张表。
 - **经 agent 执行**：`agent-execute` 带上 `ops`；通过网关检查的 Pod 内命令和所有修改都传 `approved=true`（master 据此复核并记
   `ai.agent_execute` 审计），纯查询传 `false`、不带 `ops`。master 再给 agent 下发 `allowed_ops`、`ops`、`commands`，agent 用清单重新给
   Pod 内命令分类、二次校验。direct 来源只有网关这一道检查。
@@ -481,9 +485,12 @@ Cloudflare Workers（`kubedoor_ai/public_share.py`，`Service.publish_public_sha
   `ai.public_share_config.update`；Cloudflare 删除失败时取消公网分享会报错并保留本地状态，避免留下无法管理的链接。
 
 外部 MCP 使用 `/mcp`（Streamable HTTP），并保留 `/sse`、`/messages` 兼容入口。
-原有 **16 个工具的名称和参数保留**，另提供统一 `kubedoor_tool` 和
-`skills://kubedoor-k8s`、`skills://kubedoor-code`、`skills://kubedoor-config`、`skills://kubedoor-trace`、`skills://kubedoor-logs`、`skills://tencentcloud-database` 资源。外部调用与 Web 共用权限、审批和审计，规则和网页 AI 完全一样；需要批准的调用
-返回 `pending` 及浏览器会话链接，在批准前不会执行，不需要批准的直接执行并返回结果。
+工具只有一个统一入口 `kubedoor_tool(operation, arguments, k8s, source, namespace)`：`operation=clusters`
+列出当前账号可访问的集群（不需要 `k8s`），其余 `operation` 按工具目录执行；目录本身通过
+`kubedoor://tools` 资源提供，另有 `skills://kubedoor-k8s`、`skills://kubedoor-code`、`skills://kubedoor-config`、
+`skills://kubedoor-trace`、`skills://kubedoor-logs`、`skills://tencentcloud-database` 六个 Skill 资源。
+外部调用与 Web 共用权限、审批和审计，规则和网页 AI 完全一样；需要批准的调用返回 `pending` 及浏览器会话链接，
+在批准前不会执行，不需要批准的直接执行并返回结果。
 
 ## 配置、启动与部署
 
@@ -545,7 +552,7 @@ K8S 上的操作和网页一样按「权限与审批」判定（企微配置页�
 `X-User-Clusters`（单独授权的集群 JSON，如 `{"prod":"admin","test":"none"}`）。这些值来自
 nginx 对 master `/api/auth/verify` 的 `auth_request` 子请求，客户端自带的同名头会被覆盖。
 某个集群的有效权限（`admin`/`rw`/`read`/`none`）：系统管理员一律 `admin`；有单独授权按授权；否则按全局角色（集群管理员兜底为 `admin`）。
-集群上的操作与批准按会话所选集群的有效权限查「权限与审批」，共享记忆按全局角色校验（`admin`/`cluster_admin`/`rw` 可写），
+集群上的操作与批准按会话所选集群的有效权限查「人员和AI权限与审批」，共享记忆按全局角色校验（`admin`/`cluster_admin`/`rw` 可写），
 kubeconfig 管理仅限系统管理员。调用 master 时 master 会按用户名重新计算权限，
 不采信 `X-User-Permission`。代理不得记录包含模型 key 或 kubeconfig 的请求 body。缺少有效加密密钥、内部令牌或数据库连接时启动失败；
 启动会幂等创建 `kubedoor_ai_*` 表并初始化 PostgreSQL checkpointer。
@@ -557,7 +564,7 @@ kubeconfig 管理仅限系统管理员。调用 master 时 master 会按用户�
 Deployment、Service 和镜像组件均命名为 `kubedoor-ai`，部署清单位于
 `src/kubedoor-setup/resources/manifests/master/30-ai.yaml`，镜像版本由 `TAG_AI` 配置。
 首次接入需使用匹配的 master、web、AI 版本；通用 Agent 工具还需集群 Agent 支持。
-「权限与审批」这一版 master、AI、web 必须一起升级（旧 AI 不认集群权限 `admin` 和角色 `cluster_admin`，会返回 401）；
+「人员和AI权限与审批」这一版 master、AI、web 必须一起升级（旧 AI 不认集群权限 `admin` 和角色 `cluster_admin`，会返回 401）；
 agent 可以之后升级，旧 agent 按 master 给的兼容 `permission` 执行，没有按命令清单的二次校验。
 已启用 AI 的环境，本次全局记忆功能只需更新 `kubedoor-ai` 与 `kubedoor-web`，
 沿用已有 master、Agent 接口。启动时自动创建记忆表并补充消息引用字段，复用现有 PostgreSQL。
@@ -620,7 +627,7 @@ DeepSeek 等模型的上下文缓存要求请求从第一个 token 起完整匹�
 - 摘要、会话标题、记忆总结这类不带工具的辅助请求用 `models.without_thinking` 关闭思考；摘要请求不经过 agent 中间件，它的用量靠回调（`SummaryUsageCallback`）记录。
 - 声明式子 Agent 不继承主 Agent 的中间件覆盖，新增的中间件要同时加进子 Agent 的 `middleware`。
 - 用户接入的 MCP 不能按人注册成工具：工具定义里只有固定的 `mcp_tool`，可用的服务和工具名只放本轮上下文块（见上文「用户接入的 MCP」）。
-- 「权限与审批」的配置（权限表、审批列、命令清单）不进系统提示、工具描述和本轮上下文块：这些地方只写「修改是否需要批准由管理员配置」，
+- 「人员和AI权限与审批」的配置（权限表、审批列、命令清单）不进系统提示、工具描述和本轮上下文块：这些地方只写「修改是否需要批准由管理员配置」，
   不写某个工具「需批准」；改相关文字时 `runtime.py` 的系统提示、`gateway.tool_catalog()`、`catalogue.py`、`mcp.py` 一起看。
 - 每轮用户消息在检查点里的 id 固定为 `user-<run id>`，重新生成 / 编辑后重发靠它找到要删掉的那一轮，不要改这个格式；只有 `kubedoor_ai_runs.rewindable=true` 的 run 才有。
 - 守护测试：`tests/test_cache_stability.py`（按 DeepSeek 实际请求格式录制 payload，检查 system、tools、历史在轮次、会话、渠道、审批恢复之间逐字节稳定）、`tests/test_summarization.py`（摘要只让前缀变化一次）、`tests/test_runtime.py` 的检查点写入用例。这几组测试失败时先修代码，不要改断言。

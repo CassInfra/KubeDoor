@@ -106,6 +106,46 @@ export interface PermissionPolicyData {
   updated_at: string | null;
 }
 
+/** MCP 权限与审批的一个大类 */
+export interface McpPermissionCategory {
+  key: string;
+  name: string;
+  desc: string;
+}
+
+/** MCP 工具表的一行:一个小类 */
+export interface McpPermissionTool {
+  key: string;
+  category: string;
+  name: string;
+  desc: string;
+  defaults: OpLevels;
+  approval: boolean;
+}
+
+export interface McpPermissionSkill {
+  key: string;
+  name: string;
+  desc: string;
+}
+
+export interface McpPolicyValue {
+  tools: Record<string, OpLevels & { approval: boolean }>;
+  skills: Record<string, OpLevels>;
+}
+
+export interface McpPermissionPolicyData {
+  definitions: {
+    categories: McpPermissionCategory[];
+    tools: McpPermissionTool[];
+    skills: McpPermissionSkill[];
+  };
+  policy: McpPolicyValue;
+  defaults: McpPolicyValue;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
 type Result<T> = { success: boolean; data: T; message?: string };
 
 export const getUsers = () =>
@@ -173,18 +213,33 @@ export const getAuditLogs = (params: Record<string, any>) =>
 export const getAuditActions = () =>
   http.request<Result<string[]>>("get", "/api/admin/audit/actions");
 
-/** 权限与审批:定义、当前配置、出厂默认值 */
+/** 人员和AI权限与审批:定义、当前配置、出厂默认值 */
 export const getPermissionPolicy = () =>
   http.request<Result<PermissionPolicyData>>(
     "get",
     "/api/admin/permission-policy"
   );
 
-/** 保存权限与审批,成功时返回和 GET 一样的数据 */
+/** 保存人员和AI权限与审批,成功时返回和 GET 一样的数据 */
 export const savePermissionPolicy = (data: PolicyValue) =>
   http.request<Result<PermissionPolicyData>>(
     "put",
     "/api/admin/permission-policy",
+    { data }
+  );
+
+/** MCP 权限与审批:定义、当前配置、出厂默认值 */
+export const getMcpPermissionPolicy = () =>
+  http.request<Result<McpPermissionPolicyData>>(
+    "get",
+    "/api/admin/mcp-permission-policy"
+  );
+
+/** 保存 MCP 权限与审批,成功时返回和 GET 一样的数据 */
+export const saveMcpPermissionPolicy = (data: McpPolicyValue) =>
+  http.request<Result<McpPermissionPolicyData>>(
+    "put",
+    "/api/admin/mcp-permission-policy",
     { data }
   );
 

@@ -1,4 +1,4 @@
-// 系统管理:用户与权限、权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
+// 系统管理:用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
 export default {
   path: "/system",
   redirect: "/system/users",
@@ -23,7 +23,17 @@ export default {
       name: "SystemPermissions",
       component: () => import("@/views/system/permissions/index.vue"),
       meta: {
-        title: "权限与审批",
+        title: "人员和AI权限与审批",
+        roles: ["admin"]
+      }
+    },
+    {
+      // 外部 MCP（Claude Desktop、Cursor 等）的工具类别、审批和 Skill 权限，和「人员和AI权限与审批」相互独立
+      path: "/system/mcp-permissions",
+      name: "SystemMcpPermissions",
+      component: () => import("@/views/system/mcp-permissions/index.vue"),
+      meta: {
+        title: "MCP权限与审批",
         roles: ["admin"]
       }
     },

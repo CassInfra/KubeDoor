@@ -142,9 +142,40 @@
     }
 
     .el-menu {
+      --el-menu-base-level-padding: 6px;
+      --el-menu-level-padding: 4px;
+      --el-menu-icon-width: 14px;
+
       height: 100%;
       background-color: transparent !important;
       border: none;
+    }
+
+    /* 二级菜单：左侧竖向引导线 + 小图标表达层级，避免大块左侧缩进 */
+    .el-menu--inline {
+      margin-left: 4px;
+      border-left: 1px solid var(--el-border-color);
+
+      .sub-menu-icon {
+        font-size: 14px;
+
+        svg {
+          width: 14px;
+          height: 14px;
+        }
+      }
+    }
+
+    /* 二级菜单项跟随容器宽度，避免被左侧引导线的 margin 挤出侧边栏 */
+    .el-menu .el-menu--inline > .el-menu-item,
+    .el-menu .el-menu--inline > .el-sub-menu > .el-sub-menu__title {
+      min-width: 0 !important;
+      padding-left: calc(1px + var(--el-menu-level, 0) * 4px) !important;
+    }
+
+    /* 菜单文字被裁切时不显示省略号，完整内容由 tooltip 展示 */
+    .el-text.is-truncated {
+      text-overflow: clip;
     }
 
     .el-menu-item,
@@ -205,6 +236,42 @@
       min-width: $sideBarWidth !important;
       font-size: 14px;
       background-color: $subMenuBg !important;
+    }
+
+    /* 展开状态下可拖动调节菜单宽度 */
+    .sidebar-resizer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      z-index: 1001;
+      width: 5px;
+      height: 100%;
+      touch-action: none;
+      cursor: col-resize;
+      background: transparent;
+      transition: background-color 0.2s;
+
+      &:hover {
+        background: var(--el-color-primary-light-7);
+      }
+
+      &::after {
+        position: absolute;
+        top: 50%;
+        left: 1px;
+        width: 3px;
+        height: 28px;
+        content: "";
+        background: var(--el-color-primary);
+        border-radius: 2px;
+        opacity: 0;
+        transition: opacity 0.2s;
+        transform: translateY(-50%);
+      }
+
+      &:hover::after {
+        opacity: 0.55;
+      }
     }
 
     /* 有子集的激活菜单左侧小竖条 */
@@ -556,7 +623,7 @@
   }
 
   .el-menu--collapse .el-menu .el-sub-menu {
-    min-width: $sideBarWidth !important;
+    min-width: 200px !important;
   }
 
   /* 手机端 */
@@ -571,8 +638,11 @@
     }
 
     .sidebar-container {
+      /* 手机端是抽屉式菜单，保持较宽的点击区域，不跟随桌面端的窄菜单 */
+      --pure-sidebar-width: 210px;
+
       z-index: 2001;
-      width: $sideBarWidth;
+      width: 210px !important;
       transition: transform var(--pure-transition-duration);
     }
 
@@ -580,14 +650,14 @@
       .sidebar-container {
         pointer-events: none;
         transition-duration: 0.3s;
-        transform: translate3d(-$sideBarWidth, 0, 0);
+        transform: translate3d(-210px, 0, 0);
       }
     }
   }
 }
 
 body[layout="vertical"] {
-  $sideBarWidth: 210px;
+  $sideBarWidth: var(--pure-sidebar-width, 210px);
 
   @include merge-style($sideBarWidth);
 
@@ -664,7 +734,7 @@ body[layout="vertical"] {
 }
 
 body[layout="horizontal"] {
-  $sideBarWidth: 0;
+  $sideBarWidth: 0px;
 
   @include merge-style($sideBarWidth);
 
@@ -679,7 +749,7 @@ body[layout="horizontal"] {
 }
 
 body[layout="mix"] {
-  $sideBarWidth: 210px;
+  $sideBarWidth: var(--pure-sidebar-width, 210px);
 
   @include merge-style($sideBarWidth);
 
@@ -725,5 +795,14 @@ body[layout="mix"] {
         }
       }
     }
+  }
+}
+
+/* 拖拽调节侧边栏宽度时关闭过渡，避免跟手延迟 */
+.app-wrapper.is-sidebar-resizing {
+  .sidebar-container,
+  .main-container,
+  .fixed-header {
+    transition: none !important;
   }
 }

@@ -14,7 +14,7 @@
   "HideTabs": true,
   "HideFooter": true,
   "Stretch": false,
-  "SidebarStatus": false,
+  "SidebarStatus": true,
   "EpThemeColor": "#409EFF",
   "ShowLogo": true,
   "ShowModel": "smart",

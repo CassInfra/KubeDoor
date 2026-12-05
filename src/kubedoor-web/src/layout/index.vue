@@ -39,6 +39,7 @@ import AIHeaderButton from "@/components/AI/AIHeaderButton.vue";
 import ChangePasswordDialog from "@/components/ChangePasswordDialog.vue";
 import WecomBindDialog from "@/components/WecomBindDialog.vue";
 import { getConfig } from "@/config";
+import { useSidebarWidth } from "./hooks/useSidebarWidth";
 
 const { t } = useI18n();
 const appWrapperRef = ref();
@@ -48,10 +49,16 @@ const isMobile = deviceDetection();
 const pureSetting = useSettingStoreHook();
 const ai = useAIStoreHook();
 const route = useRoute();
+const { width: sidebarWidth, isResizing } = useSidebarWidth();
 const AIChatDialog = defineAsyncComponent(
   () => import("@/components/AI/AIChatDialog.vue")
 );
 const { $storage } = useGlobal<GlobalPropertiesApi>();
+
+/** 侧边栏宽度通过 CSS 变量下发，展开宽度可在菜单边缘拖拽调节 */
+const appWrapperStyle = computed(() => ({
+  "--pure-sidebar-width": `${sidebarWidth.value}px`
+}));
 
 watch(
   () => route.query.ai_session,
@@ -190,7 +197,11 @@ const LayHeader = defineComponent({
 </script>
 
 <template>
-  <div ref="appWrapperRef" :class="['app-wrapper', set.classes]">
+  <div
+    ref="appWrapperRef"
+    :class="['app-wrapper', set.classes, { 'is-sidebar-resizing': isResizing }]"
+    :style="appWrapperStyle"
+  >
     <div
       v-show="
         set.device === 'mobile' &&

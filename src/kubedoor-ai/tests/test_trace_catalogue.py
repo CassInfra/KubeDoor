@@ -504,7 +504,8 @@ def decode(response):
 
 
 def test_http_and_mcp_serve_every_skill():
-    fake = SimpleNamespace(bootstrap=AsyncMock(return_value={"clusters": []}))
+    fake = SimpleNamespace(bootstrap=AsyncMock(return_value={"clusters": []}),
+                           gateway=SimpleNamespace(mcp_skill_allowed=AsyncMock(return_value=True)))
     app = create_app(fake, token="internal")
     expected = SKILL.read_text(encoding="utf-8")
     with TestClient(app) as client:

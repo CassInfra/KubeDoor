@@ -120,12 +120,15 @@ def test_env_condition_sql():
     ('GET', '/api/istio/groups', 'login'),
     ('GET', '/api/admin/permission-policy', 'admin'),
     ('PUT', '/api/admin/permission-policy', 'admin'),
+    ('GET', '/api/admin/mcp-permission-policy', 'admin'),
+    ('PUT', '/api/admin/mcp-permission-policy', 'admin'),
     ('GET', '/api/code-info', 'env_read'),  # 获取代码:对该集群可读即可
     ('PUT', '/api/admin/code-info', 'admin'),
     ('POST', '/api/admin/code-info/test', 'admin'),
     ('GET', '/api/ai/internal/code-info', 'internal'),  # AI 查代码 / 取下载地址,handler 再按集群校验
     ('GET', '/api/ai/internal/code-access', 'internal'),
     ('GET', '/api/ai/internal/permission-policy', 'internal'),
+    ('GET', '/api/ai/internal/mcp-permission-policy', 'internal'),
     ('POST', '/api/ai/internal/audit', 'internal'),  # AI 会话分享开关的审计,用户取自 X-User-Name
     ('GET', '/api/runtime-config', 'op'),  # 获取运行配置:要「查看运行配置」
     ('GET', '/api/admin/runtime-config', 'admin'),

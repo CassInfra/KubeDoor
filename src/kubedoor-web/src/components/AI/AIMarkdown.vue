@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { Download } from "@element-plus/icons-vue";
 import {
   HTML_CSP,
   SVG_CSP,
@@ -8,7 +9,7 @@ import {
   renderAIMarkdownBlocks,
   renderNetworkPathSvg,
   sanitizeSvg,
-  svgViewBoxHeight,
+  svgViewBoxSize,
   type AIBlock
 } from "@/utils/aiMarkdown";
 
@@ -19,7 +20,10 @@ function svgDocument(code: string): string {
   return (
     '<!doctype html><html><head><meta charset="utf-8">' +
     `<meta http-equiv="Content-Security-Policy" content="${SVG_CSP}">` +
-    `<style>${VISUAL_BASE_CSS}</style></head><body>${sanitizeSvg(code)}</body></html>`
+    `<style>${VISUAL_BASE_CSS}
+      html { overflow-x: hidden; }
+      body > svg { display: block; width: 100%; height: auto; }
+    </style></head><body>${sanitizeSvg(code)}</body></html>`
   );
 }
 
@@ -37,8 +41,10 @@ function visualDocument(spec: unknown): string | null {
 }
 
 function frameStyle(code: string): Record<string, string> {
-  const height = svgViewBoxHeight(code);
-  return height ? { aspectRatio: `680 / ${height}` } : { height: "320px" };
+  const size = svgViewBoxSize(code);
+  return size
+    ? { aspectRatio: `${size.width} / ${size.height}` }
+    : { height: "320px" };
 }
 
 function byteSize(value: string): number {
@@ -88,29 +94,6 @@ function downloadBlock(block: AIBlock, index: number): void {
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-
-async function copyBlock(block: AIBlock): Promise<void> {
-  const value =
-    block.kind === "visual"
-      ? JSON.stringify(block.spec, null, 2)
-      : block.kind === "markdown"
-        ? ""
-        : block.code;
-  try {
-    await navigator.clipboard.writeText(value);
-    return;
-  } catch {
-    // Clipboard API can be unavailable in an iframe or on a non-secure origin.
-  }
-  const area = document.createElement("textarea");
-  area.value = value;
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  document.execCommand("copy");
-  area.remove();
-}
 </script>
 
 <template>
@@ -130,24 +113,14 @@ async function copyBlock(block: AIBlock): Promise<void> {
         class="ai-visual"
       >
         <div class="ai-visual-bar">
-          <span class="ai-visual-kind">
-            {{
-              block.kind === "svg"
-                ? "SVG"
-                : block.kind === "html"
-                  ? "HTML"
-                  : "图表"
-            }}
-          </span>
           <button
             type="button"
             class="ai-visual-btn"
+            title="下载"
+            aria-label="下载"
             @click="downloadBlock(block, index)"
           >
-            下载
-          </button>
-          <button type="button" class="ai-visual-btn" @click="copyBlock(block)">
-            复制代码
+            <Download />
           </button>
         </div>
         <p v-if="tooLarge(block)" class="ai-visual-limit">
@@ -363,9 +336,11 @@ async function copyBlock(block: AIBlock): Promise<void> {
 
 .ai-visual {
   position: relative;
-  /* 设计系统的画布固定 680 宽：容器不限宽会把 SVG 拉到整条消息那么宽 */
-  max-width: 680px;
-  margin: 12px 0;
+
+  /* 680 是设计画布的最小宽度；空间更大时跟着变宽，超过 1080 后居中 */
+  width: min(100%, 1080px);
+  min-width: min(680px, 100%);
+  margin: 12px auto;
   overflow: hidden;
   background: #fff;
   border: 1px solid var(--el-border-color-lighter);
@@ -375,6 +350,9 @@ async function copyBlock(block: AIBlock): Promise<void> {
 .ai-visual-frame {
   display: block;
   width: 100%;
+
+  /* 聊天里由 .message-list 覆盖成输出窗口的 80%，其它页面按视口算 */
+  max-height: var(--ai-visual-max-height, 80vh);
   background: #fff;
   border: 0;
 }
@@ -391,27 +369,31 @@ async function copyBlock(block: AIBlock): Promise<void> {
   display: flex;
   gap: 4px;
   align-items: center;
-  padding: 2px 4px;
+  padding: 2px;
   background: rgb(255 255 255 / 86%);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
   box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
 }
 
-.ai-visual-kind {
-  padding: 0 4px;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-}
-
 .ai-visual-btn {
-  padding: 2px 7px;
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 14px;
   color: var(--el-text-color-regular);
   cursor: pointer;
   background: transparent;
   border: 0;
   border-radius: 4px;
+
+  svg {
+    width: 14px;
+    height: 14px;
+  }
 
   &:hover {
     color: var(--el-color-primary);
@@ -421,8 +403,8 @@ async function copyBlock(block: AIBlock): Promise<void> {
 
 .ai-visual-limit,
 .ai-visual-unsupported {
-  margin: 12px;
   padding: 10px 12px;
+  margin: 12px;
   font-size: 13px;
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color-light);

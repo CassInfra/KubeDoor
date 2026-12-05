@@ -354,6 +354,8 @@ class Gateway:
         self.code = code or CodeCache()
         # master「权限与审批」的配置（操作权限表 + 命令清单），5 秒缓存
         self.policy_cache = permissions.PolicyCache()
+        # master「MCP权限与审批」的配置（工具类别 + 技能），5 秒缓存；外部 MCP 调用只看这一份
+        self.mcp_policy_cache = permissions.PolicyCache()
         # tccli 不绑定集群，复用同一个本地 KubernetesExecutor（它只跑 diagnostic，不初始化 K8S 客户端）
         self.local_executor = None
 
@@ -494,18 +496,43 @@ class Gateway:
                 return await self.master(identity, "GET", "/api/ai/internal/permission-policy")
         return await self.policy_cache.get(fetch)
 
+    async def mcp_policy(self, identity):
+        """master「MCP权限与审批」的配置（5 秒缓存）；取不到返回 None，MCP 工具调用一律拒绝"""
+        async def fetch():
+            async with asyncio.timeout(POLICY_FETCH_TIMEOUT):
+                return await self.master(identity, "GET", "/api/ai/internal/mcp-permission-policy")
+        return await self.mcp_policy_cache.get(fetch)
+
+    async def mcp_skill_allowed(self, identity, skill_id):
+        """MCP Skill 是否可读：按全局角色查「MCP权限与审批」的技能表"""
+        problem = permissions.mcp_skill_problem(identity, skill_id, await self.mcp_policy(identity))
+        return problem is None
+
     async def authorize(self, ctx, operation, args):
-        """权限先于审批：没有权限直接 403、不建动作；有权限时返回涉及的 ops 和是否要批准（permissions.evaluate）"""
-        policy = await self.permission_policy(ctx.identity) if permissions.needs_policy(operation, args) else None
-        decision = permissions.evaluate(ctx.identity, ctx.run["scope"]["env"], operation, args, policy)
+        """权限先于审批：没有权限直接 403、不建动作；有权限时返回涉及的 ops 和是否要批准。
+        外部 MCP 建的运行(origin=mcp)只看「MCP权限与审批」，不看「人员和AI权限与审批」；
+        网页 / 企微 AI 用后者。mcp 参数只决定待批准时是抛异常还是中断，不决定查哪张表。"""
+        if ctx.run.get("origin") == "mcp":
+            policy = await self.mcp_policy(ctx.identity)
+            decision = permissions.mcp_evaluate(ctx.identity, ctx.run["scope"]["env"], operation, policy)
+            decision["read_only"] = self.read_only(operation, args)
+        else:
+            policy = await self.permission_policy(ctx.identity) if permissions.needs_policy(operation, args) else None
+            decision = permissions.evaluate(ctx.identity, ctx.run["scope"]["env"], operation, args, policy)
         if decision["denied"]:
             raise AIError(decision["message"], 403, "permission_denied")
         return decision
 
-    async def recheck(self, identity, env, action):
+    async def recheck(self, identity, env, action, origin="chat"):
         """批准和执行前按动作记下的 ops 用当前身份再查一次：审批期间被降权、权限表被改都会拦下"""
         if action["source"] == "mcp":
             return   # 用户自己接入的 MCP 和集群权限无关
+        if origin == "mcp":
+            # 外部 MCP：只按「MCP权限与审批」复核，不看「人员和AI权限与审批」
+            problem = permissions.mcp_check(identity, env, action["operation"], await self.mcp_policy(identity))
+            if problem:
+                raise AIError(problem, 403, "permission_denied")
+            return
         ops = action.get("ops")
         if ops is None:
             # 升级前建的动作没有记 ops：沿用原来的读写权限检查
@@ -808,7 +835,7 @@ class Gateway:
             if not action["read_only"] and action["source"] != "mcp" and "_cluster_capabilities" in ctx.run:
                 # 多集群待审批时，其他动作可能已变成未知状态。
                 await self.guard_unknown_write(ctx)
-            await self.recheck(ctx.identity, ctx.run["scope"]["env"], action)
+            await self.recheck(ctx.identity, ctx.run["scope"]["env"], action, origin=ctx.run.get("origin", "chat"))
         except AIError as exc:
             # 还没执行：记成已知失败，重放这个调用直接返回同样的结果
             result = {"success": False, "error": {"code": exc.code, "message": str(exc)}}

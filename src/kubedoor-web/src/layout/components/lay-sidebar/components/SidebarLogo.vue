@@ -2,15 +2,25 @@
 import { getTopMenu } from "@/router/utils";
 import { useNav } from "@/layout/hooks/useNav";
 
-defineProps({
-  collapse: Boolean
-});
+withDefaults(
+  defineProps<{
+    collapse?: boolean;
+    compact?: boolean;
+  }>(),
+  {
+    collapse: false,
+    compact: false
+  }
+);
 
 const { title, getLogo } = useNav();
 </script>
 
 <template>
-  <div class="sidebar-logo-container" :class="{ collapses: collapse }">
+  <div
+    class="sidebar-logo-container"
+    :class="{ collapses: collapse, compact: compact }"
+  >
     <transition name="sidebarLogoFade">
       <router-link
         v-if="collapse"
@@ -20,7 +30,7 @@ const { title, getLogo } = useNav();
         :to="getTopMenu()?.path ?? '/'"
       >
         <img :src="getLogo()" alt="logo" />
-        <span class="sidebar-title">{{ title }}</span>
+        <span v-if="!compact" class="sidebar-title">{{ title }}</span>
       </router-link>
       <router-link
         v-else
@@ -30,7 +40,7 @@ const { title, getLogo } = useNav();
         :to="getTopMenu()?.path ?? '/'"
       >
         <img :src="getLogo()" alt="logo" />
-        <span class="sidebar-title">{{ title }}</span>
+        <span v-if="!compact" class="sidebar-title">{{ title }}</span>
       </router-link>
     </transition>
   </div>
@@ -64,9 +74,15 @@ const { title, getLogo } = useNav();
       font-weight: 600;
       line-height: 32px;
       color: $subMenuActiveText;
-      text-overflow: ellipsis;
+      text-overflow: clip;
       white-space: nowrap;
     }
+  }
+
+  /* 窄菜单只保留 Logo，避免标题被裁切 */
+  &.compact .sidebar-logo-link {
+    justify-content: center;
+    padding-left: 0;
   }
 }
 </style>

@@ -2188,11 +2188,20 @@ watch(
 }
 
 .message-list {
+  /* 图示最高占输出窗口的 80%，超过这个高度才在图示内部滚动 */
+  --ai-visual-max-height: 80vh;
+
   flex: 1;
   min-height: 0;
   padding: 20px 18px;
   overflow-y: auto;
   overscroll-behavior: contain;
+
+  @supports (height: 1cqh) {
+    --ai-visual-max-height: 80cqh;
+
+    container-type: size;
+  }
 }
 
 .conversation-empty {

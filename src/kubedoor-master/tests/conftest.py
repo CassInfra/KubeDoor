@@ -29,6 +29,18 @@ def default_permission_policy():
     permissions.invalidate_cache()
 
 
+@pytest.fixture(autouse=True)
+def default_mcp_permission_policy():
+    """MCP 权限与审批配置也是进程内缓存:每个用例都从默认值开始(放进缓存,不查库)。"""
+    from auth import mcp_permissions
+
+    mcp_permissions._cache.update(
+        policy={**mcp_permissions.default_policy(), 'updated_by': 'test', 'updated_at': None},
+        expires=time.monotonic() + 3600)
+    yield
+    mcp_permissions.invalidate_cache()
+
+
 @pytest.fixture
 def set_policy():
     """改缓存里的权限表:set_policy({'pod.delete': {'rw': False}}, commands={'view': [...]})。返回生效的配置。"""

@@ -25,7 +25,7 @@ from aiohttp import web
 
 import db
 
-from auth import audit, permissions
+from auth import audit, mcp_permissions, permissions
 from auth.context import client_ip
 from func_manager.deployment_control import deployment_control as control_status, valid_target
 from general_settings.probe import basic_auth_header
@@ -300,6 +300,13 @@ def register_routes(app, clients, utils):
         return web.json_response({"version": permissions.version_of(policy), "ops": policy["ops"],
                                   "commands": policy["commands"]})
 
+    async def mcp_permission_policy(request):
+        # MCP 权限与审批配置(和用户无关);AI 服务缓存 5 秒,取不到时 MCP 工具调用一律拒绝
+        authorize(request)
+        policy = await mcp_permissions.load_policy()
+        return web.json_response({"version": mcp_permissions.version_of(policy),
+                                  "tools": policy["tools"], "skills": policy["skills"]})
+
     async def cancel(request):
         principal = authorize(request)
         env = request.query.get("env", "")
@@ -374,6 +381,7 @@ def register_routes(app, clients, utils):
     app.router.add_get("/api/ai/internal/user-names", user_names)
     app.router.add_post("/api/ai/internal/audit", audit_event)
     app.router.add_get("/api/ai/internal/permission-policy", permission_policy)
+    app.router.add_get("/api/ai/internal/mcp-permission-policy", mcp_permission_policy)
     app.router.add_post("/api/ai/internal/agent-execute", execute)
     app.router.add_post("/api/ai/internal/agent-cancel", cancel)
     app.router.add_post("/api/ai/internal/metrics", metrics)

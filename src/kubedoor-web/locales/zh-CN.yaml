@@ -17,6 +17,7 @@ buttons:
   pureContentExitFullScreen: 内容区退出全屏
   pureClickCollapse: 点击折叠
   pureClickExpand: 点击展开
+  pureResizeSidebar: 拖动调整菜单宽度，双击恢复默认
   pureCancel: 取消
   pureConfirm: 确认
   pureSave: 保存

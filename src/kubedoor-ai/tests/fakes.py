@@ -4,7 +4,6 @@ import json
 import socket
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -95,6 +94,20 @@ def default_policy():
     ops = {key: {"read": key in READ_ALLOWED_OPS, "rw": key not in ADMIN_ONLY_OPS, "admin": True,
                  "approval": key in APPROVAL_OPS} for key in OP_NAMES}
     return {"version": 1, "ops": ops, "commands": {"view": commands["view"], "danger": commands["danger"]}}
+
+
+def default_mcp_policy():
+    """和 master 出厂配置一致的「MCP权限与审批」（/api/ai/internal/mcp-permission-policy 的返回）：
+    查询只读及以上都能用、不审批；变更/通用/定时读写及以上、要审批；技能所有角色都能读。"""
+    tools = {key: {"read": True, "rw": True, "admin": True, "approval": False}
+             for key in ("resources", "logs_events", "metrics_alerts", "code_config", "trace_logs", "cluster")}
+    tools.update({key: {"read": False, "rw": True, "admin": True, "approval": True}
+                  for key in ("workload", "pod", "jvm", "resource", "node", "k8s_api", "diagnostic",
+                              "script", "data", "schedule")})
+    skills = {key: {"read": True, "rw": True, "admin": True}
+              for key in ("kubedoor-k8s", "kubedoor-code", "kubedoor-config", "kubedoor-trace",
+                          "kubedoor-logs", "tencentcloud-database")}
+    return {"version": 1, "tools": tools, "skills": skills}
 
 
 class FakeStore:

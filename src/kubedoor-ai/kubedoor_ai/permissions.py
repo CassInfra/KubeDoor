@@ -1,4 +1,5 @@
-"""权限与审批：按 master「权限与审批」页面的操作权限表判定 AI 工具调用（网页 AI、企微 AI、外部 MCP 一致）。
+"""权限与审批：按 master「人员和AI权限与审批」页面的操作权限表判定 AI 工具调用（网页 AI、企微 AI 用这张表；
+外部 MCP 用 mcp_evaluate 和 master 的「MCP权限与审批」，两张表互不影响）。
 
 - 先算出调用涉及的操作类型（ops）：目录工具查 TOOL_OPS，通用工具（api/kubectl/istioctl/diagnostic/pod_exec）
   由 kubedoor-tools 按命令清单分类、识别 CoreDNS / Istio 目标；数据查询（mysql/redis/elasticsearch）同样由 kubedoor-tools
@@ -245,3 +246,127 @@ def evaluate(identity, env: str, operation: str, args: dict, policy: dict | None
         result["approval_fixed"] = any(op in FIXED_APPROVAL for op in ops)
         result["approval"] = result["approval_fixed"] or any(rules[op]["approval"] and op not in NO_APPROVAL for op in ops)
     return result
+
+
+# ---------------------------------------------------------------------------
+# MCP 权限与审批（与上面的 AI 策略相互独立）
+# ---------------------------------------------------------------------------
+# 操作 → MCP 工具类别（小类）；大类和小类定义在 master auth/mcp_permissions.py，
+# 两边必须一致（tests/test_permissions.py 会检查工具目录里的每个操作都有归类）
+_MCP_GROUPS = {
+    "resources": (
+        "resource_inventory", "resource_history", "deployment_metrics", "namespaces", "pods", "nodes",
+        "services", "configmaps", "ingresses", "statefulsets", "daemonsets", "jvm_configs", "pod_list",
+        "node_list", "resource_content", "statefulset_pods", "daemonset_pods", "image_tags",
+        "node_resource_rank", "cci_schedule_profile", "stored_namespaces", "stored_deployments",
+        "resource_max_day", "deployment_control",
+    ),
+    "logs_events": ("logs", "previous_logs", "events", "event_history"),
+    "metrics_alerts": ("metrics", "alert_total", "alert_detail", "alert_detail_total"),
+    "code_config": ("code_info", "code_fetch", "code_search", "code_read", "code_symbols", "runtime_config"),
+    "trace_logs": ("trace_services", "trace_operations", "trace_search", "trace_stats", "trace_get",
+                   "trace_spans", "trace_fields", "log_sources", "log_search", "log_stats", "log_patterns",
+                   "log_context", "log_correlate", "log_query"),
+    "cluster": ("cluster_architecture", "service_endpoints", "service_first_port", "net_resolve",
+                "net_tcp", "ingress_rules", "istio_routes", "load_balance_isolated",
+                "load_balance_node_cpu", "load_balance_check_pods"),
+    "workload": ("restart_deployment", "scale_deployment", "update_deployment_image",
+                 "restart_statefulset", "scale_statefulset", "restart_daemonset"),
+    "pod": ("delete_pod", "delete_pods", "isolate_pod"),
+    "jvm": ("jvm_mem", "jvm_dump", "jvm_jstack", "jvm_jfr"),
+    "resource": ("resource_apply", "resource_delete", "resource_config_update", "resource_pod_count",
+                 "resource_control_add", "update_deployment_resources", "update_deployment_jvm"),
+    "node": ("cordon_nodes", "uncordon_nodes", "load_balance_analyze", "load_balance_execute",
+             "load_balance_cleanup"),
+    "k8s_api": ("api", "kubectl", "istioctl"),
+    "diagnostic": ("diagnostic", "pod_exec"),
+    "script": ("script",),
+    "data": ("mysql", "redis", "elasticsearch"),
+    "schedule": ("schedule_deployment_restart", "cron_deployment_restart",
+                 "schedule_deployment_scale", "cron_deployment_scale"),
+}
+MCP_OPERATION_GROUP = {op: group for group, ops in _MCP_GROUPS.items() for op in ops}
+MCP_GROUP_NAMES = {
+    "resources": "资源与工作负载", "logs_events": "日志与事件", "metrics_alerts": "指标与告警",
+    "code_config": "源码与运行配置", "trace_logs": "链路追踪与历史日志", "cluster": "集群架构与网络",
+    "workload": "工作负载", "pod": "Pod", "jvm": "JVM 诊断", "resource": "资源 YAML 与管控",
+    "node": "节点与均衡", "k8s_api": "K8S API / kubectl / istioctl", "diagnostic": "诊断与 Pod 内命令",
+    "script": "脚本", "data": "数据库 / Redis / ES", "schedule": "定时 / 周期任务",
+}
+MCP_SKILLS = ("kubedoor-k8s", "kubedoor-code", "kubedoor-config", "kubedoor-trace",
+              "kubedoor-logs", "tencentcloud-database")
+
+
+def mcp_normalize_policy(raw) -> dict | None:
+    """校验 master 返回的 MCP 策略；格式不对返回 None（按获取失败处理）"""
+    if not isinstance(raw, dict) or not isinstance(raw.get("tools"), dict) or not isinstance(raw.get("skills"), dict):
+        return None
+    tools = {}
+    for key, rule in raw["tools"].items():
+        if not isinstance(key, str) or not isinstance(rule, dict):
+            return None
+        item = {perm: rule.get(perm) is True for perm in PERMISSIONS}
+        item["approval"] = rule.get("approval") is True
+        tools[key] = item
+    skills = {}
+    for key, rule in raw["skills"].items():
+        if not isinstance(key, str) or not isinstance(rule, dict):
+            return None
+        skills[key] = {perm: rule.get(perm) is True for perm in PERMISSIONS}
+    version = raw.get("version")
+    return {"version": "" if version is None else str(version), "tools": tools, "skills": skills}
+
+
+def mcp_global_level(identity) -> str:
+    """技能不绑定集群：按账号的全局角色查表（集群管理员按管理员列）"""
+    perm = identity.permission
+    if perm in ("admin", "cluster_admin"):
+        return "admin"
+    return perm if perm in PERMISSIONS else "none"
+
+
+def mcp_check(identity, env: str, operation: str, policy: dict | None) -> str | None:
+    """MCP 工具权限：先看该集群的有效权限，再看「MCP权限与审批」里对应类别的勾选；不允许返回说明"""
+    perm = identity.permission_for(env)
+    if perm not in PERMISSIONS:
+        return f"当前账号没有集群 {env} 的访问权限"
+    group = MCP_OPERATION_GROUP.get(operation)
+    if group is None:
+        return f"操作「{operation}」不在 MCP 权限表里，不能执行；请确认 KubeDoor 各组件已升级到同一版本"
+    if policy is None:
+        return "暂时无法从 KubeDoor 获取「MCP权限与审批」配置，不能执行 MCP 工具调用，请稍后重试"
+    rule = policy["tools"].get(group)
+    name = MCP_GROUP_NAMES.get(group, group)
+    if rule is None:
+        return f"操作「{operation}」不在「MCP权限与审批」的权限表里，不能执行"
+    if not rule.get(perm):
+        if not any(rule.get(level) for level in PERMISSIONS):
+            return f"「{name}」已被管理员在「MCP权限与审批」里关闭，任何账号都不能执行"
+        return f"当前账号在集群 {env} 是「{PERMISSION_LABELS[perm]}」权限，不能执行「{name}」"
+    return None
+
+
+def mcp_evaluate(identity, env: str, operation: str, policy: dict | None) -> dict:
+    """MCP 工具调用的判定：没有权限直接拒绝；有权限时审批只看「MCP权限与审批」的审批列"""
+    message = mcp_check(identity, env, operation, policy)
+    group = MCP_OPERATION_GROUP.get(operation)
+    approval = bool(policy and group and policy["tools"].get(group, {}).get("approval"))
+    return {"ops": [], "read_only": False, "approval": approval, "approval_fixed": False,
+            "denied": message is not None, "message": message}
+
+
+def mcp_skill_problem(identity, skill_id: str, policy: dict | None) -> str | None:
+    """MCP Skill 是否可读：按全局角色查「MCP权限与审批」的技能表；不允许返回说明"""
+    level = mcp_global_level(identity)
+    if level == "none":
+        return "当前账号没有全局角色，不能读取 MCP Skill"
+    if policy is None:
+        return "暂时无法从 KubeDoor 获取「MCP权限与审批」配置，不能读取 MCP Skill"
+    rule = policy["skills"].get(skill_id)
+    if rule is None:
+        return f"Skill「{skill_id}」不在「MCP权限与审批」的技能表里"
+    if not rule.get(level):
+        if not any(rule.get(item) for item in PERMISSIONS):
+            return f"Skill「{skill_id}」已被管理员在「MCP权限与审批」里关闭"
+        return f"当前账号的全局角色是「{PERMISSION_LABELS[level]}」，不能读取 Skill「{skill_id}」"
+    return None

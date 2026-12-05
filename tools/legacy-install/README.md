@@ -222,7 +222,7 @@ ENABLE_NODE_EXPORTER="false"
 
 `ENABLE_MCP` 只控制 Web 是否对外开放 `/mcp`、`/sse`、`/messages` 代理;设为 `false` 时网页里的 AI 助手不受影响。
 
-外部 MCP 客户端连 `http://<节点IP>:<Web的NodePort>/mcp`(Streamable HTTP,`/sse` 仍兼容),请求头带 Web 账号的 Basic 认证(`Authorization: Basic base64(账号:口令)`,本地账号和 LDAP 账号都可以),工具按该账号的集群权限和「权限与审批」执行(规则和网页 AI 一样),详见 [AI 助手说明](../../docs/ai-assistant.md)。
+外部 MCP 客户端连 `http://<节点IP>:<Web的NodePort>/mcp`(Streamable HTTP,`/sse` 仍兼容),请求头带 Web 账号的 Basic 认证(`Authorization: Basic base64(账号:口令)`,本地账号和 LDAP 账号都可以),工具按该账号的集群权限和「MCP权限与审批」执行(和网页 AI 的「人员和AI权限与审批」相互独立),详见 [AI 助手说明](../../docs/ai-assistant.md)。
 
 `src/kubedoor-tools` 是共享 Python 库,不是独立服务。构建 `kubedoor-agent` 和 `kubedoor-ai` 镜像时会把它安装进镜像,并通过 `src/kubedoor-tools/install-ai-tools.sh` 安装 kubectl、istioctl 和 yq;jq、curl、dig、openssl、rg 等诊断工具由镜像的系统包管理器安装。
 
@@ -259,7 +259,7 @@ ENABLE_MCP="false"
   | 只读(默认) | 所有集群只读,不能修改 K8S 和数据库,AI 助手也只能查询 |
   | 无 | 默认看不到任何集群,只能访问单独授权的集群;新接入的集群也不会自动可见 |
 - **集群授权**:给某个用户指定某个集群「管理员 / 读写 / 只读 / 无」,**优先于全局角色**。例如全局只读 + A 集群读写 = A 集群读写、其它集群只读;设成「无」的集群在所有页面、下拉框、告警和 AI 助手里都看不到。
-- **权限与审批**:每一级集群权限具体能做哪些操作,在「系统管理 → 权限与审批」里按操作类型配置(重启、扩缩容、删除 Pod、编辑 YAML、网页终端、CoreDNS 修改、Istio 修改、AI 在 Pod 内执行命令等),同一页面配置 AI 做这类操作前要不要提问人批准,以及 AI 在 Pod 内执行命令用的查看命令、高危命令清单。只有系统管理员能改,配置和具体集群无关,保存立即生效并记入操作审计。默认值和以往一样(读写及以上能做、只读不能做),只有 CoreDNS 修改、Istio 修改默认只有管理员能做;「管理员」列也可以取消,取消后谁都不能做(相当于全站关闭)。网页、AI 助手、企微机器人和外部 MCP 共用这张表。
+- **权限与审批**:每一级集群权限具体能做哪些操作,在「系统管理 → 权限与审批」里按操作类型配置(重启、扩缩容、删除 Pod、编辑 YAML、网页终端、CoreDNS 修改、Istio 修改、AI 在 Pod 内执行命令等),同一页面配置 AI 做这类操作前要不要提问人批准,以及 AI 在 Pod 内执行命令用的查看命令、高危命令清单。只有系统管理员能改,配置和具体集群无关,保存立即生效并记入操作审计。默认值和以往一样(读写及以上能做、只读不能做),只有 CoreDNS 修改、Istio 修改默认只有管理员能做;「管理员」列也可以取消,取消后谁都不能做(相当于全站关闭)。网页、AI 助手、企微机器人共用这张表;外部 MCP 另见「MCP权限与审批」。
 - **内置账号**:`kubedoor` 是内置超级管理员(系统管理员),只有它自己登录后能改口令,不能被删除、禁用、改权限或重置口令;`Up4biLko1dNh` 是内置 Agent 账号,只能用于 agent 连接 master,系统管理员可以重置它的口令(要同步改各集群 agent 的 `MASTER_WS`)。
 - 首次安装想直接用自己的口令,在 `kubedoor.conf` 里填 `KUBEDOOR_INIT_ADMIN_PASSWORD` / `KUBEDOOR_INIT_AGENT_PASSWORD`(只在首次建账号时生效)。
 - 改镜像有个例外：没有「更新镜像」权限的只读用户，可按「系统管理 → 镜像管理 → 镜像更新规则」设置的集群、时段和账号在网页上更新镜像（AI 不走该例外规则）。仓库查询凭据也在「镜像管理」中配置，保存到数据库并立即生效，见[镜像更新配置说明](../../help/K8S微服务镜像更新配置说明.md)。

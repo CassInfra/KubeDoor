@@ -298,13 +298,13 @@ def test_postgres_interrupt_exact_approval_and_mcp_transports(harness):
         for transport in (StreamableHttpTransport(h.url + "/mcp", headers=h.headers), SSETransport(h.url + "/sse", headers=h.headers)):
             async with Client(transport) as client:
                 tools = await client.list_tools()
-                assert len(tools) == 17
-                result = await client.call_tool("get_k8s_list", {})
+                assert len(tools) == 1
+                result = await client.call_tool("kubedoor_tool", {"operation": "clusters", "arguments": {}})
                 assert not result.is_error
                 resources = await client.list_resources()
                 assert any(str(r.uri) == "skills://kubedoor-k8s" for r in resources)
         async with Client(StreamableHttpTransport(h.url + "/mcp", headers=h.headers)) as client:
-            pending_result = await client.call_tool("scale_deployment", {"namespace": "team", "deployment": "mcp-app", "replicas": 2, "k8s": "cluster-a"})
+            pending_result = await client.call_tool("kubedoor_tool", {"operation": "scale_deployment", "arguments": {"namespace": "team", "deployment": "mcp-app", "replicas": 2}, "k8s": "cluster-a"})
             value = pending_result.data
             assert value["pending"] and "/#/monit/overview?ai_session=" in value["browserlink"]
             reject = await h.http.post(f"/api/ai/runs/{value['run_id']}/decisions", json={"action_id": value["action_id"], "decision": "reject"})

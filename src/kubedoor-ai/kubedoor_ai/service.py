@@ -1163,7 +1163,7 @@ class Service:
         if decision == "approve":
             if run["scope"].get("envs"):
                 identity.require_admin()
-            await self.gateway.recheck(identity, env, action)
+            await self.gateway.recheck(identity, env, action, origin=run["origin"])
         if action["state"] != "pending":
             return {"run_id": rid, "status": run["status"], "action_status": action["state"]}
         if run["status"] != "waiting_approval" or run["cancel_requested"]:

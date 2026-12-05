@@ -17,6 +17,7 @@ buttons:
   pureContentExitFullScreen: Content ExitFullScreen
   pureClickCollapse: Collapse
   pureClickExpand: Expand
+  pureResizeSidebar: Drag to resize the sidebar, double-click to reset
   pureCancel: Cancel
   pureConfirm: Confirm
   pureSave: Save

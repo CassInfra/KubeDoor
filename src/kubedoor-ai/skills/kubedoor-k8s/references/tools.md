@@ -1,6 +1,6 @@
 # 工具选择与调用参考
 
-主 Agent、子 Agent、HTTP 调用方和外部 MCP 客户端统一使用 `kubedoor_tool(operation, arguments, source="auto")`。本轮系统会注入实际 `tool_catalog()`，外部调用方可通过 `GET /api/ai/tools` 查询；操作名、必填字段和参数类型以当前目录为准，不猜测 URL 或接口 body。
+主 Agent、子 Agent、HTTP 调用方和外部 MCP 客户端统一使用 `kubedoor_tool(operation, arguments, k8s, source="auto", namespace=None)`。本轮系统会注入实际 `tool_catalog()`；外部 MCP 客户端读 `kubedoor://tools` 资源（`operation=clusters` 列出可访问的集群，不需要 `k8s`）。操作名、必填字段和参数类型以当前目录为准，不猜测 URL 或接口 body。
 
 先匹配用户需求，再选择来源：
 

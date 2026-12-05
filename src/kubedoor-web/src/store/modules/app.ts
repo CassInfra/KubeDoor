@@ -64,6 +64,11 @@ export const useAppStore = defineStore({
         this.sidebar.opened = !this.sidebar.opened;
         this.sidebar.isClickCollapse = !this.sidebar.opened;
         layout.sidebarStatus = this.sidebar.opened;
+        // 记录用户主动折叠/展开的选择，避免升级时的默认展开迁移覆盖它
+        storageLocal().setItem(
+          `${responsiveStorageNameSpace()}sidebar-user-collapsed`,
+          !this.sidebar.opened
+        );
       }
       storageLocal().setItem(`${responsiveStorageNameSpace()}layout`, layout);
     },
