@@ -207,3 +207,27 @@ def test_synced_requires_both_kinds(cache_env):
     assert cache.synced is False and recorder.synced == []
     cache._set_synced("deployments", True)
     assert cache.synced is True and recorder.synced == [True]
+
+
+def test_pods_per_node_counts_active_scheduled_pods(cache_env):
+    """节点管理的 Pod 数:和原来按节点 list 的 field selector 一样,不算 Failed / Succeeded,也不算还没调度的"""
+    cache, _, _, _ = cache_env
+
+    def pod(name, node, phase="Running"):
+        obj = make_pod(name=name, phase=phase)
+        if node:
+            obj["spec"]["nodeName"] = node
+        else:
+            obj["spec"].pop("nodeName")
+        return obj
+
+    for obj in (
+        pod("web-7d9f8c6b5-aaaaa", "node-1"),
+        pod("web-7d9f8c6b5-bbbbb", "node-1", phase="Pending"),
+        pod("web-7d9f8c6b5-ccccc", "node-1", phase="Succeeded"),
+        pod("web-7d9f8c6b5-ddddd", "node-2", phase="Failed"),
+        pod("web-7d9f8c6b5-eeeee", "node-2", phase="Unknown"),
+        pod("web-7d9f8c6b5-fffff", None, phase="Pending"),
+    ):
+        cache._apply("pods", "ADDED", obj)
+    assert cache.pods_per_node() == {"node-1": 2, "node-2": 1}

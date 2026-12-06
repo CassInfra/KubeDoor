@@ -6,6 +6,38 @@ from kubernetes_asyncio.client.exceptions import ApiException
 from kubernetes_asyncio.client import AppsV1Api
 from loguru import logger
 
+from kubedoor_tools.workload import parse_cpu_millicores, parse_memory_mib
+
+
+def _sum_container_resources(containers):
+    """各容器 requests / limits 之和:CPU 毫核,内存 MiB(单位和原来一样)
+
+    数量的写法和 K8S 一样多("500m"、"0.5"、"100u"、"1Gi"、"512M"、"1G"、"1e9"、字节数……),
+    解析和 agent webhook、AI 网关共用 kubedoor_tools.workload:以前只认 m / Ki / Mi / Gi 和纯数字,
+    "1G"、"512M" 这类写法直接抛异常,整页返回 500。除不尽时向上取整;解析不了的值不计入
+    """
+    totals = {"cpu_requests": 0, "cpu_limits": 0, "memory_requests": 0, "memory_limits": 0}
+    for container in containers or []:
+        resources = container.resources
+        if not resources:
+            continue
+        for kind, values in (("requests", resources.requests), ("limits", resources.limits)):
+            values = values or {}
+            totals[f"cpu_{kind}"] += parse_cpu_millicores(values.get("cpu")) or 0
+            totals[f"memory_{kind}"] += parse_memory_mib(values.get("memory")) or 0
+    return totals
+
+
+def _resource_fields(containers):
+    """列表行里的 cpu_requests / cpu_limits / memory_requests / memory_limits(如 "500m"、"1024Mi")"""
+    totals = _sum_container_resources(containers)
+    return {
+        "cpu_requests": f"{totals['cpu_requests']}m",
+        "cpu_limits": f"{totals['cpu_limits']}m",
+        "memory_requests": f"{totals['memory_requests']}Mi",
+        "memory_limits": f"{totals['memory_limits']}Mi",
+    }
+
 
 async def get_statefulset_list(apps_v1, request):
     """
@@ -35,51 +67,6 @@ async def get_statefulset_list(apps_v1, request):
             desired_replicas = sts.spec.replicas or 0
             ready_replicas = sts.status.ready_replicas or 0
 
-            # 计算资源请求和限制
-            cpu_requests, memory_requests = 0, 0
-            cpu_limits, memory_limits = 0, 0
-
-            if sts.spec.template.spec.containers:
-                for container in sts.spec.template.spec.containers:
-                    # CPU资源
-                    if container.resources:
-                        if container.resources.requests and 'cpu' in container.resources.requests:
-                            cpu_req = container.resources.requests['cpu']
-                            if cpu_req.endswith('m'):
-                                cpu_requests += int(cpu_req[:-1])
-                            else:
-                                cpu_requests += int(float(cpu_req) * 1000)
-
-                        if container.resources.limits and 'cpu' in container.resources.limits:
-                            cpu_lim = container.resources.limits['cpu']
-                            if cpu_lim.endswith('m'):
-                                cpu_limits += int(cpu_lim[:-1])
-                            else:
-                                cpu_limits += int(float(cpu_lim) * 1000)
-
-                        # Memory资源
-                        if container.resources.requests and 'memory' in container.resources.requests:
-                            mem_req = container.resources.requests['memory']
-                            if mem_req.endswith('Mi'):
-                                memory_requests += int(mem_req[:-2])
-                            elif mem_req.endswith('Gi'):
-                                memory_requests += int(float(mem_req[:-2]) * 1024)
-                            elif mem_req.endswith('Ki'):
-                                memory_requests += int(float(mem_req[:-2]) / 1024)
-                            else:
-                                memory_requests += int(int(mem_req) / 1024 / 1024)
-
-                        if container.resources.limits and 'memory' in container.resources.limits:
-                            mem_lim = container.resources.limits['memory']
-                            if mem_lim.endswith('Mi'):
-                                memory_limits += int(mem_lim[:-2])
-                            elif mem_lim.endswith('Gi'):
-                                memory_limits += int(float(mem_lim[:-2]) * 1024)
-                            elif mem_lim.endswith('Ki'):
-                                memory_limits += int(float(mem_lim[:-2]) / 1024)
-                            else:
-                                memory_limits += int(int(mem_lim) / 1024 / 1024)
-
             result.append(
                 {
                     "env": env,
@@ -87,10 +74,8 @@ async def get_statefulset_list(apps_v1, request):
                     "name": sts.metadata.name,
                     "desired_pods": desired_replicas,
                     "ready_pods": ready_replicas,
-                    "cpu_requests": f"{cpu_requests}m" if cpu_requests > 0 else "0m",
-                    "cpu_limits": f"{cpu_limits}m" if cpu_limits > 0 else "0m",
-                    "memory_requests": f"{memory_requests}Mi" if memory_requests > 0 else "0Mi",
-                    "memory_limits": f"{memory_limits}Mi" if memory_limits > 0 else "0Mi",
+                    # 资源请求和限制(所有容器之和)
+                    **_resource_fields(sts.spec.template.spec.containers),
                     "creation_timestamp": (
                         sts.metadata.creation_timestamp.isoformat() if sts.metadata.creation_timestamp else None
                     ),
@@ -136,51 +121,6 @@ async def get_daemonset_list(apps_v1, request):
             current_number_scheduled = ds.status.current_number_scheduled or 0
             number_ready = ds.status.number_ready or 0
 
-            # 计算资源请求和限制
-            cpu_requests, memory_requests = 0, 0
-            cpu_limits, memory_limits = 0, 0
-
-            if ds.spec.template.spec.containers:
-                for container in ds.spec.template.spec.containers:
-                    # CPU资源
-                    if container.resources:
-                        if container.resources.requests and 'cpu' in container.resources.requests:
-                            cpu_req = container.resources.requests['cpu']
-                            if cpu_req.endswith('m'):
-                                cpu_requests += int(cpu_req[:-1])
-                            else:
-                                cpu_requests += int(float(cpu_req) * 1000)
-
-                        if container.resources.limits and 'cpu' in container.resources.limits:
-                            cpu_lim = container.resources.limits['cpu']
-                            if cpu_lim.endswith('m'):
-                                cpu_limits += int(cpu_lim[:-1])
-                            else:
-                                cpu_limits += int(float(cpu_lim) * 1000)
-
-                        # Memory资源
-                        if container.resources.requests and 'memory' in container.resources.requests:
-                            mem_req = container.resources.requests['memory']
-                            if mem_req.endswith('Mi'):
-                                memory_requests += int(mem_req[:-2])
-                            elif mem_req.endswith('Gi'):
-                                memory_requests += int(float(mem_req[:-2]) * 1024)
-                            elif mem_req.endswith('Ki'):
-                                memory_requests += int(float(mem_req[:-2]) / 1024)
-                            else:
-                                memory_requests += int(int(mem_req) / 1024 / 1024)
-
-                        if container.resources.limits and 'memory' in container.resources.limits:
-                            mem_lim = container.resources.limits['memory']
-                            if mem_lim.endswith('Mi'):
-                                memory_limits += int(mem_lim[:-2])
-                            elif mem_lim.endswith('Gi'):
-                                memory_limits += int(float(mem_lim[:-2]) * 1024)
-                            elif mem_lim.endswith('Ki'):
-                                memory_limits += int(float(mem_lim[:-2]) / 1024)
-                            else:
-                                memory_limits += int(int(mem_lim) / 1024 / 1024)
-
             result.append(
                 {
                     "env": env,
@@ -189,10 +129,8 @@ async def get_daemonset_list(apps_v1, request):
                     "desired_pods": desired_number_scheduled,
                     "current_pods": current_number_scheduled,
                     "ready_pods": number_ready,
-                    "cpu_requests": f"{cpu_requests}m" if cpu_requests > 0 else "0m",
-                    "cpu_limits": f"{cpu_limits}m" if cpu_limits > 0 else "0m",
-                    "memory_requests": f"{memory_requests}Mi" if memory_requests > 0 else "0Mi",
-                    "memory_limits": f"{memory_limits}Mi" if memory_limits > 0 else "0Mi",
+                    # 资源请求和限制(所有容器之和)
+                    **_resource_fields(ds.spec.template.spec.containers),
                     "creation_timestamp": (
                         ds.metadata.creation_timestamp.isoformat() if ds.metadata.creation_timestamp else None
                     ),

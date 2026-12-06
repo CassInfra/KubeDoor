@@ -8,6 +8,7 @@ K8S客户端管理器模块
 import asyncio
 import json
 import re
+from datetime import datetime
 
 import aiohttp
 from kubernetes_asyncio import client, config
@@ -25,12 +26,16 @@ LIST_PAGE_SIZE = 500
 DEFAULT_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=60)
 
 
-async def list_all_raw(list_fn, **kwargs):
+async def list_all_raw(list_fn, transform=None, **kwargs):
     """分页 list,返回原始 JSON 的 items(dict 列表),不反序列化成模型对象
 
     模型对象一个 Pod 约 1.7ms,原始 JSON 快 10 倍左右;json.loads 放线程里做,
     分页让每次解析持有 GIL 的时间短(json.loads 是 C 实现,解析期间不会让出 GIL)。
     非 2xx 抛 ApiException,status / reason / body 和直接调 API 方法时一致。
+
+    transform:可选,对每个 item 调用(和 json.loads 在同一个线程里),返回值代替原始 item 放进结果。
+    只要几个字段时用它(例如 ConfigMap 只要 key 名、数 Pod 只要 nodeName),整页原始 JSON 解析完就丢掉,
+    不会把全集群的大对象都留在内存里。必须是纯函数,不能碰事件循环里的状态。
     """
     items = []
     cont = None
@@ -47,11 +52,33 @@ async def list_all_raw(list_fn, **kwargs):
             exc = ApiException(http_resp=rest.RESTResponse(resp, body))
             exc.body = body.decode("utf-8", "replace")
             raise exc
-        page = await asyncio.to_thread(json.loads, body)
-        items.extend(page.get("items") or [])
-        cont = (page.get("metadata") or {}).get("continue")
+        page_items, cont = await asyncio.to_thread(_parse_list_page, body, transform)
+        items.extend(page_items)
         if not cont:
             return items
+
+
+def _parse_list_page(body, transform):
+    """一页 list 响应 → (items, continue)。在线程里执行"""
+    page = json.loads(body)
+    items = page.get("items") or []
+    if transform is not None:
+        items = [transform(item) for item in items]
+    return items, (page.get("metadata") or {}).get("continue")
+
+
+def isoformat_k8s_time(value):
+    """原始 JSON 里的 RFC3339 时间 → datetime.isoformat()(如 2026-10-05T12:00:00+00:00)
+
+    和模型对象的 creation_timestamp.isoformat() 输出一致,改用原始 JSON 的接口用它保持返回格式不变。
+    空值返回 None,解析不了原样返回。
+    """
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+    except (TypeError, ValueError, AttributeError):
+        return value
 
 
 class OffloadApiClient(client.ApiClient):

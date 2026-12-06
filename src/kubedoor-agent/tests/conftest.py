@@ -141,10 +141,20 @@ def pod_manager_module(monkeypatch, client_manager_module):
 
 
 @pytest.fixture
-def node_manager_module(monkeypatch, client_manager_module):
+def node_manager_module(monkeypatch, client_manager_module, utils_module):
+    """res_manager/node_manager.py,用真实的 utils(数值换算要和线上一致)"""
     monkeypatch.setitem(sys.modules, "k8s_client_manager", client_manager_module)
-    fake_utils = ModuleType("utils")
-    for name in ("parse_cpu", "parse_memory", "parse_storage_to_gib", "bytes_to_gib", "parse_pods"):
-        setattr(fake_utils, name, Mock(return_value=0))
-    monkeypatch.setitem(sys.modules, "utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "utils", utils_module)
     return load_module("agent_test_node_manager", AGENT_ROOT / "res_manager" / "node_manager.py")
+
+
+@pytest.fixture
+def configmap_module(monkeypatch, client_manager_module):
+    monkeypatch.setitem(sys.modules, "k8s_client_manager", client_manager_module)
+    return load_module("agent_test_configmap_manager", AGENT_ROOT / "res_manager" / "configmap_manager.py")
+
+
+@pytest.fixture
+def stateful_daemon_module():
+    """res_manager/stateful_daemon_manager.py(数量解析用 kubedoor_tools:PYTHONPATH=../kubedoor-tools)"""
+    return load_module("agent_test_stateful_daemon_manager", AGENT_ROOT / "res_manager" / "stateful_daemon_manager.py")

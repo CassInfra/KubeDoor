@@ -1,9 +1,24 @@
 from datetime import datetime
+from functools import partial
 
 from aiohttp import web
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client.exceptions import ApiException
 from loguru import logger
+
+from k8s_client_manager import isoformat_k8s_time, list_all_raw
+
+
+def _configmap_row(env, cm):
+    """原始 JSON 的 ConfigMap → 列表的一行,只留 key 名(data 的值单个最多 1MB,解析完就丢掉)。在 list 的解析线程里执行"""
+    meta = cm.get("metadata") or {}
+    return {
+        "env": env,
+        "namespace": meta.get("namespace"),
+        "name": meta.get("name"),
+        "data_keys": list(cm.get("data") or {}) + list(cm.get("binaryData") or {}),
+        "creation_timestamp": isoformat_k8s_time(meta.get("creationTimestamp")),
+    }
 
 
 async def get_configmap_list(core_v1, request):
@@ -14,6 +29,8 @@ async def get_configmap_list(core_v1, request):
     - namespace: 命名空间
     - core_v1: Kubernetes CoreV1Api客户端
     返回：集群名、命名空间、ConfigMap名称、data的keys、创建时间
+
+    只要 key 名,用原始 JSON 分页 list(解析和取字段都在线程里),不把全部 data 反序列化成模型对象
     """
     try:
         env = request.query.get('env')
@@ -22,31 +39,14 @@ async def get_configmap_list(core_v1, request):
         if not env:
             return web.json_response({"error": "缺少必要参数: env"}, status=400)
 
+        row = partial(_configmap_row, env)
         # 根据是否传入namespace，决定查询范围
         if namespace:
             logger.info(f"查询 ConfigMap 列表: namespace={namespace}")
-            configmap_list = await core_v1.list_namespaced_config_map(namespace=namespace)
+            result = await list_all_raw(core_v1.list_namespaced_config_map, transform=row, namespace=namespace)
         else:
             logger.info("查询所有命名空间的 ConfigMap 列表")
-            configmap_list = await core_v1.list_config_map_for_all_namespaces()
-
-        result = []
-        for cm in configmap_list.items:
-            data_keys = list(cm.data.keys()) if cm.data else []
-            binary_data_keys = list(cm.binary_data.keys()) if cm.binary_data else []
-            all_keys = data_keys + binary_data_keys
-
-            result.append(
-                {
-                    "env": env,
-                    "namespace": cm.metadata.namespace,
-                    "name": cm.metadata.name,
-                    "data_keys": all_keys,
-                    "creation_timestamp": (
-                        cm.metadata.creation_timestamp.isoformat() if cm.metadata.creation_timestamp else None
-                    ),
-                }
-            )
+            result = await list_all_raw(core_v1.list_config_map_for_all_namespaces, transform=row)
 
         return web.json_response({"success": True, "data": result, "total": len(result)})
 

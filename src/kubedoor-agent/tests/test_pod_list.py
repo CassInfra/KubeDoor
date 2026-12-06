@@ -161,3 +161,61 @@ def test_render_simple_ignores_metrics_and_handles_a_pod_without_status(pod_mana
     # 不传 simple 时 _render_pod_list 仍是原来的完整输出
     full = json.loads(pod_manager_module._render_pod_list([raw_pod("web-1")], metrics, None))
     assert set(full["data"][0]) == FULL_FIELDS
+
+# ---------------------------------------------------------------------- slim=1(Pod 页):去掉页面不用的字段,紧凑 JSON
+
+SLIM_DROPPED = {"image", "image_id", "start_time"}
+
+
+def imaged_pod(name):
+    pod = raw_pod(name, statuses=[{"name": "app", "ready": True, "restartCount": 0, "imageID": "repo/web@sha256:" + "a" * 64,
+                                   "state": {"running": {"startedAt": "2026-10-01T03:04:05Z"}}}])
+    pod["spec"]["containers"][0]["image"] = "repo/web:1.0"
+    pod["status"]["startTime"] = "2026-10-01T03:04:05Z"
+    return pod
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("simple", ["", "true"])
+async def test_slim_drops_unused_fields_and_uses_compact_json(pod_manager_module, apis, simple):
+    core_v1, custom_api = apis
+    pods = [imaged_pod("web-1"), imaged_pod("web-2")]
+    core_v1.list_pod_for_all_namespaces.side_effect = [page(pods), page(pods)]
+
+    full = await pod_manager_module.get_pod_list(core_v1, custom_api, request(simple=simple))
+    slim = await pod_manager_module.get_pod_list(core_v1, custom_api, request(simple=simple, slim="1"))
+
+    full_rows, slim_rows = data(full)["data"], data(slim)["data"]
+    expected_full = SIMPLE_FIELDS if simple else FULL_FIELDS
+    assert all(set(row) == expected_full for row in full_rows)
+    assert all(set(row) == expected_full - SLIM_DROPPED for row in slim_rows)
+    # 除了去掉的字段,其余字段(含容器状态、指标)和顺序都不变
+    assert slim_rows == [{k: v for k, v in row.items() if k not in SLIM_DROPPED} for row in full_rows]
+    assert [list(row) for row in slim_rows] == [[k for k in row if k not in SLIM_DROPPED] for row in full_rows]
+    # 紧凑分隔符;不带 slim 时仍是原来的格式
+    assert slim.text.startswith('{"success":true,"data":[{') and ", " not in slim.text and '": ' not in slim.text
+    assert full.text.startswith('{"success": true, "data": [{')
+    assert data(slim)["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_slim_is_recognized_in_common_spellings_and_off_by_default(pod_manager_module, apis):
+    core_v1, custom_api = apis
+    core_v1.list_pod_for_all_namespaces.side_effect = lambda **kwargs: page([imaged_pod("web-1")])
+    for value in ("1", "true", "True", "yes", "on"):
+        [row] = data(await pod_manager_module.get_pod_list(core_v1, custom_api, request(slim=value)))["data"]
+        assert not SLIM_DROPPED & set(row), value
+    for query in ({}, {"slim": "0"}, {"slim": "false"}, {"slim": ""}):
+        [row] = data(await pod_manager_module.get_pod_list(core_v1, custom_api, request(**query)))["data"]
+        assert {k: row[k] for k in SLIM_DROPPED} == {
+            "image": "repo/web:1.0", "image_id": "repo/web@sha256:" + "a" * 64, "start_time": "2026-10-01T03:04:05Z",
+        }, query
+
+
+def test_render_without_slim_is_byte_for_byte_the_old_format(pod_manager_module):
+    pods = [imaged_pod("web-1"), raw_pod("web-2", phase="Failed", reason="Evicted", message="low on memory")]
+    metrics = {"ns/web-1": {"cpu_m": 250.0, "memory_mb": 512.0}}
+    for simple in (False, True):
+        text = pod_manager_module._render_pod_list(pods, metrics, None, simple)
+        assert text == json.dumps(json.loads(text))  # 默认分隔符
+        assert [list(row)[-3:] for row in json.loads(text)["data"]] == [["image", "image_id", "start_time"]] * 2

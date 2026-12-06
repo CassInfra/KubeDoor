@@ -31,7 +31,7 @@ from func_manager.workload_streamer import WorkloadStreamer
 from func_manager.ai_tools import AiToolHandler
 from func_manager.pod_exec import PodExecManager
 from func_manager.pod_log_stream import PodLogStreamer, MAX_STREAMS as MAX_LOG_STREAMS
-from func_manager.ws_lifecycle import run_connection_tasks, MasterConnection
+from func_manager.ws_lifecycle import run_connection_tasks, MasterConnection, ws_compress_wbits
 from func_manager import internal_auth
 from func_manager import notifier
 from func_manager import oss_url
@@ -315,10 +315,12 @@ async def connect_to_server():
             async with ClientSession() as session:
                 # heartbeat:协议层 ping/pong。链路断了或 master 不再响应时 aiohttp 会主动断开,
                 # 以前没开,连接"假死"时 agent 一直以为连着,只能重启
+                # compress:请求 permessage-deflate 压缩,大的 JSON 回包压缩后小很多;master 不接受时自动不压缩
                 async with session.ws_connect(
-                    uri, ssl=False, max_msg_size=WS_MAX_MSG_SIZE, heartbeat=WS_PING_INTERVAL
+                    uri, ssl=False, max_msg_size=WS_MAX_MSG_SIZE, heartbeat=WS_PING_INTERVAL,
+                    compress=ws_compress_wbits(),
                 ) as raw_ws:
-                    logger.info("成功连接到服务端")
+                    logger.info(f"成功连接到服务端(消息压缩: {'已启用' if raw_ws.compress else '未启用'})")
                     # 各模块都通过 MasterConnection 发送:每次发送带超时,master 不再回应心跳时判定连接失效
                     ws = MasterConnection(raw_ws, WS_SEND_TIMEOUT, HEARTBEAT_ACK_TIMEOUT)
                     global ws_conn
@@ -637,7 +639,7 @@ async def setup_routes(app):
     # CCI扩容接口
     app.router.add_get('/api/cci/schedule-profile', lambda request: get_cci_schedule_profile(custom_api, v1, request))
     # node管理接口
-    app.router.add_get('/api/nodes/list', lambda request: get_nodes_list(core_v1, custom_api, request))
+    app.router.add_get('/api/nodes/list', lambda request: get_nodes_list(core_v1, custom_api, request, workload_cache))
     app.router.add_post('/api/nodes/cordon', lambda request: cordon_nodes(core_v1, request))
     app.router.add_post('/api/nodes/uncordon', lambda request: uncordon_nodes(core_v1, request))
     # ConfigMap管理接口

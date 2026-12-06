@@ -157,6 +157,38 @@ async def test_list_all_raw_raises_like_generated_methods(api_client, client_man
     assert json.loads(info.value.body)["message"] == "pods is forbidden"
 
 
+@pytest.mark.asyncio
+async def test_list_all_raw_transform_runs_with_the_parse_off_the_event_loop(api_client, client_manager_module, monkeypatch):
+    transform_threads = []
+
+    def node_of(pod):
+        transform_threads.append(threading.get_ident())
+        return pod["metadata"]["name"]
+
+    monkeypatch.setattr(client_manager_module, "LIST_PAGE_SIZE", 120)
+    names = await client_manager_module.list_all_raw(
+        client.CoreV1Api(api_client).list_pod_for_all_namespaces, transform=node_of
+    )
+    # 每页解析完就转换,结果里只留转换后的值(不把整页原始 JSON 留在内存里)
+    assert names == [f"pod-{i}" for i in range(300)]
+    assert len(transform_threads) == 300 and threading.get_ident() not in transform_threads
+    assert api_client.threads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["2026-10-05T12:00:00Z", "2026-10-05T12:00:00.123456Z", "2026-10-05T20:00:00+08:00"])
+async def test_isoformat_k8s_time_matches_model_objects(api_client, client_manager_module, value):
+    """改用原始 JSON 的接口用它输出时间,要和模型对象 .isoformat() 的结果一模一样"""
+    model = api_client.deserialize(SimpleNamespace(data=json.dumps({"status": {"startTime": value}})), "V1Pod")
+    assert client_manager_module.isoformat_k8s_time(value) == model.status.start_time.isoformat()
+
+
+def test_isoformat_k8s_time_handles_empty_and_bad_values(client_manager_module):
+    assert client_manager_module.isoformat_k8s_time(None) is None
+    assert client_manager_module.isoformat_k8s_time("") is None
+    assert client_manager_module.isoformat_k8s_time("not-a-time") == "not-a-time"
+
+
 @pytest_asyncio.fixture
 async def slow_apiserver():
     """list_namespace 按 state["delay"] 延迟返回;pod log 是一直不结束的 follow 流"""

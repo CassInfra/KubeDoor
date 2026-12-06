@@ -12,6 +12,9 @@ from k8s_client_manager import list_all_raw
 from utils import parse_cpu, parse_memory
 
 BEIJING_TZ = timezone(timedelta(hours=8))
+# slim=1 时每行去掉的字段:Pod 页不用,只有镜像更新检查(master,simple=true)要
+SLIM_DROPPED_FIELDS = ("image", "image_id", "start_time")
+TRUE_VALUES = ("1", "true", "yes", "on")
 
 
 def _format_time_beijing(value: str | None) -> str:
@@ -192,12 +195,18 @@ def _get_controlled_by(pod: Dict[str, Any]) -> str:
 
 
 def _render_pod_list(
-    all_pods: List[Dict[str, Any]], metrics_map: Dict[str, Dict[str, float]], node_name: str | None, simple: bool = False
+    all_pods: List[Dict[str, Any]],
+    metrics_map: Dict[str, Dict[str, float]],
+    node_name: str | None,
+    simple: bool = False,
+    slim: bool = False,
 ) -> str:
     """原始 JSON 的 Pod 列表 → 接口响应(JSON 文本)。纯 CPU 计算,调用方放到线程里执行。
 
     simple=True(simple=true 的轻量列表)每行只给 namespace/name/status/ready/node_name/restart_count/controlled_by,
     不整理容器状态、不看 metrics
+    slim=True(slim=1,Pod 页用)每行不带 SLIM_DROPPED_FIELDS(页面不用),JSON 用紧凑分隔符;
+    不带 slim 时输出和原来逐字节一致(AI、镜像更新检查等调用方要完整字段)
     """
     result = []
     for pod in all_pods:
@@ -222,32 +231,23 @@ def _render_pod_list(
             phase = status.get("reason") or "Failed"
             status_message = status.get("message") or ""
 
-        image, image_id, start_time = _pod_image(spec, status)
         if simple:
-            result.append(
-                {
-                    "namespace": ns,
-                    "name": name,
-                    "status": phase,
-                    "ready": _pod_ready(status),
-                    "node_name": spec.get("nodeName") if spec is not None else "",
-                    "restart_count": restart_count,
-                    "controlled_by": controlled_by,
-                    "image": image,
-                    "image_id": image_id,
-                    "start_time": start_time,
-                }
-            )
-            continue
-
-        container_statuses = _extract_container_statuses(pod)
-        # 资源使用
-        metrics = metrics_map.get(f"{ns}/{name}", {"cpu_m": 0.0, "memory_mb": 0.0})
-        cpu_cores = round(float(metrics.get("cpu_m", 0.0)) / 1000.0, 3)
-        memory_mb = int(round(float(metrics.get("memory_mb", 0.0))))
-
-        result.append(
-            {
+            row = {
+                "namespace": ns,
+                "name": name,
+                "status": phase,
+                "ready": _pod_ready(status),
+                "node_name": spec.get("nodeName") if spec is not None else "",
+                "restart_count": restart_count,
+                "controlled_by": controlled_by,
+            }
+        else:
+            container_statuses = _extract_container_statuses(pod)
+            # 资源使用
+            metrics = metrics_map.get(f"{ns}/{name}", {"cpu_m": 0.0, "memory_mb": 0.0})
+            cpu_cores = round(float(metrics.get("cpu_m", 0.0)) / 1000.0, 3)
+            memory_mb = int(round(float(metrics.get("memory_mb", 0.0))))
+            row = {
                 "namespace": ns,
                 "name": name,
                 "containers": container_statuses,
@@ -261,12 +261,15 @@ def _render_pod_list(
                 "status_message": status_message,
                 "current_cpu_cores": cpu_cores,
                 "current_memory_mb": memory_mb,
-                "image": image,
-                "image_id": image_id,
-                "start_time": start_time,
             }
-        )
-    return json.dumps({"success": True, "data": result, "total": len(result)})
+        if not slim:
+            # image / image_id / start_time,放在行尾(和原来的字段顺序一致)
+            row.update(zip(SLIM_DROPPED_FIELDS, _pod_image(spec, status)))
+        result.append(row)
+    payload = {"success": True, "data": result, "total": len(result)}
+    if slim:
+        return json.dumps(payload, separators=(",", ":"))
+    return json.dumps(payload)
 
 
 async def get_pod_list(core_v1, custom_api, request):
@@ -276,6 +279,7 @@ async def get_pod_list(core_v1, custom_api, request):
     - namespaces: 命名空间列表，逗号分隔（可选，支持多选）
     - node_name: 节点名称（可选，用于过滤指定节点上的Pod）
     - simple: 为 true 时不查 metrics，每行只返回 namespace/name/status/node_name/restart_count/controlled_by
+    - slim: 为 1 时每行不带 image / image_id / start_time(Pod 页不用),响应用紧凑 JSON;不带时和原来完全一样
     返回字段：name, namespace, containers(各容器状态), restart_count(总重启次数),
             controlled_by, pod_ip, pod_ips, host_ip, creation_timestamp, node_name, status, current_cpu_cores, current_memory_mb
 
@@ -284,7 +288,8 @@ async def get_pod_list(core_v1, custom_api, request):
     try:
         namespaces_str = request.query.get("namespaces", "")
         node_name = request.query.get("node_name")
-        simple = request.query.get("simple", "").strip().lower() in ("1", "true", "yes", "on")
+        simple = request.query.get("simple", "").strip().lower() in TRUE_VALUES
+        slim = request.query.get("slim", "").strip().lower() in TRUE_VALUES
 
         # 解析命名空间列表
         namespaces: List[str] | None = None
@@ -327,7 +332,7 @@ async def get_pod_list(core_v1, custom_api, request):
                 _pod_metrics(None, custom_api, simple)
             )
 
-        body = await asyncio.to_thread(_render_pod_list, all_pods, metrics_map, node_name, simple)
+        body = await asyncio.to_thread(_render_pod_list, all_pods, metrics_map, node_name, simple, slim)
         return web.Response(text=body, content_type="application/json")
 
     except ApiException as e:

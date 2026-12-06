@@ -2,9 +2,32 @@
 
 import asyncio
 import json
+import re
 import time
 
+import aiohttp
 from loguru import logger
+
+# 连 master 时请求 permessage-deflate 压缩的窗口位数(15 = zlib 默认的 32KB 窗口)
+WS_COMPRESS_WBITS = 15
+
+
+def ws_compress_wbits(version=None):
+    """连 master 时传给 ws_connect 的 compress 参数,0 表示不请求压缩
+
+    agent 回给 master 的 Pod / 事件 / 节点列表是几 MB 的 JSON,压缩后通常只剩一到两成,跨机房的集群收益最大。
+    master(aiohttp 服务端)默认接受压缩;不接受(或中间的代理去掉了协商头)时 aiohttp 自动退回不压缩,新旧 master 都能连。
+    消息大小上限按解压后的大小算,和不压缩时一样;ping/pong 控制帧不压缩。
+    只在验证过的 aiohttp 3.14.4 及以上开启,更旧的版本一律不压缩(镜像构建可能用到缓存里的旧依赖层):
+    - 3.13.2 以前:压缩中的发送被取消(例如关掉日志流)后压缩器状态错乱,master 之后的消息都解不开(aiohttp #11725);
+    - 3.14.2、3.14.3:收到的第一帧是控制帧(旧 master 不回心跳 ack,agent 先 ping 收到 pong)时,
+      会把之后的压缩帧当协议错误断开连接(aiohttp #13274);
+    - 3.13.x 实测(3.13.3)在同样的「先 ping/pong、再收压缩帧」场景下也会断开连接,所以不用黑名单而用下限。
+    """
+    parts = tuple(int(part) for part in re.findall(r"\d+", version or aiohttp.__version__)[:3])
+    if parts < (3, 14, 4):
+        return 0
+    return WS_COMPRESS_WBITS
 
 
 async def run_connection_tasks(ws, monitor, process_request, heartbeat, health_check):

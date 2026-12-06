@@ -15,6 +15,7 @@ agent 的心跳和其它请求都跑在同一个事件循环上(master 5 秒收�
 import asyncio
 import json
 import random
+from collections import Counter
 
 from kubernetes_asyncio.client.rest import ApiException
 from loguru import logger
@@ -61,6 +62,17 @@ class WorkloadCache:
     def deployment_keys(self, namespace=""):
         """namespace 为空时返回全部 deployment"""
         return sorted(key for key in self._deps if not namespace or key[0] == namespace)
+
+    def pods_per_node(self):
+        """每个节点上的 Pod 数(不含 Failed / Succeeded、还没调度的),{节点名: 个数}
+
+        和节点管理原来按节点 list 时的 field selector(status.phase!=Failed,status.phase!=Succeeded)口径一致
+        """
+        return Counter(
+            rec["node_name"]
+            for rec in self._pods.values()
+            if rec["node_name"] and rec["phase"] not in ("Failed", "Succeeded")
+        )
 
     def status_row(self, namespace, name):
         dep = self._deps.get((namespace, name))
