@@ -1559,7 +1559,7 @@ watch(
             />
             <div class="composer-actions">
               <template v-if="!readOnlyActive">
-                <!-- 颜色和模型设置里的滑块一致：企微专用模型绿色、自定义模型蓝色，没配置好用警告色 -->
+                <!-- 颜色和模型设置里的滑块一致：统一全局模型绿色、自定义模型蓝色，没配置好用警告色 -->
                 <span
                   :class="[
                     'model-status',
@@ -2054,15 +2054,13 @@ watch(
   margin-right: 4px;
 }
 
-// Skills 放在资源选择那一行（AIScopeSelector 的插槽），宽度规则和资源选择一致
-// Skills 字段名和下拉框同一行，和资源选择保持一致
+// Skills 放在资源选择那一行（AIScopeSelector 的插槽），字段名和下拉框同一行
 .skill-field {
   display: flex;
-  flex: 1 1 0;
+  flex: 1.5 1 180px;
   gap: 8px;
   align-items: center;
   min-width: 0;
-  max-width: 300px;
 
   .skill-label {
     display: flex;

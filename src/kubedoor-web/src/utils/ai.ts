@@ -147,8 +147,8 @@ const customReady = (custom?: { base_url?: string; model?: string } | null) =>
   !!custom?.base_url?.trim() && !!custom?.model?.trim();
 
 /**
- * 网页 AI 助手实际用哪个模型：模型设置里保存过的选择优先；没选过时企微专用模型可用就用它，
- * 不可用而浏览器里有自定义配置（Base URL 和模型名都填了）就用自定义，都没有时仍是企微专用模型
+ * 网页 AI 助手实际用哪个模型：模型设置里保存过的选择优先；没选过时统一全局模型可用就用它，
+ * 不可用而浏览器里有自定义配置（Base URL 和模型名都填了）就用自定义，都没有时仍是统一全局模型
  * （发送前提示管理员还没有配置）。
  */
 export function effectiveProviderMode(
@@ -170,8 +170,8 @@ export function providerLabel(
 ) {
   if (mode === "wecom")
     return shared?.available
-      ? `企微专用模型 · ${shared.model}`
-      : "企微专用模型（管理员尚未配置）";
+      ? `统一全局模型 · ${shared.model}`
+      : "统一全局模型（管理员尚未配置）";
   return customReady(custom) ? custom!.model!.trim() : "尚未配置模型";
 }
 

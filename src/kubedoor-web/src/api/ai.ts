@@ -42,13 +42,13 @@ export interface AIProviderSummary {
   reasoning_effort?: AIReasoningEffort | null;
 }
 
-/** 网页 AI 助手用哪个模型：wecom 企微专用模型（管理员配置，所有账号共用），custom 自己填写的 */
+/** 网页 AI 助手用哪个模型：wecom 统一全局模型（管理员配置，所有账号共用），custom 自己填写的 */
 export type AIProviderMode = "wecom" | "custom";
 
-/** 请求里的模型参数：自定义模型的完整配置，或者用企微专用模型（API Key 只在服务端） */
+/** 请求里的模型参数：自定义模型的完整配置，或者用统一全局模型（API Key 只在服务端） */
 export type AIProviderRequest = AIProvider | { source: "wecom" };
 
-/** 企微专用模型（bootstrap 返回，只读展示；不含 API Key） */
+/** 统一全局模型（bootstrap 返回，只读展示；不含 API Key） */
 export interface AISharedModel {
   /** Base URL 和模型名都配好了，网页可以直接用 */
   available: boolean;
@@ -249,7 +249,7 @@ export interface AIBootstrap {
   multi_cluster_runs?: boolean;
   clusters: AICluster[];
   skills: AISkill[];
-  /** 企微专用模型；旧版 AI 服务没有这个字段 */
+  /** 统一全局模型；旧版 AI 服务没有这个字段 */
   shared_model?: AISharedModel | null;
   /** 管理员是否已配置公网分享；旧版 AI 服务没有这个字段 */
   public_share_configured?: boolean;
@@ -1362,7 +1362,7 @@ export const aiApi = {
 };
 
 /**
- * 历史日志「AI 生成说明」（仅系统管理员）：用企微专用模型按扫描结果生成配置草稿，不保存。
+ * 历史日志「AI 生成说明」（仅系统管理员）：用统一全局模型按扫描结果生成配置草稿，不保存。
  * 服务端最长等模型 180 秒，浏览器多等 20 秒；请求体由页面控制在 1.5MB 以内（nginx 限制 2MB）。
  */
 export const describeLogSources = (body: LogDescribeRequest) =>

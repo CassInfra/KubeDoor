@@ -6,7 +6,7 @@ import { inferModelLimits, type AIModelLimits } from "@/utils/ai";
  * 模型设置里的上下文窗口、最大输出（K token）和压缩阈值（%）；v-model 的值按 token 和小数保存。
  * 模型名变化时的重新预填由父组件处理（followModelLimits），这里只负责显示和输入。
  */
-/** readonly：只读展示（企微专用模型），输入框不可改，也不显示填写说明 */
+/** readonly：只读展示（统一全局模型），输入框不可改，也不显示填写说明 */
 const props = defineProps<{
   model: string;
   disabled?: boolean;

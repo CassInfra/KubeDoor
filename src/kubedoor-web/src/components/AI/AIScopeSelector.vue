@@ -378,36 +378,27 @@ onBeforeUnmount(() => {
 
 .field-execution {
   flex: 1 1 180px;
-  max-width: 240px;
 }
 
 .field-concurrency {
   flex: 1 1 180px;
-  max-width: 220px;
 
   .el-input-number {
     width: 100%;
   }
 }
 
-// 按可用空间自适应分配：K8S / 空间窄一些，服务 / Pod 中等，Skills 吃掉剩余宽度
+// 按可用空间自适应分配：K8S 给足宽度保证集群名完整，服务 / Pod / Skills 分享剩余空间
 .field-short {
-  flex: 1 1 0;
-  max-width: 160px;
+  flex: 1 1 120px;
 }
 
 .field-cluster {
-  flex: 1 1 0;
-  max-width: 190px;
+  flex: 1.2 1 220px;
 }
 
 .field-long {
-  flex: 1.2 1 0;
-  max-width: 220px;
-}
-
-.field-pod {
-  max-width: 220px;
+  flex: 1.5 1 180px;
 }
 
 .cluster-state {

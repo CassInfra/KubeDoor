@@ -2227,13 +2227,13 @@ export function describeErrorText(reason: unknown): string {
   const error = reason as { status?: number; code?: string; message?: string };
   const code = error?.code ?? "";
   if (code === "shared_model_unavailable")
-    return "企微专用模型还没有配置好：到「系统管理 → 企微 AI 机器人」配置模型后再试";
+    return "统一全局模型还没有配置好：到「系统管理 → 企微 AI 机器人」配置模型后再试";
   if (code === "describe_timeout" || error?.status === 504)
     return "模型 3 分钟内没有返回：少勾选几个组，或稍后再试";
   if (code === "describe_invalid")
     return "模型返回的内容不是合法的 JSON：再试一次，或少勾选几个组";
   if (code === "describe_failed")
-    return "调用模型失败：稍后再试，或检查企微专用模型的配置";
+    return "调用模型失败：稍后再试，或检查统一全局模型的配置";
   if (error?.status === 403) return "只有系统管理员可以使用";
   if (error?.status === 413) return "请求太大：少勾选几个组再试";
   return error?.message || "AI 生成说明失败";

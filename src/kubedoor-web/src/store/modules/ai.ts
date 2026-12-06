@@ -158,11 +158,11 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   const globalWritable = computed(() =>
     ["admin", "cluster_admin", "rw"].includes(bootstrap.value?.permission ?? "")
   );
-  /** 企微专用模型（bootstrap 带回，只读；旧版 AI 服务没有） */
+  /** 统一全局模型（bootstrap 带回，只读；旧版 AI 服务没有） */
   const sharedModel = computed<AISharedModel | null>(
     () => bootstrap.value?.shared_model ?? null
   );
-  /** 实际使用的模型：模型设置里选过的优先，没选过默认企微专用模型 */
+  /** 实际使用的模型：模型设置里选过的优先，没选过默认统一全局模型 */
   const modelMode = computed<AIProviderMode>(() =>
     effectiveProviderMode(
       providerMode.value,
@@ -182,10 +182,10 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   /** 模型不可用时的提示 */
   const modelHint = computed(() =>
     modelMode.value === "wecom"
-      ? "管理员还没有配置企微专用模型，请在「模型设置」里改用自定义模型。"
+      ? "管理员还没有配置统一全局模型，请在「模型设置」里改用自定义模型。"
       : "请先在「模型设置」里填写模型的 Base URL 和模型名。"
   );
-  /** 请求里带的模型参数：企微专用模型只传来源，API Key 由服务端取，不经过浏览器 */
+  /** 请求里带的模型参数：统一全局模型只传来源，API Key 由服务端取，不经过浏览器 */
   function requestProvider(): AIProviderRequest {
     return modelMode.value === "wecom"
       ? { source: "wecom" }
@@ -426,7 +426,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     );
   }
 
-  /** 改用企微专用模型：浏览器里的自定义配置保留，切回自定义模型时还在 */
+  /** 改用统一全局模型：浏览器里的自定义配置保留，切回自定义模型时还在 */
   function useSharedModel() {
     persistProvider({ ...provider.value }, "wecom");
   }
