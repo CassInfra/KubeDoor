@@ -2,6 +2,9 @@ const { VITE_HIDE_HOME } = import.meta.env;
 const Layout = () => import("@/layout/index.vue");
 import { $t } from "@/plugins/i18n";
 
+// 资源页开 keepAlive:离开时缓存页面(组件 defineOptions 的 name 要和路由 name 一致),回来不用重新加载;
+// usePathKey:按 path 缓存,这些页面不读 query,带不同 query(如 ?ai_session=)进来也只缓存一份
+
 export default {
   path: "/",
   redirect: "/monit/overview",
@@ -17,6 +20,8 @@ export default {
       name: "K8sOverview",
       component: () => import("@/views/monit/overview/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: $t("menus.k8sOverview"),
         icon: "ep:odometer",
         showLink: VITE_HIDE_HOME === "true" ? false : true
@@ -27,6 +32,8 @@ export default {
       name: "PodManager",
       component: () => import("@/views/monit/pod/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: "Pod",
         icon: "ep:box",
         showLink: VITE_HIDE_HOME === "true" ? false : true
@@ -37,6 +44,8 @@ export default {
       name: "Monit",
       component: () => import("@/views/monit/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: $t("menus.RealtimeResource"),
         icon: "ep:data-analysis",
         showLink: VITE_HIDE_HOME === "true" ? false : true
@@ -57,6 +66,8 @@ export default {
       name: "ServiceManager",
       component: () => import("@/views/monit/service/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: "Service",
         icon: "ep:connection",
         showLink: VITE_HIDE_HOME === "true" ? false : true
@@ -77,6 +88,8 @@ export default {
       name: "StatefulSetManager",
       component: () => import("@/views/monit/stateful/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: "StatefulSet",
         icon: "ep:grid",
         showLink: VITE_HIDE_HOME === "true" ? false : true
@@ -88,6 +101,8 @@ export default {
       name: "DaemonSetManager",
       component: () => import("@/views/monit/daemon/index.vue"),
       meta: {
+        keepAlive: true,
+        usePathKey: true,
         title: "DaemonSet",
         icon: "ep:collection",
         showLink: VITE_HIDE_HOME === "true" ? false : true

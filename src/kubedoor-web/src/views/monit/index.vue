@@ -987,6 +987,7 @@ import {
 } from "@/api/monit";
 import { getAgentNames } from "@/api/istio";
 import { useResource } from "./utils/hook";
+import { usePageKeepAlive } from "./utils/usePageKeepAlive";
 import {
   useWorkloadStream,
   type DeploymentLive,
@@ -1010,7 +1011,12 @@ import {
   deleteK8sResource
 } from "@/api/service";
 
-const { onChangeCapacity, onReboot, onUpdateImage } = useResource();
+defineOptions({
+  name: "Monit"
+});
+
+const { onChangeCapacity, onReboot, onUpdateImage, closeDialogs } =
+  useResource();
 const searchStore = useSearchStoreHook();
 const askAI = useAskAI();
 // 没有权限的操作置灰(按「权限与审批」的配置,后端同样校验);
@@ -1231,17 +1237,28 @@ const clearAllSettleTimers = () => {
 };
 
 // 推送来的 pod 按名字合并:复用已有对象(展开行里打开的下拉菜单不会闪),
-// 推送不带 cpu/memory,保留上次拿到的值;HTTP 拉到的带指标,直接覆盖
+// 推送不带 cpu/memory,保留上次拿到的值;HTTP 拉到的带指标,直接覆盖。
+// 数组原地更新:pod 没有增减、顺序没变时数组不动,只有字段变了的单元格更新
 const mergePods = (row: any, items: any[]) => {
+  if (!Array.isArray(row.pods)) row.pods = [];
+  // 从行(响应式)上取,拿到的是响应式数组,下面的 splice 才会触发更新
+  const pods: any[] = row.pods;
   const previous = new Map<string, any>(
-    (row.pods || []).map((pod: any) => [pod.name, pod])
+    pods.map((pod: any) => [pod.name, pod])
   );
-  row.pods = items.map(item => {
+  const next = items.map(item => {
     const pod = previous.get(item.name);
     if (!pod) return { cpu: "-", memory: "-", ...item };
     Object.assign(pod, item);
     return pod;
   });
+  if (
+    next.length === pods.length &&
+    next.every((pod, index) => pod === pods[index])
+  ) {
+    return;
+  }
+  pods.splice(0, pods.length, ...next);
 };
 
 const refreshPodsSilently = async (key: string) => {
@@ -1252,6 +1269,8 @@ const refreshPodsSilently = async (key: string) => {
       silent: true
     });
     if (Array.isArray(res.pods) && expandedRowKeys.value.includes(row.id)) {
+      // 拉到的是最新的:还没写进表格的推送作废
+      pendingPods.delete(key);
       mergePods(row, res.pods);
     }
   } catch (error) {
@@ -1278,6 +1297,49 @@ const applyLive = (row: any, live?: DeploymentLive) => {
   }
 };
 
+// 推送合并:收到的变化攒到下一帧一次性写进表格(每写一次整张表都要重新渲染)。
+// liveByKey 收到就更新(建行时直接读它);表格只记哪些 key 变了,写的时候从 liveByKey 取最新值
+const dirtyLiveKeys = new Set<string>();
+let dirtyAllLive = false;
+// 每个 deployment 只留最后一次 pod 推送(每次推送都是它的全部 pod)
+const pendingPods = new Map<string, PodsPush>();
+let liveFrame = 0;
+
+const flushLive = () => {
+  liveFrame = 0;
+  const rows = rowsByKey.value;
+  if (dirtyAllLive) {
+    rows.forEach((row, key) => applyLive(row, liveByKey.get(key)));
+  } else {
+    dirtyLiveKeys.forEach(key => {
+      const row = rows.get(key);
+      if (row) applyLive(row, liveByKey.get(key));
+    });
+  }
+  dirtyAllLive = false;
+  dirtyLiveKeys.clear();
+  pendingPods.forEach((push, key) => {
+    const row = rows.get(key);
+    if (row && expandedRowKeys.value.includes(row.id)) {
+      mergePods(row, push.items);
+    }
+  });
+  pendingPods.clear();
+};
+
+const scheduleLiveFlush = () => {
+  if (!liveFrame) liveFrame = window.requestAnimationFrame(flushLive);
+};
+
+// 丢掉还没写进表格的推送(切换集群 / 命名空间、离开页面、卸载时)
+const cancelLiveFlush = () => {
+  if (liveFrame) window.cancelAnimationFrame(liveFrame);
+  liveFrame = 0;
+  dirtyAllLive = false;
+  dirtyLiveKeys.clear();
+  pendingPods.clear();
+};
+
 const workloadStream = useWorkloadStream({
   onDeployments(rows, removed, full) {
     if (full) liveByKey.clear();
@@ -1286,25 +1348,33 @@ const workloadStream = useWorkloadStream({
     );
     removed.forEach(([ns, dep]) => liveByKey.delete(liveKey(ns, dep)));
     if (full) {
-      rowsByKey.value.forEach((row, key) => applyLive(row, liveByKey.get(key)));
-      return;
+      // 全量快照:所有行都按它重写,之前记下的单个 key 不用再管
+      dirtyAllLive = true;
+      dirtyLiveKeys.clear();
+    } else if (!dirtyAllLive) {
+      rows.forEach(live =>
+        dirtyLiveKeys.add(liveKey(live.namespace, live.deployment))
+      );
+      removed.forEach(([ns, dep]) => dirtyLiveKeys.add(liveKey(ns, dep)));
     }
-    rows.forEach(live => {
-      const row = rowsByKey.value.get(liveKey(live.namespace, live.deployment));
-      if (row) applyLive(row, live);
-    });
-    removed.forEach(([ns, dep]) => {
-      const row = rowsByKey.value.get(liveKey(ns, dep));
-      if (row) applyLive(row, undefined);
-    });
+    scheduleLiveFlush();
   },
   onPods(push: PodsPush) {
-    const row = rowsByKey.value.get(liveKey(push.namespace, push.deployment));
-    if (row && expandedRowKeys.value.includes(row.id)) {
-      mergePods(row, push.items);
-    }
+    pendingPods.set(liveKey(push.namespace, push.deployment), push);
+    scheduleLiveFlush();
   }
 });
+
+// 实时推送连着的集群 / 命名空间:查询时连上,切换集群 / 命名空间时清掉;
+// 离开页面(keep-alive 缓存)时只断开连接、保留它,回来时按它重连
+let liveTarget: { env: string; namespace: string } | null = null;
+// 页面在前台:离开(keep-alive 缓存)时为 false
+let pageActive = true;
+
+const connectLive = (env: string, namespace: string) => {
+  liveTarget = { env, namespace };
+  workloadStream.connect(env, namespace);
+};
 
 const liveStateInfo = computed(() => {
   switch (workloadStream.state.value) {
@@ -1340,8 +1410,10 @@ const liveStateInfo = computed(() => {
 
 // 切换集群/命名空间时断开推送,丢掉上一个集群的实时数据
 const resetLive = () => {
+  liveTarget = null;
   workloadStream.close();
   liveByKey.clear();
+  cancelLiveFlush();
   clearAllSettleTimers();
 };
 
@@ -1400,6 +1472,8 @@ const handlePodDetail = async (
     if (res.success === false && res.message) {
       ElMessage.error(res.message);
     }
+    // 拉到的是最新的(带指标):还没写进表格的推送作废
+    pendingPods.delete(liveKey(row.namespace, row.deployment));
     mergePods(row, Array.isArray(res.pods) ? res.pods : []);
     if (!isExpanded) {
       expandedRowKeys.value.push(rowId);
@@ -1757,6 +1831,11 @@ const fetchDeploymentData = async () => {
     // 换了集群/命名空间:上一个的实时数据不能再用
     resetLive();
   }
+  // 这次之前推送已经连着(同一集群+命名空间刷新):查询失败时保持原样
+  const liveWasOn = liveTarget !== null;
+  // 实时推送先连上(相同集群+命名空间不会重连):快照比数据先到时存进 liveByKey,
+  // 下面建行时直接带上,表格不用渲染两次
+  connectLive(currentEnv, currentNamespace);
   try {
     const res = await getPromQueryData(searchForm.env, searchForm.ns);
     if (res.data) {
@@ -1788,16 +1867,14 @@ const fetchDeploymentData = async () => {
           podsLoading: false
         };
       });
-      // Pod 数 / 明细的实时推送(相同集群+命名空间不会重连)
-      workloadStream.connect(currentEnv, currentNamespace);
-      // 重新加载之前展开行的Pod数据
+      // 重新加载之前展开行的Pod数据(各行一起请求)
       if (previousExpandedKeys.length > 0) {
         expandedRowKeys.value = [];
-        for (const row of tableData.value) {
-          if (previousExpandedKeys.includes(row.id)) {
-            await handlePodDetail(row, { forceReload: true });
-          }
-        }
+        await Promise.all(
+          tableData.value
+            .filter(row => previousExpandedKeys.includes(row.id))
+            .map(row => handlePodDetail(row, { forceReload: true }))
+        );
       }
       workloadStream.retainPods(
         tableData.value
@@ -1806,6 +1883,7 @@ const fetchDeploymentData = async () => {
       );
     } else {
       tableData.value = [];
+      if (!liveWasOn) resetLive();
     }
     lastFetchedEnv.value = searchForm.env || null;
     lastFetchedNamespace.value = searchForm.ns || "";
@@ -1813,8 +1891,11 @@ const fetchDeploymentData = async () => {
     console.error("获取监控数据失败:", error);
     ElMessage.error("获取监控数据失败");
     tableData.value = [];
+    if (!liveWasOn) resetLive();
   } finally {
     loading.value = false;
+    // 查询期间离开了页面:不留连接,回来时按 liveTarget 重连
+    if (!pageActive) workloadStream.close();
   }
 };
 
@@ -2732,6 +2813,7 @@ const handleViewDeployLogs = async (row: any) => {
 
 // 清理 Monaco Editor 实例
 onBeforeUnmount(() => {
+  cancelLiveFlush();
   clearAllSettleTimers();
   if (yamlEditor) {
     yamlEditor.dispose();
@@ -2747,6 +2829,61 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   await getEnvOptions();
   applySortStateToTable();
+});
+
+// 回到页面时,全局的集群 / 命名空间在别的页面换过就跟过来,原来有查询结果的按新条件重查一次。
+// 换过返回 true(实时推送由重新查询来连)
+const syncSearchFromStore = async (): Promise<boolean> => {
+  const env = searchStore.env;
+  const ns = searchStore.namespace || "";
+  if (!env || !envOptions.value.includes(env)) return false;
+  const hadResult = tableData.value.length > 0;
+  if (env !== searchForm.env) {
+    // handleEnvChange 保留表单里的命名空间:先换成全局的,新集群没有时由 getNsOptions 回退
+    searchForm.ns = ns;
+    try {
+      await handleEnvChange(env);
+    } catch {
+      // 取命名空间失败,getNsOptions 已经提示过
+      return true;
+    }
+  } else if (ns && ns !== searchForm.ns && nsOptions.value.includes(ns)) {
+    // 全局命名空间为空(别的页面选了全部命名空间)时不跟:本页默认不查全部命名空间
+    handleNamespaceChange(ns);
+  } else {
+    return false;
+  }
+  if (hadResult) await handleSearch();
+  return true;
+};
+
+// 页面开了 keep-alive:离开时断开实时推送、关掉弹窗,回来时重连
+usePageKeepAlive({
+  onLeave() {
+    pageActive = false;
+    // close 会清空 pod 订阅,回来时按展开着的行重新订阅
+    workloadStream.close();
+    cancelLiveFlush();
+    clearAllSettleTimers();
+    updateDialogVisible.value = false;
+    editDialogVisible.value = false;
+    updateMethodDialogVisible.value = false;
+    createDialogVisible.value = false;
+    createUpdateMethodDialogVisible.value = false;
+    resultDialogVisible.value = false;
+    // 扩缩容 / 重启弹窗挂在全局,要单独关;日志、获取代码等子组件的弹窗由子组件自己关
+    closeDialogs();
+  },
+  async onReturn() {
+    pageActive = true;
+    if (await syncSearchFromStore()) return;
+    // 集群 / 命名空间没变:原来连着推送就重连,并重新订阅展开着的行(连上后一起发出去)
+    if (!pageActive || !liveTarget) return;
+    workloadStream.connect(liveTarget.env, liveTarget.namespace);
+    tableData.value
+      .filter(row => expandedRowKeys.value.includes(row.id))
+      .forEach(row => workloadStream.watchPods(row.namespace, row.deployment));
+  }
 });
 </script>
 

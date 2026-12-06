@@ -453,6 +453,8 @@ import { YAMLException } from "js-yaml";
 const loading = ref(false);
 const envOptions = ref<string[]>([]);
 const nodeList = ref<any[]>([]);
+// 接口返回的原始顺序:取消排序时恢复,不用重新请求
+let originalNodeList: any[] = [];
 const selectedNodes = ref<any[]>([]);
 const nodeTableRef = ref();
 const searchStore = useSearchStoreHook();
@@ -533,6 +535,8 @@ const getNodesData = async () => {
     nodeList.value = [];
   } finally {
     loading.value = false;
+    // 成功、失败都以这次的结果为准
+    originalNodeList = nodeList.value;
   }
 };
 
@@ -562,41 +566,29 @@ const handleSortChange = ({ column, prop, order }: any) => {
   });
 
   if (!order) {
-    // 取消排序，恢复原始顺序
-    getNodesData();
+    // 取消排序:恢复接口返回的原始顺序(不重新请求)
+    nodeList.value = originalNodeList;
     return;
   }
 
-  const sortedData = [...nodeList.value];
   const sortKey = column?.columnKey || prop;
+  const usageOf = customSortUsage[sortKey];
+  // 不是自定义排序的列(sortable)由表格自己排
+  if (!usageOf) return;
 
-  if (sortKey === "cpu_usage") {
-    sortedData.sort((a, b) => {
-      const aUsage = getCpuUsagePercent(a);
-      const bUsage = getCpuUsagePercent(b);
-      return order === "ascending" ? aUsage - bUsage : bUsage - aUsage;
-    });
-  } else if (sortKey === "memory_usage") {
-    sortedData.sort((a, b) => {
-      const aUsage = getMemoryUsagePercent(a);
-      const bUsage = getMemoryUsagePercent(b);
-      return order === "ascending" ? aUsage - bUsage : bUsage - aUsage;
-    });
-  } else if (sortKey === "disk_usage") {
-    sortedData.sort((a, b) => {
-      const aUsage = getDiskUsagePercent(a);
-      const bUsage = getDiskUsagePercent(b);
-      return order === "ascending" ? aUsage - bUsage : bUsage - aUsage;
-    });
-  } else if (sortKey === "pod_usage") {
-    sortedData.sort((a, b) => {
-      const aUsage = getPodUsagePercent(a);
-      const bUsage = getPodUsagePercent(b);
-      return order === "ascending" ? aUsage - bUsage : bUsage - aUsage;
-    });
-  }
+  nodeList.value = [...nodeList.value].sort((a, b) => {
+    const aUsage = usageOf(a);
+    const bUsage = usageOf(b);
+    return order === "ascending" ? aUsage - bUsage : bUsage - aUsage;
+  });
+};
 
-  nodeList.value = sortedData;
+// 自定义排序(sortable="custom")的列:column-key → 排序用的使用率
+const customSortUsage: Record<string, (row: any) => number> = {
+  cpu_usage: row => getCpuUsagePercent(row),
+  memory_usage: row => getMemoryUsagePercent(row),
+  disk_usage: row => getDiskUsagePercent(row),
+  pod_usage: row => getPodUsagePercent(row)
 };
 
 // 计算CPU使用率百分比

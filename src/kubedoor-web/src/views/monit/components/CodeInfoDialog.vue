@@ -55,7 +55,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { onDeactivated, reactive, ref } from "vue";
 import { getCodeInfo } from "@/api/monit";
 import type { CodeInfoInvalid, CodeInfoLinks } from "@/api/system";
 
@@ -126,6 +126,11 @@ function reset() {
   seq++;
   loading.value = false;
 }
+
+// 所在页面被 keep-alive 缓存时离开页面:append-to-body 的弹窗不会跟着页面隐藏,要关掉
+onDeactivated(() => {
+  visible.value = false;
+});
 
 defineExpose({ open });
 </script>

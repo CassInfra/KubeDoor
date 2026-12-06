@@ -2,7 +2,12 @@
 // import dayjs from "dayjs";
 import scale from "../scale/index.vue";
 import { message } from "@/utils/message";
-import { addDialog } from "@/components/ReDialog";
+import {
+  addDialog,
+  closeDialog,
+  dialogStore,
+  type DialogOptions
+} from "@/components/ReDialog";
 import { deviceDetection } from "@pureadmin/utils";
 import {
   execCapacity,
@@ -16,6 +21,24 @@ import { transformI18n } from "@/plugins/i18n";
 
 export function useResource() {
   const ScaleRef = ref();
+  // 本页打开的扩缩容 / 重启弹窗:挂在全局的 ReDialog 上,不会跟着页面隐藏,离开页面时由 closeDialogs 关掉
+  const openedDialogs = new Set<DialogOptions>();
+
+  function openDialog(dialog: DialogOptions) {
+    openedDialogs.add(dialog);
+    addDialog(dialog);
+  }
+
+  /** 关掉本页打开、还没关的弹窗(页面被 keep-alive 缓存、离开页面时调用) */
+  function closeDialogs() {
+    openedDialogs.forEach(dialog => {
+      const index = dialogStore.value.indexOf(dialog);
+      if (index !== -1 && dialogStore.value[index].visible) {
+        closeDialog(dialog, index, { command: "close" });
+      }
+    });
+    openedDialogs.clear();
+  }
 
   function onChangeCapacity(row: any) {
     return new Promise(async resolve => {
@@ -58,7 +81,7 @@ export function useResource() {
         }
       };
 
-      addDialog({
+      const dialog: DialogOptions = {
         title: transformI18n("resource.scale"),
         props: scaleProps,
         width: "40%",
@@ -144,9 +167,11 @@ export function useResource() {
           }
         },
         closeCallBack: () => {
+          openedDialogs.delete(dialog);
           resolve(true);
         }
-      });
+      };
+      openDialog(dialog);
     });
   }
 
@@ -184,7 +209,7 @@ export function useResource() {
         }
       };
 
-      addDialog({
+      const dialog: DialogOptions = {
         title: transformI18n("resource.reboot"),
         width: "40%",
         props: rebootScaleProps,
@@ -264,9 +289,11 @@ export function useResource() {
           }
         },
         closeCallBack: () => {
+          openedDialogs.delete(dialog);
           resove(true);
         }
-      });
+      };
+      openDialog(dialog);
     });
   }
 
@@ -289,6 +316,7 @@ export function useResource() {
   return {
     onChangeCapacity,
     onReboot,
-    onUpdateImage
+    onUpdateImage,
+    closeDialogs
   };
 }

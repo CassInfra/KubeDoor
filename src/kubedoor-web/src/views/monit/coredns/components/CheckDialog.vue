@@ -45,6 +45,8 @@ const expected = computed(() =>
   props.target ? dnsTarget(props.target.ip) : null
 );
 const names = computed(() => props.target?.names ?? []);
+// 表格的行:el-table 的 data 要对象数组
+const nameRows = computed(() => names.value.map(name => ({ name })));
 
 /** 启用的记录:解析结果里有期望的 IP;停用的记录:不再解析到它(域名不存在也算) */
 function answerOk(answer?: ResolveAnswer): boolean {
@@ -218,17 +220,17 @@ function ipTagType(ip: string): "success" | "danger" | "info" {
         title="Corefile 没有启用 reload 插件:修改不会自动生效,需要重启 CoreDNS"
       />
 
-      <el-table v-if="result" :data="names" border size="small">
+      <el-table v-if="result" :data="nameRows" border size="small">
         <el-table-column label="域名" min-width="220">
           <template #default="{ row }">
-            <span class="mono">{{ row }}</span>
+            <span class="mono">{{ row.name }}</span>
           </template>
         </el-table-column>
         <el-table-column label="当前解析结果" min-width="260">
           <template #default="{ row }">
-            <template v-if="result.results[row]">
+            <template v-if="result.results[row.name]">
               <el-tag
-                v-for="ip in result.results[row].ips"
+                v-for="ip in result.results[row.name].ips"
                 :key="ip"
                 size="small"
                 :type="ipTagType(ip)"
@@ -236,10 +238,10 @@ function ipTagType(ip: string): "success" | "danger" | "info" {
                 disable-transitions
                 >{{ ip }}</el-tag
               >
-              <span v-if="result.results[row].error" class="muted">
-                {{ result.results[row].error }}
+              <span v-if="result.results[row.name].error" class="muted">
+                {{ result.results[row.name].error }}
               </span>
-              <span class="muted"> · {{ result.results[row].ms }}ms</span>
+              <span class="muted"> · {{ result.results[row.name].ms }}ms</span>
             </template>
           </template>
         </el-table-column>
@@ -247,10 +249,10 @@ function ipTagType(ip: string): "success" | "danger" | "info" {
           <template #default="{ row }">
             <el-tag
               size="small"
-              :type="answerOk(result.results[row]) ? 'success' : 'danger'"
+              :type="answerOk(result.results[row.name]) ? 'success' : 'danger'"
               disable-transitions
             >
-              {{ answerOk(result.results[row]) ? "已生效" : "未生效" }}
+              {{ answerOk(result.results[row.name]) ? "已生效" : "未生效" }}
             </el-tag>
           </template>
         </el-table-column>

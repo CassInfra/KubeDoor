@@ -283,9 +283,7 @@
                 >
                   <div class="container-emojis">
                     <el-tooltip
-                      v-for="container in getSortedContainers(
-                        scope.row.containers
-                      )"
+                      v-for="container in scope.row.sortedContainers"
                       :key="`${scope.row.name}-${container.name}`"
                       effect="dark"
                       placement="top"
@@ -379,7 +377,7 @@
             sortable="custom"
           >
             <template #default="scope">
-              {{ formatCreationTime(scope.row.creation_timestamp) }}
+              {{ scope.row.creationText }}
             </template>
           </el-table-column>
           <el-table-column
@@ -754,6 +752,7 @@ import {
   onMounted,
   reactive,
   ref,
+  shallowRef,
   watch
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
@@ -792,6 +791,7 @@ import PodLogViewer from "@/views/monit/components/PodLogViewer.vue";
 import RuntimeConfigDialog from "@/views/monit/components/RuntimeConfigDialog.vue";
 import type * as Monaco from "monaco-editor";
 import { useMonacoLoader } from "../utils/useMonacoLoader";
+import { usePageKeepAlive } from "../utils/usePageKeepAlive";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 
@@ -804,6 +804,14 @@ interface SearchForm {
   nodeName: string;
   namespaces: string[];
   keyword: string;
+}
+
+// 载入时算好的派生字段:排序用的创建时间戳、显示用的创建时间、排好序的容器,
+// 不在比较函数 / 模板里每次重新 new Date、排序
+interface PodRow extends PodItem {
+  creationTime: number;
+  creationText: string;
+  sortedContainers: PodContainerStatus[];
 }
 
 const searchStore = useSearchStoreHook();
@@ -822,9 +830,10 @@ const envOptions = ref<string[]>([]);
 const nodeOptions = ref<string[]>([]);
 const nsOptions = ref<string[]>([]);
 const nsRefreshing = ref(false);
-const tableData = ref<PodItem[]>([]);
+// 列表只整体替换、不改行里的字段:不做深层响应式(几千个 Pod 时过滤、排序都要逐个访问)
+const tableData = shallowRef<PodRow[]>([]);
 const tableRef = ref<TableInstance>();
-const selectedPods = ref<PodItem[]>([]);
+const selectedPods = ref<PodRow[]>([]);
 const batchDeleting = ref(false);
 const loading = ref(false);
 const appliedKeyword = ref("");
@@ -913,7 +922,7 @@ const clearTableSelection = () => {
   });
 };
 
-const handleSelectionChange = (selection: PodItem[]) => {
+const handleSelectionChange = (selection: PodRow[]) => {
   selectedPods.value = selection;
 };
 
@@ -1017,6 +1026,15 @@ const getSortedContainers = (containers: PodContainerStatus[] = []) => {
   });
 };
 
+const toPodRow = (pod: PodItem): PodRow =>
+  Object.assign(pod, {
+    creationTime: pod.creation_timestamp
+      ? new Date(pod.creation_timestamp).getTime()
+      : 0,
+    creationText: formatCreationTime(pod.creation_timestamp),
+    sortedContainers: getSortedContainers(pod.containers ?? [])
+  });
+
 const getContainerCount = (containers: PodContainerStatus[] | undefined) => {
   return containers ? containers.length : 0;
 };
@@ -1043,15 +1061,8 @@ const sortByContainerCount = (a: PodItem, b: PodItem) => {
   return getContainerCount(a.containers) - getContainerCount(b.containers);
 };
 
-const sortByCreation = (a: PodItem, b: PodItem) => {
-  const timeA = a.creation_timestamp
-    ? new Date(a.creation_timestamp).getTime()
-    : 0;
-  const timeB = b.creation_timestamp
-    ? new Date(b.creation_timestamp).getTime()
-    : 0;
-  return timeA - timeB;
-};
+const sortByCreation = (a: PodRow, b: PodRow) =>
+  a.creationTime - b.creationTime;
 
 type SortOrder = "ascending" | "descending" | null;
 
@@ -1066,7 +1077,7 @@ const tableDefaultSort = {
 const sortField = ref<string>(DEFAULT_SORT_FIELD);
 const sortOrder = ref<SortOrder>(DEFAULT_SORT_ORDER);
 
-const columnComparators: Record<string, (a: PodItem, b: PodItem) => number> = {
+const columnComparators: Record<string, (a: PodRow, b: PodRow) => number> = {
   current_cpu_cores: sortByCpu,
   current_memory_mb: sortByMemory,
   restart_count: sortByRestart,
@@ -1100,7 +1111,7 @@ const sortedTableData = computed(() => {
 
   const comparator = columnComparators[sortField.value]
     ? columnComparators[sortField.value]
-    : (a: PodItem, b: PodItem) =>
+    : (a: PodRow, b: PodRow) =>
         defaultComparator(
           (a as unknown as Record<string, unknown>)[sortField.value],
           (b as unknown as Record<string, unknown>)[sortField.value]
@@ -2254,7 +2265,7 @@ const fetchPods = async () => {
       searchForm.namespaces.length > 0 ? searchForm.namespaces : undefined,
       searchForm.nodeName || undefined
     );
-    tableData.value = res.data || [];
+    tableData.value = (res.data || []).map(toPodRow);
     lastFetchedEnv.value = searchForm.env;
     lastFetchedNamespace.value = searchForm.namespaces.join(",");
     clearTableSelection();
@@ -2268,6 +2279,41 @@ const fetchPods = async () => {
 
 onMounted(async () => {
   await fetchEnvOptions();
+});
+
+// 回到页面时,全局的集群 / 命名空间在别的页面换过就跟过来,原来有查询结果的按新条件重查一次。
+// 本页的命名空间可以多选,全局只记第一个:第一个和全局的一样就算没变
+const syncSearchFromStore = async () => {
+  const env = searchStore.env;
+  const storeNs = searchStore.namespace || "";
+  if (!env || !envOptions.value.includes(env)) return;
+  const hadResult = tableData.value.length > 0;
+  if (env !== searchForm.env) {
+    // fetchNamespaceOptions 按新集群过滤已选的命名空间:先换成全局的
+    searchForm.namespaces = storeNs ? [storeNs] : [];
+    await handleEnvChange(env);
+  } else if (storeNs !== (searchForm.namespaces[0] ?? "")) {
+    // 全局为空 = 全部命名空间(和第一次打开本页时一样)
+    if (storeNs && !nsOptions.value.includes(storeNs)) return;
+    handleNamespaceChange(storeNs ? [storeNs] : []);
+  } else {
+    return;
+  }
+  if (hadResult) await handleQuery();
+};
+
+// 页面开了 keep-alive:离开时关掉弹窗(日志、运行配置弹窗由子组件自己关),回来时同步集群 / 命名空间
+usePageKeepAlive({
+  onLeave() {
+    createDialogVisible.value = false;
+    createUpdateMethodDialogVisible.value = false;
+    editDialogVisible.value = false;
+    editUpdateMethodDialogVisible.value = false;
+    resultDialogVisible.value = false;
+  },
+  onReturn() {
+    syncSearchFromStore();
+  }
 });
 
 watch(createDialogVisible, visible => {

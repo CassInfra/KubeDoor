@@ -117,7 +117,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, shallowRef } from "vue";
+import {
+  computed,
+  onBeforeUnmount,
+  onDeactivated,
+  reactive,
+  ref,
+  shallowRef
+} from "vue";
 import dayjs from "dayjs";
 import { CopyDocument, Refresh, Search } from "@element-plus/icons-vue";
 import { getRuntimeConfig, type RuntimeConfigResult } from "@/api/monit";
@@ -365,6 +372,11 @@ function reset() {
 }
 
 onBeforeUnmount(stopTimer);
+
+// 所在页面被 keep-alive 缓存时离开页面:append-to-body 的弹窗不会跟着页面隐藏,要关掉
+onDeactivated(() => {
+  visible.value = false;
+});
 
 defineExpose({ open });
 </script>

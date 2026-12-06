@@ -552,145 +552,17 @@
       </template>
     </el-dialog>
 
-    <!-- Pod日志查看弹窗（复用 monit/index.vue 实现） -->
-    <el-dialog
-      v-model="logDialogVisible"
-      width="99%"
-      top="0.5vh"
-      :style="{ 'padding-top': '7px' }"
-      :close-on-click-modal="false"
-      @close="stopLogStream"
-    >
-      <template #header>
-        <div class="log-dialog-header">
-          <div class="log-controls-header">
-            <el-button
-              v-if="!isLogConnected"
-              type="primary"
-              size="small"
-              :loading="logConnecting"
-              @click="startLogStream"
-            >
-              开始查看日志
-            </el-button>
-            <el-button v-else type="danger" size="small" @click="stopLogStream">
-              停止查看
-            </el-button>
-            <el-button size="small" @click="clearLogs">清空日志</el-button>
-            <el-button size="small" @click="scrollToBottom"
-              >滚动到底部</el-button
-            >
-            <div class="log-status">
-              <span
-                :class="{
-                  'status-connected': isLogConnected,
-                  'status-disconnected': !isLogConnected
-                }"
-              >
-                {{ isLogConnected ? "已连接" : "未连接" }}
-              </span>
-            </div>
-            <!-- 日志搜索功能 -->
-            <div class="log-search-container">
-              <el-input
-                v-model="searchKeyword"
-                placeholder="搜索日志内容"
-                size="small"
-                style="width: 200px; margin-right: 8px"
-                @keyup.enter="() => performSearch(true)"
-              >
-                <template #append>
-                  <el-button size="small" @click="() => performSearch(true)">
-                    搜索
-                  </el-button>
-                </template>
-              </el-input>
-              <el-button
-                size="small"
-                :type="isFilterMode ? 'primary' : 'default'"
-                :disabled="!searchKeyword.trim() || totalMatches === 0"
-                @click="toggleFilterMode"
-              >
-                {{ isFilterMode ? "取消筛选" : "筛选" }}
-              </el-button>
-              <span v-if="totalMatches > 0" class="search-info">
-                {{ currentMatchIndex + 1 }}/{{ totalMatches }}
-              </span>
-              <el-button
-                size="small"
-                :disabled="totalMatches === 0"
-                @click="goToPreviousMatch"
-              >
-                上一个
-              </el-button>
-              <el-button
-                size="small"
-                :disabled="totalMatches === 0"
-                @click="goToNextMatch"
-              >
-                下一个
-              </el-button>
-              <el-button size="small" type="warning" @click="getPreviousLogs">
-                重启前日志
-              </el-button>
-            </div>
-          </div>
-          <span class="dialog-title"
-            >Pod日志: {{ currentPodInfo.env }}【{{
-              currentPodInfo.namespace
-            }}】{{ currentPodInfo.name }}</span
-          >
-        </div>
-      </template>
-      <div class="log-container">
-        <div
-          ref="logContentRef"
-          v-loading="logConnecting"
-          class="log-content"
-          element-loading-text="正在连接日志流..."
-          @scroll="handleScroll"
-        >
-          <div v-if="logMessages.length === 0" class="no-logs">
-            暂无日志数据
-          </div>
-          <div
-            v-for="(message, index) in filteredLogMessages"
-            :key="getLogKey(message, index)"
-            class="log-line"
-            :class="{
-              'log-error':
-                message.includes('ERROR') || message.includes('Exception'),
-              'log-warn': message.includes('WARN'),
-              'log-info': message.includes('INFO')
-            }"
-            v-html="
-              highlightSearchKeyword(message, getOriginalIndex(message, index))
-            "
-          />
-        </div>
-      </div>
-    </el-dialog>
+    <!-- Pod 日志查看:统一组件(关弹窗、离开页面、卸载时都会关掉日志流) -->
+    <PodLogViewer ref="logViewerRef" />
   </div>
 </template>
 
 <script setup lang="ts">
-import {
-  ref,
-  reactive,
-  computed,
-  onMounted,
-  nextTick,
-  watch,
-  onBeforeUnmount
-} from "vue";
+import { ref, reactive, computed, onMounted, nextTick, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { Refresh, ArrowDown } from "@element-plus/icons-vue";
 import { getAgentNames } from "@/api/istio";
-import {
-  getPromNamespace,
-  getPodPreviousLogs,
-  createPodLogStreamUrl
-} from "@/api/monit";
+import { getPromNamespace } from "@/api/monit";
 import { modifyPod, deletePod } from "@/api/alarm";
 import {
   getStatefulSetList,
@@ -709,7 +581,8 @@ import type * as Monaco from "monaco-editor";
 import { useMonacoLoader } from "../utils/useMonacoLoader";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
-import { AnsiUp } from "ansi_up";
+import PodLogViewer from "@/views/monit/components/PodLogViewer.vue";
+import { usePageKeepAlive } from "../utils/usePageKeepAlive";
 
 defineOptions({
   name: "StatefulSetManager"
@@ -732,20 +605,8 @@ const tableData = ref<any[]>([]);
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);
 
-// 日志查看相关（复用 monit/index.vue）
-const logDialogVisible = ref(false);
-const logMessages = ref<string[]>([]);
-const isLogConnected = ref(false);
-const logConnecting = ref(false);
-const logSocket = ref<WebSocket | null>(null);
-const logContentRef = ref<HTMLElement | null>(null);
-const isUserScrolling = ref(false);
-const currentPodInfo = ref({
-  name: "",
-  env: "",
-  namespace: "",
-  deployment: ""
-});
+// 日志查看:统一使用 PodLogViewer 组件
+const logViewerRef = ref<InstanceType<typeof PodLogViewer> | null>(null);
 
 const createDialogVisible = ref(false);
 const createSaveLoading = ref(false);
@@ -1256,322 +1117,15 @@ const handleDelete = async (row: any) => {
   }
 };
 
-// 日志查看入口（适配本页参数形式）
+// 日志查看入口:Pod 明细里的「日志」
 const handleViewLogs = (row: any, pod: any) => {
-  currentPodInfo.value = {
-    name: pod.name,
+  logViewerRef.value?.openForPod({
     env: row.env,
     namespace: row.namespace,
-    deployment: row.name
-  };
-  logMessages.value = [];
-  logDialogVisible.value = true;
-  document.body.style.overflow = "hidden";
-};
-
-const startLogStream = () => {
-  if (logSocket.value) {
-    logSocket.value.close();
-  }
-  logConnecting.value = true;
-  logMessages.value = [];
-  const wsUrl = createPodLogStreamUrl(
-    currentPodInfo.value.env,
-    currentPodInfo.value.namespace,
-    currentPodInfo.value.name
-  );
-  logSocket.value = new WebSocket(wsUrl);
-  logSocket.value.onopen = () => {
-    logConnecting.value = false;
-    isLogConnected.value = true;
-    ElMessage.success("日志连接成功");
-  };
-  logSocket.value.onmessage = event => {
-    if (event.data && event.data.trim()) {
-      logMessages.value.push(event.data);
-    }
-    if (logMessages.value.length > 1000) {
-      logMessages.value = logMessages.value.slice(-800);
-    }
-    nextTick(() => {
-      if (!isUserScrolling.value || isAtBottom()) {
-        scrollToBottom();
-      }
-    });
-  };
-  logSocket.value.onerror = error => {
-    console.error("WebSocket错误:", error);
-    logConnecting.value = false;
-    isLogConnected.value = false;
-    ElMessage.error("日志连接失败");
-  };
-  logSocket.value.onclose = () => {
-    logConnecting.value = false;
-    isLogConnected.value = false;
-  };
-};
-
-const stopLogStream = () => {
-  if (logSocket.value) {
-    logSocket.value.close();
-    logSocket.value = null;
-  }
-  isLogConnected.value = false;
-};
-
-const clearLogs = () => {
-  logMessages.value = [];
-};
-
-const scrollToBottom = () => {
-  if (logContentRef.value) {
-    logContentRef.value.scrollTop = logContentRef.value.scrollHeight;
-    isUserScrolling.value = false;
-  }
-};
-
-const isAtBottom = () => {
-  if (!logContentRef.value) return false;
-  const { scrollTop, scrollHeight, clientHeight } = logContentRef.value;
-  return scrollTop + clientHeight >= scrollHeight - 10;
-};
-
-const handleScroll = () => {
-  if (!logContentRef.value) return;
-  if (!isAtBottom()) {
-    isUserScrolling.value = true;
-  } else {
-    isUserScrolling.value = false;
-  }
-};
-
-// 搜索/筛选相关
-const searchKeyword = ref("");
-const searchMatches = ref<number[]>([]);
-const currentMatchIndex = ref(-1);
-const totalMatches = ref(0);
-const isFilterMode = ref(false);
-
-const filteredLogMessages = computed(() => {
-  if (!isFilterMode.value || !searchKeyword.value.trim()) {
-    return logMessages.value;
-  }
-  const keyword = searchKeyword.value.toLowerCase();
-  return logMessages.value.filter(m => m.toLowerCase().includes(keyword));
-});
-
-const getLogKey = (message: string, index: number) => {
-  if (isFilterMode.value) {
-    return `${message.slice(0, 50)}-${index}`;
-  }
-  return index;
-};
-
-const getOriginalIndex = (message: string, filteredIndex: number) => {
-  if (!isFilterMode.value) return filteredIndex;
-  return logMessages.value.findIndex(msg => msg === message);
-};
-
-const getFilteredIndex = (originalIndex: number) => {
-  if (!isFilterMode.value) return originalIndex;
-  const targetMessage = logMessages.value[originalIndex];
-  return filteredLogMessages.value.findIndex(msg => msg === targetMessage);
-};
-
-const toggleFilterMode = () => {
-  isFilterMode.value = !isFilterMode.value;
-  if (isFilterMode.value && searchKeyword.value.trim()) {
-    performSearch(true);
-  }
-};
-
-// ANSI 转 HTML
-const ansiUp = new AnsiUp();
-ansiUp.escape_html = true;
-ansiUp.use_classes = false;
-const convertAnsiToHtml = (message: string) => ansiUp.ansi_to_html(message);
-
-const highlightSearchKeyword = (message: string, index: number) => {
-  let processedMessage = convertAnsiToHtml(message);
-  if (!searchKeyword.value.trim()) return processedMessage;
-  const keyword = searchKeyword.value;
-  let isCurrentMatch = false;
-  if (isFilterMode.value) {
-    const filteredIndex = getFilteredIndex(index);
-    isCurrentMatch =
-      searchMatches.value[currentMatchIndex.value] === filteredIndex;
-  } else {
-    isCurrentMatch = searchMatches.value[currentMatchIndex.value] === index;
-  }
-  if (!message.toLowerCase().includes(keyword.toLowerCase())) {
-    return processedMessage;
-  }
-  const regex = new RegExp(
-    `(${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`,
-    "gi"
-  );
-  const highlightClass = isCurrentMatch
-    ? "search-highlight-current"
-    : "search-highlight";
-  return processedMessage.replace(
-    regex,
-    `<span class="${highlightClass}">$1</span>`
-  );
-};
-
-const performSearch = (forceFirstMatch = false) => {
-  if (!searchKeyword.value.trim()) {
-    searchMatches.value = [];
-    currentMatchIndex.value = -1;
-    totalMatches.value = 0;
-    return;
-  }
-  let currentMatchContent = "";
-  if (currentMatchIndex.value >= 0 && searchMatches.value.length > 0) {
-    const currentLineIndex = searchMatches.value[currentMatchIndex.value];
-    const targetMessages = isFilterMode.value
-      ? filteredLogMessages.value
-      : logMessages.value;
-    if (currentLineIndex < targetMessages.length) {
-      currentMatchContent = targetMessages[currentLineIndex];
-    }
-  }
-  const matches: number[] = [];
-  const keyword = searchKeyword.value.toLowerCase();
-  const targetMessages = isFilterMode.value
-    ? filteredLogMessages.value
-    : logMessages.value;
-  targetMessages.forEach((message, index) => {
-    if (message.toLowerCase().includes(keyword)) matches.push(index);
+    pod: pod.name,
+    containers: pod.containers
   });
-  searchMatches.value = matches;
-  totalMatches.value = matches.length;
-  let newMatchIndex = 0;
-  if (matches.length > 0) {
-    if (forceFirstMatch) {
-      newMatchIndex = 0;
-    } else if (currentMatchContent) {
-      const sameContentIndex = matches.findIndex(
-        matchIndex => targetMessages[matchIndex] === currentMatchContent
-      );
-      if (sameContentIndex >= 0) {
-        newMatchIndex = sameContentIndex;
-      } else {
-        const oldLineIndex = searchMatches.value[currentMatchIndex.value] || 0;
-        let closestIndex = 0;
-        let minDiff = Infinity;
-        matches.forEach((idx, i) => {
-          const diff = Math.abs(idx - oldLineIndex);
-          if (diff < minDiff) {
-            minDiff = diff;
-            closestIndex = i;
-          }
-        });
-        newMatchIndex = closestIndex;
-      }
-    }
-    currentMatchIndex.value = newMatchIndex;
-    if (forceFirstMatch || !currentMatchContent) {
-      scrollToMatch(matches[newMatchIndex]);
-    }
-  } else {
-    currentMatchIndex.value = -1;
-  }
 };
-
-const goToPreviousMatch = () => {
-  if (searchMatches.value.length === 0) return;
-  currentMatchIndex.value =
-    currentMatchIndex.value > 0
-      ? currentMatchIndex.value - 1
-      : searchMatches.value.length - 1;
-  scrollToMatch(searchMatches.value[currentMatchIndex.value]);
-};
-
-const goToNextMatch = () => {
-  if (searchMatches.value.length === 0) return;
-  currentMatchIndex.value =
-    currentMatchIndex.value < searchMatches.value.length - 1
-      ? currentMatchIndex.value + 1
-      : 0;
-  scrollToMatch(searchMatches.value[currentMatchIndex.value]);
-};
-
-const getPreviousLogs = async () => {
-  if (
-    !currentPodInfo.value.name ||
-    !currentPodInfo.value.env ||
-    !currentPodInfo.value.namespace
-  ) {
-    ElMessage.warning("缺少Pod信息，无法获取重启前日志");
-    return;
-  }
-  try {
-    stopLogStream();
-    clearLogs();
-    logConnecting.value = true;
-    const data = await getPodPreviousLogs(
-      currentPodInfo.value.env,
-      currentPodInfo.value.namespace,
-      currentPodInfo.value.name,
-      400
-    );
-    if (data.success && data.message) {
-      const logLines = data.message
-        .split("\n")
-        .filter(line => line.trim() !== "");
-      logMessages.value = logLines;
-      ElMessage.success("重启前日志获取成功");
-      nextTick(() => scrollToBottom());
-    } else {
-      ElMessage.warning(data.message || "获取重启前日志失败");
-    }
-  } catch (error: any) {
-    console.error("获取重启前日志失败:", error);
-    ElMessage.error(`获取重启前日志失败: ${error.message}`);
-  } finally {
-    logConnecting.value = false;
-  }
-};
-
-const scrollToMatch = (lineIndex: number) => {
-  if (!logContentRef.value) return;
-  const logLines = logContentRef.value.querySelectorAll(".log-line");
-  if (logLines[lineIndex]) {
-    const targetElement = logLines[lineIndex] as HTMLElement;
-    const containerHeight = logContentRef.value.clientHeight;
-    const elementTop = targetElement.offsetTop;
-    const elementHeight = targetElement.offsetHeight;
-    const scrollTop = elementTop - containerHeight / 2 + elementHeight / 2;
-    logContentRef.value.scrollTo({
-      top: Math.max(0, scrollTop),
-      behavior: "smooth"
-    });
-  }
-};
-
-watch(
-  logContentRef,
-  newRef => {
-    if (newRef) newRef.addEventListener("scroll", handleScroll);
-  },
-  { immediate: true }
-);
-
-watch(
-  logMessages,
-  () => {
-    if (searchKeyword.value.trim()) performSearch();
-  },
-  { deep: true }
-);
-
-onBeforeUnmount(() => {
-  if (logContentRef.value) {
-    logContentRef.value.removeEventListener("scroll", handleScroll);
-  }
-  document.body.style.overflow = "";
-});
 
 const handleIsolatePod = async (row: any, pod: any) => {
   try {
@@ -1644,6 +1198,36 @@ watch(editDialogVisible, visible => {
   if (!visible && yamlEditor) {
     yamlEditor.dispose();
     yamlEditor = null;
+  }
+});
+
+// 回到页面时,全局的集群 / 命名空间在别的页面换过就跟过来。
+// 本页选了集群 / 命名空间就会查询(切换集群、命名空间都是这样),跟过来后照样查一次
+const syncSearchFromStore = async () => {
+  const env = searchStore.env;
+  const ns = searchStore.namespace || "";
+  if (!env || !envOptions.value.includes(env)) return;
+  if (env !== searchForm.env) {
+    searchForm.env = env;
+    // getNsOptions 优先用全局的命名空间,新集群没有时取第一个,取到后查询
+    await handleEnvChange(env);
+  } else if (ns && ns !== searchForm.ns && nsOptions.value.includes(ns)) {
+    // 全局命名空间为空(别的页面选了全部命名空间)时不跟,和第一次打开本页一样
+    searchForm.ns = ns;
+    await handleSearch();
+  }
+};
+
+// 页面开了 keep-alive:离开时关掉弹窗(日志弹窗由 PodLogViewer 自己关),回来时同步集群 / 命名空间
+usePageKeepAlive({
+  onLeave() {
+    createDialogVisible.value = false;
+    createUpdateMethodDialogVisible.value = false;
+    editDialogVisible.value = false;
+    updateMethodDialogVisible.value = false;
+  },
+  onReturn() {
+    syncSearchFromStore();
   }
 });
 
@@ -1757,10 +1341,6 @@ onMounted(async () => {
   color: #606266;
 }
 
-.log-toolbar {
-  display: none;
-}
-
 .ellipsis-text {
   overflow: hidden;
   text-align: left;
@@ -1769,153 +1349,7 @@ onMounted(async () => {
 }
 </style>
 
-<style scoped>
-.log-container {
-  display: flex;
-  flex-direction: column;
-  height: 92vh;
-}
-
-.log-dialog-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  min-height: 28px;
-  padding: 4px 0;
-  margin: 0;
-}
-
-.dialog-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: #303133;
-}
-
-.log-controls-header {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-}
-
-.log-controls-header .el-button {
-  height: 24px !important;
-  padding: 4px 8px !important;
-  font-size: 11px !important;
-}
-
-.log-status {
-  margin-left: 12px;
-}
-
-.status-connected {
-  font-weight: bold;
-  color: #67c23a;
-}
-
-.status-disconnected {
-  font-weight: bold;
-  color: #f56c6c;
-}
-
-.log-content {
-  flex: 1;
-  padding: 16px;
-  overflow-y: auto;
-  font-family: Consolas, Monaco, "Courier New", monospace;
-  font-size: 13px;
-  line-height: 1.4;
-  color: #d4d4d4;
-  word-break: break-all;
-  white-space: pre-wrap;
-  background-color: #1e1e1e;
-  border-radius: 4px;
-}
-
-.no-logs {
-  padding: 40px 0;
-  font-size: 14px;
-  color: #909399;
-  text-align: center;
-}
-
-.log-line {
-  padding: 2px 0;
-  margin-bottom: 2px;
-}
-
-.log-error {
-  padding: 2px 4px;
-  color: #f56c6c;
-  background-color: rgb(245 108 108 / 10%);
-  border-radius: 2px;
-}
-
-.log-warn {
-  padding: 2px 4px;
-  color: #e6a23c;
-  background-color: rgb(230 162 60 / 10%);
-  border-radius: 2px;
-}
-
-.log-info {
-  color: #409eff;
-}
-
-.log-search-container {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin-left: 16px;
-}
-
-.log-search-container .el-button {
-  height: 24px !important;
-  padding: 4px 8px !important;
-  font-size: 11px !important;
-}
-
-.search-info {
-  font-size: 12px;
-  color: #606266;
-  white-space: nowrap;
-}
-</style>
-
 <style>
-@keyframes pulse {
-  0% {
-    box-shadow: 0 0 4px rgb(255 102 0 / 80%);
-  }
-
-  50% {
-    box-shadow: 0 0 8px rgb(255 102 0 / 100%);
-  }
-
-  100% {
-    box-shadow: 0 0 4px rgb(255 102 0 / 80%);
-  }
-}
-
-.search-highlight {
-  padding: 1px 3px;
-  font-weight: bold;
-  color: #000 !important;
-  background-color: #ff0 !important;
-  border-radius: 3px;
-  box-shadow: 0 0 2px rgb(255 255 0 / 50%);
-}
-
-.search-highlight-current {
-  padding: 1px 3px;
-  font-weight: bold;
-  color: #fff !important;
-  background-color: #f60 !important;
-  border-radius: 3px;
-  box-shadow: 0 0 4px rgb(255 102 0 / 80%);
-  animation: pulse 1s infinite;
-}
-
 /* 优化日志弹窗的标题栏样式 */
 .el-dialog__header {
   position: relative !important;
@@ -1947,6 +1381,4 @@ onMounted(async () => {
   font-size: 12px !important;
   line-height: 1.2 !important;
 }
-
-/* 搜索高亮样式（非 scoped） */
 </style>

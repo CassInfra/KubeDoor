@@ -544,6 +544,7 @@ import { useSearchStoreHook } from "@/store/modules/search";
 import { usePermission } from "@/utils/usePermission";
 import type * as Monaco from "monaco-editor";
 import { useMonacoLoader } from "../utils/useMonacoLoader";
+import { usePageKeepAlive } from "../utils/usePageKeepAlive";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 
@@ -1338,6 +1339,37 @@ const formatCreationTime = (timestamp: string) => {
 // 页面初始化
 onMounted(async () => {
   await getEnvOptions();
+});
+
+// 回到页面时,全局的集群 / 命名空间在别的页面换过就跟过来,原来有查询结果的按新条件重查一次
+const syncSearchFromStore = async () => {
+  const env = searchStore.env;
+  const ns = searchStore.namespace || "";
+  if (!env || !envOptions.value.includes(env)) return;
+  const hadResult = tableData.value.length > 0;
+  if (env !== searchForm.env) {
+    // getNsOptions 优先用全局的命名空间,新集群没有时取第一个
+    await handleEnvChange(env);
+  } else if (ns && ns !== searchForm.ns && nsOptions.value.includes(ns)) {
+    // 全局命名空间为空(别的页面选了全部命名空间)时不跟:本页默认不查全部命名空间
+    handleNamespaceChange(ns);
+  } else {
+    return;
+  }
+  if (hadResult) await handleSearch();
+};
+
+// 页面开了 keep-alive:离开时关掉弹窗,回来时同步集群 / 命名空间
+usePageKeepAlive({
+  onLeave() {
+    editDialogVisible.value = false;
+    updateMethodDialogVisible.value = false;
+    createDialogVisible.value = false;
+    createUpdateMethodDialogVisible.value = false;
+  },
+  onReturn() {
+    syncSearchFromStore();
+  }
 });
 </script>
 

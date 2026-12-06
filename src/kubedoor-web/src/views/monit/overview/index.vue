@@ -193,15 +193,7 @@ import {
 import { useIntervalFn } from "@vueuse/core";
 import dayjs from "dayjs";
 import { ElMessage } from "element-plus";
-import * as echarts from "echarts/core";
-import { PieChart, BarChart } from "echarts/charts";
-import {
-  TooltipComponent,
-  LegendComponent,
-  GridComponent,
-  TitleComponent
-} from "echarts/components";
-import { CanvasRenderer } from "echarts/renderers";
+import type { ECharts } from "echarts/core";
 import {
   getPromOverview,
   getAlertDaily,
@@ -214,16 +206,14 @@ import {
   type PromOverviewMetrics
 } from "@/api/overview";
 import { getPromEnv } from "@/api/monit";
+import { usePageKeepAlive } from "../utils/usePageKeepAlive";
 
-echarts.use([
-  PieChart,
-  BarChart,
-  TooltipComponent,
-  LegendComponent,
-  GridComponent,
-  TitleComponent,
-  CanvasRenderer
-]);
+defineOptions({
+  name: "K8sOverview"
+});
+
+// echarts 在 onMounted 里动态加载(见 ./echarts.ts),卡片区不用等它
+type EchartsLib = (typeof import("./echarts"))["echarts"];
 
 const createPromOverviewMetrics = (): PromOverviewMetrics => ({
   clusters: 0,
@@ -274,8 +264,17 @@ const eventTop10 = ref<EventTopItem[]>([]);
 const alertDaily = ref<AlertDailyItem[]>([]);
 const eventPieRef = ref<HTMLDivElement>();
 const alertBarRef = ref<HTMLDivElement>();
-let eventPieChart: echarts.ECharts | null = null;
-let alertBarChart: echarts.ECharts | null = null;
+let echartsLib: EchartsLib | null = null;
+let eventPieChart: ECharts | null = null;
+let alertBarChart: ECharts | null = null;
+// 已经取到过数据:图表模块先加载完时等数据,数据先到时等模块
+let chartDataReady = false;
+// 页面不在前台(被 keep-alive 缓存)时没画的图,回来时补画
+let chartsPending = false;
+// 页面在前台:离开(keep-alive 缓存)或卸载后为 false,不再画图、不跑自动刷新
+let active = true;
+// 上次成功取数的时间(本机时钟),判断回到页面 / 标签页重新可见时要不要立即刷新
+let lastFetchAt = 0;
 
 const isFetching = ref(false);
 const autoRefresh = ref(true);
@@ -481,9 +480,9 @@ const legendDotStyle = (idx: number) => {
 };
 
 const renderEventPie = () => {
-  if (!eventPieRef.value) return;
+  if (!echartsLib || !eventPieRef.value) return;
   if (!eventPieChart) {
-    eventPieChart = echarts.init(eventPieRef.value);
+    eventPieChart = echartsLib.init(eventPieRef.value);
   }
 
   const data = eventTop10.value.map((item, idx) => ({
@@ -543,9 +542,10 @@ const renderEventPie = () => {
 };
 
 const renderAlertDailyBar = () => {
-  if (!alertBarRef.value) return;
+  const lib = echartsLib;
+  if (!lib || !alertBarRef.value) return;
   if (!alertBarChart) {
-    alertBarChart = echarts.init(alertBarRef.value);
+    alertBarChart = lib.init(alertBarRef.value);
   }
   const categories = alertDaily.value.map(item => item.day_label);
   const days = alertDaily.value.map(item => item.day);
@@ -590,14 +590,14 @@ const renderAlertDailyBar = () => {
         barWidth: 18,
         itemStyle: {
           borderRadius: [6, 6, 0, 0],
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+          color: new lib.graphic.LinearGradient(0, 0, 0, 1, [
             { offset: 0, color: "#38bdf8" },
             { offset: 1, color: "#6366f1" }
           ])
         },
         emphasis: {
           itemStyle: {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            color: new lib.graphic.LinearGradient(0, 0, 0, 1, [
               { offset: 0, color: "#a78bfa" },
               { offset: 1, color: "#6366f1" }
             ])
@@ -606,6 +606,28 @@ const renderAlertDailyBar = () => {
       }
     ]
   });
+};
+
+const renderCharts = () => {
+  if (!echartsLib || !chartDataReady) return;
+  // 页面被缓存时容器不在文档里,量不到尺寸,回到页面再画
+  if (!active) {
+    chartsPending = true;
+    return;
+  }
+  chartsPending = false;
+  renderEventPie();
+  renderAlertDailyBar();
+};
+
+const loadCharts = async () => {
+  try {
+    const mod = await import("./echarts");
+    echartsLib = mod.echarts;
+    renderCharts();
+  } catch (error) {
+    console.error("加载图表组件失败:", error);
+  }
 };
 
 const resizeCharts = () => {
@@ -708,9 +730,10 @@ const fetchAllData = async () => {
       env: (item as any).env ?? (item as any).k8s ?? ""
     }));
     alertDaily.value = dailyRes.data ?? [];
+    lastFetchAt = Date.now();
+    chartDataReady = true;
     await nextTick();
-    renderEventPie();
-    renderAlertDailyBar();
+    renderCharts();
   } catch (error) {
     console.error(error);
     ElMessage.error("获取资源总览数据失败");
@@ -731,15 +754,32 @@ const { pause, resume } = useIntervalFn(
   { immediate: false }
 );
 
-watch([autoRefresh, intervalMs], () => {
+// 自动刷新只在页面显示着、浏览器标签页可见时跑
+const syncAutoRefresh = () => {
   pause();
-  if (autoRefresh.value) {
+  if (autoRefresh.value && active && !document.hidden) {
     resume();
   }
-});
+};
 
-onMounted(async () => {
-  window.addEventListener("resize", resizeCharts);
+const isStale = () => Date.now() - lastFetchAt >= intervalMs.value;
+
+// 标签页隐藏时暂停自动刷新;重新可见时如果已经过了刷新间隔,立即补刷一次
+const onVisibilityChange = () => {
+  if (!active) return;
+  if (document.hidden) {
+    pause();
+    return;
+  }
+  if (autoRefresh.value && isStale()) {
+    fetchAllData();
+  }
+  syncAutoRefresh();
+};
+
+watch([autoRefresh, intervalMs], syncAutoRefresh);
+
+const loadEnvList = async () => {
   try {
     const envRes = await getPromEnv();
     if (envRes.data) {
@@ -748,15 +788,48 @@ onMounted(async () => {
   } catch (error) {
     console.error("Failed to fetch env list:", error);
   }
-  await fetchAllData();
-  if (autoRefresh.value) {
-    resume();
+};
+
+onMounted(async () => {
+  window.addEventListener("resize", resizeCharts);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  // 图表模块单独加载,卡片区先显示
+  loadCharts();
+  // 集群列表只给下拉框用,总览数据按选中的集群取(默认全部集群),两者一起请求
+  await Promise.all([loadEnvList(), fetchAllData()]);
+  syncAutoRefresh();
+});
+
+// 页面开了 keep-alive:离开时停掉自动刷新和监听,回来时按需刷新
+usePageKeepAlive({
+  onLeave() {
+    active = false;
+    pause();
+    window.removeEventListener("resize", resizeCharts);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  },
+  onReturn() {
+    active = true;
+    window.addEventListener("resize", resizeCharts);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    // 离开期间窗口大小可能变了;离开期间到达、还没画的数据补画
+    resizeCharts();
+    if (chartsPending) {
+      renderCharts();
+    }
+    // 距上次刷新超过刷新间隔才立即刷新(和自动刷新开关无关:原来每次进入页面都会重新取数)
+    if (isStale()) {
+      fetchAllData();
+    }
+    syncAutoRefresh();
   }
 });
 
 onBeforeUnmount(() => {
+  active = false;
   pause();
   window.removeEventListener("resize", resizeCharts);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   destroyCharts();
 });
 </script>

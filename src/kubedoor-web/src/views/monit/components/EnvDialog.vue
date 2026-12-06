@@ -195,7 +195,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, shallowRef, watch } from "vue";
+import { computed, onDeactivated, reactive, ref, shallowRef, watch } from "vue";
 import {
   Box,
   CopyDocument,
@@ -386,6 +386,11 @@ function reset() {
   keyword.value = "";
   revealed.value = new Set();
 }
+
+// 所在页面被 keep-alive 缓存时离开页面:append-to-body 的弹窗不会跟着页面隐藏,要关掉
+onDeactivated(() => {
+  visible.value = false;
+});
 
 defineExpose({ open });
 </script>

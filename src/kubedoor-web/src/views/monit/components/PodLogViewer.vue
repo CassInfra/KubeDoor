@@ -169,7 +169,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onDeactivated,
+  ref,
+  watch
+} from "vue";
 import { ElMessage } from "element-plus";
 import { useThrottleFn, useDebounceFn } from "@vueuse/core";
 import { AnsiUp } from "ansi_up";
@@ -875,6 +882,15 @@ onBeforeUnmount(() => {
   }
   stopLogStream();
   document.body.style.overflow = "";
+});
+
+// 所在页面被 keep-alive 缓存时离开页面:组件不卸载,要在这里关掉弹窗和日志流
+onDeactivated(() => {
+  if (logDialogVisible.value) {
+    closeLogDialog();
+  } else {
+    stopLogStream();
+  }
 });
 </script>
 
