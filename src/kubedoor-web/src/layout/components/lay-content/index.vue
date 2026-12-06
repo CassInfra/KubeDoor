@@ -74,6 +74,16 @@ const getSectionStyle = computed(() => {
   ];
 });
 
+/** 新页面进场时把内容区滚动条放回顶部(旧页面不再先离场清空容器,滚动位置不会自己归零) */
+function resetMainScroll() {
+  const wrap = document.querySelector(".app-main .el-scrollbar__wrap");
+  if (wrap) wrap.scrollTop = 0;
+}
+
+/**
+ * 页面切换过渡:不用 out-in,旧页面立即隐藏(fade-transform-leave-active 是 display: none),
+ * 新页面同时挂载并做 0.1s 淡入,见 style/transition.scss。
+ */
 const transitionMain = defineComponent({
   props: {
     route: {
@@ -82,22 +92,12 @@ const transitionMain = defineComponent({
     }
   },
   render() {
-    const transitionName =
-      transitions.value(this.route)?.name || "fade-transform";
-    const enterTransition = transitions.value(this.route)?.enterTransition;
-    const leaveTransition = transitions.value(this.route)?.leaveTransition;
     return h(
       Transition,
       {
-        name: enterTransition ? "pure-classes-transition" : transitionName,
-        enterActiveClass: enterTransition
-          ? `animate__animated ${enterTransition}`
-          : undefined,
-        leaveActiveClass: leaveTransition
-          ? `animate__animated ${leaveTransition}`
-          : undefined,
-        mode: "out-in",
-        appear: true
+        name: transitions.value(this.route)?.name || "fade-transform",
+        appear: true,
+        onBeforeEnter: resetMainScroll
       },
       {
         default: () => [this.$slots.default()]

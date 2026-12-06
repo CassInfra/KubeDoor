@@ -111,17 +111,16 @@ watch(
 </script>
 
 <template>
+  <!-- 面包屑不做进出场动画:切菜单时直接换成新路径 -->
   <el-breadcrumb class="!leading-[50px] select-none" separator="/">
-    <transition-group name="breadcrumb">
-      <el-breadcrumb-item
-        v-for="item in levelList"
-        :key="item.path"
-        class="!inline !items-stretch"
-      >
-        <a @click.prevent="handleLink(item)">
-          {{ transformI18n(item.meta.title) }}
-        </a>
-      </el-breadcrumb-item>
-    </transition-group>
+    <el-breadcrumb-item
+      v-for="item in levelList"
+      :key="item.path"
+      class="!inline !items-stretch"
+    >
+      <a @click.prevent="handleLink(item)">
+        {{ transformI18n(item.meta.title) }}
+      </a>
+    </el-breadcrumb-item>
   </el-breadcrumb>
 </template>

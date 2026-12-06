@@ -9,36 +9,20 @@
   opacity: 0;
 }
 
-/* fade-transform */
-.fade-transform-leave-active,
+/*
+ * fade-transform:页面切换。旧页面立即隐藏,不等离场动画;新页面只做 0.1s 淡入。
+ * 以前是 out-in + 0.5s 位移淡出 / 淡入,每次切菜单光动画就要约 1 秒,新页面的请求也被推迟。
+ */
+.fade-transform-leave-active {
+  display: none;
+}
+
 .fade-transform-enter-active {
-  transition: all 0.5s;
+  transition: opacity 0.1s ease-out;
 }
 
 .fade-transform-enter-from {
   opacity: 0;
-  transform: translateX(-30px);
-}
-
-.fade-transform-leave-to {
-  opacity: 0;
-  transform: translateX(30px);
-}
-
-/* breadcrumb transition */
-.breadcrumb-enter-active {
-  transition: all 0.4s;
-}
-
-.breadcrumb-leave-active {
-  position: absolute;
-  transition: all 0.3s;
-}
-
-.breadcrumb-enter-from,
-.breadcrumb-leave-active {
-  opacity: 0;
-  transform: translateX(20px);
 }
 
 /**

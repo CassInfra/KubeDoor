@@ -806,3 +806,20 @@ body[layout="mix"] {
     transition: none !important;
   }
 }
+
+/*
+ * 侧边栏和顶部菜单的菜单项不做颜色、背景、边框、箭头的过渡。
+ * 实测(Intel 核显,Chrome / Edge 走 GPU 光栅化):跨菜单分组切换时,这几个过渡让菜单里的
+ * SVG 图标每帧重绘,GPU 单次光栅化要 2 秒多,整页卡住不出帧;关掉后约 0.14 秒。
+ * 子菜单展开收起的过渡(el-collapse-transition)不受影响。
+ */
+.sidebar-container,
+.horizontal-header {
+  .el-menu-item,
+  .el-sub-menu,
+  .el-sub-menu__title,
+  .el-sub-menu__icon-arrow,
+  .is-active {
+    transition: none !important;
+  }
+}
