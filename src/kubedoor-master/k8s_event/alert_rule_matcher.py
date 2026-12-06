@@ -142,11 +142,11 @@ class AlertRuleMatcher:
         if ruleset is None:
             ruleset = self.ruleset
         if first_match(ruleset.ignore_rules, event) is not None:
-            logger.debug(f"事件被忽略: {event.get('eventUid')}")
+            logger.debug("事件被忽略: {}", event.get('eventUid'))
             return True, None
         index = first_match(ruleset.alert_rules, event)
         if index is None:
-            logger.debug(f"事件未匹配任何规则: {event.get('eventUid')}")
+            logger.debug("事件未匹配任何规则: {}", event.get('eventUid'))
             return False, None
         rule = ruleset.alert_rules[index]
         logger.info(f"事件匹配规则: {rule.get('name')} - {event.get('eventUid')}")

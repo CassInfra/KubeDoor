@@ -6,6 +6,7 @@
 import ast
 import asyncio
 import base64
+import json
 import pathlib
 import types
 import uuid
@@ -20,15 +21,16 @@ OSS_URL = 'https://uploader:S3cret-PW-9527@oss.example.com/kubedoor'
 
 
 class AgentSocket:
-    """假 agent:记下 master 发来的包,立即回成功。"""
+    """假 agent:记下 master 发来的包,立即回 reply(默认成功)。"""
 
     def __init__(self, client):
         self.client = client
         self.sent = []
+        self.reply = {'success': True, 'data': 'ok'}
 
     async def send_json(self, message):
         self.sent.append(message)
-        self.client['response_queue'][message['request_id']] = {'success': True, 'data': 'ok'}
+        self.client['response_queue'][message['request_id']] = self.reply
         self.client['response_events'][message['request_id']].set()
 
 
@@ -36,12 +38,13 @@ class AgentSocket:
 def master():
     """返回 (handler 所在的命名空间, 通用配置的当前值, agent 收到的包)"""
     parsed = ast.parse(MASTER_PATH.read_text(encoding='utf-8'))
-    body = [node for node in parsed.body if isinstance(node, ast.AsyncFunctionDef) and node.name == 'http_handler']
+    body = [node for node in parsed.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+            and node.name in ('http_handler', 'compact_json_response')]
     settings = {'oss_url': OSS_URL}
     client = {'online': True}
     client['ws'] = AgentSocket(client)
     namespace = {
-        'asyncio': asyncio, 'base64': base64, 'uuid': uuid, 'web': web, 'logger': logger,
+        'asyncio': asyncio, 'base64': base64, 'json': json, 'uuid': uuid, 'web': web, 'logger': logger,
         'clients': {'prod': client},
         'general_settings': types.SimpleNamespace(value=lambda name: settings[name]),
     }
@@ -99,3 +102,40 @@ async def test_other_requests_do_not_carry_oss_url(master):
     for path in ('/api/agent/pods', '/api/scale', '/api/podlist'):
         await forward(namespace, 'GET', path, params={'env': 'prod'})
         assert sent[-1]['path'] == path and 'oss_url' not in sent[-1]
+
+
+async def forward_raw(namespace, path, **kwargs):
+    app = web.Application()
+    app.router.add_route('*', '/api/{tail:.*}', namespace['http_handler'])
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get(path, **kwargs)
+        return response.status, response.headers['Content-Type'], await response.read()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_json_is_compact_and_keeps_chinese(master):
+    """agent 回包原样转给浏览器:紧凑分隔、中文直接输出 UTF-8 不转义(Pod 列表这类几 MB 的响应小一截),声明 charset=utf-8"""
+    namespace, _, _ = master
+    agent = namespace['clients']['prod']['ws']
+    agent.reply = {'data': [{'name': '订单-web', 'ready': True, 'restarts': 0}], 'note': 'a b'}
+    status, content_type, raw = await forward_raw(namespace, '/api/agent/pods', params={'env': 'prod'})
+    assert status == 200 and content_type == 'application/json; charset=utf-8'
+    assert raw == '{"data":[{"name":"订单-web","ready":true,"restarts":0}],"note":"a b","success":true}'.encode()
+    assert json.loads(raw) == {**agent.reply, 'success': True}
+
+    # agent 明确的失败照旧标成失败
+    agent.reply = {'error': '没有权限'}
+    _, _, raw = await forward_raw(namespace, '/api/agent/list', params={'env': 'prod'})
+    assert json.loads(raw) == {'error': '没有权限', 'success': False}
+
+
+@pytest.mark.asyncio
+async def test_forwarded_json_falls_back_to_ascii_escapes(master):
+    """UTF-8 编不出来的字符(孤立的代理项:agent 回包里转义写的 D800 解析后就是它)退回默认的转义写法,不能 500"""
+    namespace, _, _ = master
+    value = '坏' + chr(0xD800) + '字'
+    namespace['clients']['prod']['ws'].reply = {'data': value}
+    status, content_type, raw = await forward_raw(namespace, '/api/agent/pods', params={'env': 'prod'})
+    assert status == 200 and content_type == 'application/json; charset=utf-8'
+    assert raw == json.dumps({'data': value, 'success': True}, separators=(',', ':')).encode('ascii')
+    assert json.loads(raw)['data'] == value

@@ -1,8 +1,13 @@
 import asyncio
-import aiohttp
-from loguru import logger
 
 import utils
+from func_manager import prom_http
+from func_manager.async_cache import AsyncTTLCache
+
+# 概览页每 30 秒刷新一次,开几个标签页就查几遍(每遍 21 条 PromQL):按查询条件缓存 20 秒,
+# 同时到达的同条件请求只查一次。有查询失败时不缓存,时序库恢复后下一次请求就能拿到完整数据
+CACHE_TTL = 20
+_cache = AsyncTTLCache(ttl=CACHE_TTL, max_items=128)
 
 
 _REGEX_META = set('\\.^$|?*+()[]{}')
@@ -116,19 +121,6 @@ def build_queries(env=None, key_filter=None, key=None):
     }
 
 
-async def _fetch(session, url, name, q):
-    try:
-        logger.info(f"📊【{name}】:\n{q}\n")
-        async with session.get(url, params={"query": q}) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            return data.get("data", {}).get("result", [])
-    except Exception as exc:
-        # 不用 logger.exception:堆栈里的报错原文带完整查询地址(可能有账号密码)
-        logger.error("prom_overview query [{}] failed: {}", name, utils.redact_credentials(exc))
-        return []
-
-
 def _aggregate(items):
     total = 0.0
     for item in items:
@@ -156,25 +148,34 @@ def _format_max_metric(items, key):
     return [label_str, value]
 
 
+MAX_METRICS = {
+    "max_pvc_usage_percent",
+    "max_cpu_request_percent",
+    "max_mem_request_percent",
+    "max_cpu_usage_percent",
+    "max_mem_usage_percent",
+    "max_pod_usage_percent",
+}
+
+
+async def _load_overview(env, key_filter, key):
+    """查 21 条 PromQL 并整理结果;返回 (结果, 是否全部查询成功)"""
+    queries = build_queries(env, key_filter, key)
+    results = await asyncio.gather(*(prom_http.instant_query(q, name) for name, q in queries.items()))
+    final = {}
+    for (name, _), result in zip(queries.items(), results):
+        items = result or []  # 查询失败(None)按空结果算,和以前一样显示 0
+        if name in MAX_METRICS:
+            final[name] = _format_max_metric(items, key)
+        else:
+            final[name] = _aggregate(items)
+    return final, all(result is not None for result in results)
+
+
 async def get_overview_counts_async(env=None, key_filter=None):
     key = utils.tag_key()  # 一次请求只取一次,各条查询和结果解析用同一个标签 key
-    queries = build_queries(env, key_filter, key)
-    url = utils.get_prom_url()
-    async with aiohttp.ClientSession() as session:
-        tasks = [_fetch(session, url, name, q) for name, q in queries.items()]
-        results = await asyncio.gather(*tasks)
-    final = {}
-    max_metrics = {
-        "max_pvc_usage_percent",
-        "max_cpu_request_percent",
-        "max_mem_request_percent",
-        "max_cpu_usage_percent",
-        "max_mem_usage_percent",
-        "max_pod_usage_percent",
-    }
-    for (name, _), result in zip(queries.items(), results):
-        if name in max_metrics:
-            final[name] = _format_max_metric(result, key)
-        else:
-            final[name] = _aggregate(result)
+    # 查询地址、标签 key 改了(通用配置)就是另一份缓存
+    cache_key = (utils.get_prom_url(), key, env or "", key_filter)
+    final, _ = await _cache.get(cache_key, lambda: _load_overview(env, key_filter, key),
+                                cacheable=lambda loaded: loaded[1])
     return final

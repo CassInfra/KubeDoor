@@ -58,13 +58,12 @@ class K8SEventProcessor:
             try:
                 alert_info = self.alert_processor.process_event(processed_data)
                 if alert_info:
-                    logger.debug(f"触发告警: {alert_info['alert_id']} - {alert_info['message']}")
+                    logger.debug("触发告警: {} - {}", alert_info['alert_id'], alert_info['message'])
             except Exception as e:
                 logger.error(f"处理告警规则失败: {e}")
 
-            logger.debug(
-                f"成功处理K8S事件: {processed_data.get('eventUid')} " f"命名空间: {processed_data.get('namespace')}"
-            )
+            # 每条事件都走这里:惰性格式化,INFO 级别下不拼字符串
+            logger.debug("成功处理K8S事件: {} 命名空间: {}", processed_data.get('eventUid'), processed_data.get('namespace'))
             return True
 
         except Exception as e:

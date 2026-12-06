@@ -23,3 +23,48 @@ def test_cell_renders_timestamptz_in_local_time():
 
 def test_cell_keeps_naive_datetime_as_is():
     assert db_api._cell(datetime(2026, 10, 4, 11, 33, 34)) == '2026-10-04 11:33:34'
+
+
+# ---- /api/db/alert/envs:沿 (env, start_time) 索引跳着取集群名,可见集群的条件放在最外层 ----
+import json  # noqa: E402
+from types import MappingProxyType  # noqa: E402
+
+import pytest  # noqa: E402
+from aiohttp.test_utils import make_mocked_request  # noqa: E402
+
+from auth.principal import Principal  # noqa: E402
+
+
+async def alert_envs(monkeypatch, principal, rows):
+    calls = []
+
+    async def fake_fetch(sql, *params):
+        calls.append((sql, params))
+        return rows
+
+    monkeypatch.setattr(db_api, 'pg_fetch', fake_fetch)
+    request = make_mocked_request('GET', '/api/db/alert/envs')
+    request['principal'] = principal
+    body = json.loads((await db_api.alert_envs(request)).body)
+    return calls, body
+
+
+@pytest.mark.asyncio
+async def test_alert_envs_uses_loose_index_scan(monkeypatch):
+    calls, body = await alert_envs(monkeypatch, Principal(username='a', role='admin'), [('',), ('gone',), ('prod',)])
+    (sql, params), = calls
+    assert 'SELECT DISTINCT' not in sql and 'WITH RECURSIVE envs' in sql
+    assert '(SELECT env FROM k8s_pod_alert_days ORDER BY env LIMIT 1)' in sql
+    assert 'WHERE a.env > envs.env ORDER BY a.env LIMIT 1' in sql
+    assert sql.endswith('SELECT env FROM envs WHERE env IS NOT NULL ORDER BY env') and params == ()
+    # 已删除集群的历史告警、集群名为空的告警照旧返回(和以前的 SELECT DISTINCT env 一样)
+    assert body['data'] == [[''], ['gone'], ['prod']] and body['meta'] == [{'name': 'env'}]
+
+
+@pytest.mark.asyncio
+async def test_alert_envs_visibility_filter_is_outside_recursion(monkeypatch):
+    reader = Principal(username='r', role='read', clusters=MappingProxyType({'test': 'none'}))
+    (sql, params), = (await alert_envs(monkeypatch, reader, []))[0]
+    recursion, outer = sql.split(') SELECT env FROM envs', 1)
+    assert 'ANY' not in recursion
+    assert outer == ' WHERE env IS NOT NULL AND NOT (env = ANY($1::text[])) ORDER BY env' and params == (['test'],)

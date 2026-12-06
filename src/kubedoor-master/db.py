@@ -85,6 +85,22 @@ def get_pool() -> asyncpg.Pool:
     return _pool
 
 
+async def connect_single() -> asyncpg.Connection:
+    """单独开一条连接(不进连接池,没有 command_timeout),调用方用完自己 close。
+
+    给会改会话状态的长操作用(例如在线建索引:会话级 advisory lock、放宽 statement_timeout),
+    免得这些状态跟着连接留在池里。连接参数和连接池一样。
+    """
+    return await asyncpg.connect(
+        host=PG_HOST,
+        port=PG_PORT,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        database=PG_DATABASE,
+        ssl=os.environ.get('PG_SSLMODE', 'prefer'),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 异步 API —— 供 aiohttp handler 及 async 函数直接 await
 # ---------------------------------------------------------------------------

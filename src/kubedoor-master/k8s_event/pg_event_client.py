@@ -19,6 +19,133 @@ import db
 from utils import day_range
 from .connection_pool import get_connection_pool
 
+# 事件查询一次最多返回的条数:页面最多选 1000,AI 的 event_history 约定 1..5000
+EVENT_QUERY_MAX_LIMIT = 5000
+# 事件页筛选菜单:每个字段最多给多少个选项
+MENU_LIMIT = 1000
+# (列名, 返回给前端的 key)。PG 列名小写,key 保持驼峰兼容现有前端;列名会拼进 SQL,只能是这里写死的
+MENU_FIELDS = (
+    ('namespace', 'namespace'),
+    ('kind', 'kind'),
+    ('name', 'name'),
+    ('reason', 'reason'),
+    ('reportingcomponent', 'reportingComponent'),
+    ('reportinginstance', 'reportingInstance'),
+)
+
+
+def clamp_limit(limit) -> int:
+    """限制在 1..EVENT_QUERY_MAX_LIMIT;不是整数抛 ValueError / TypeError"""
+    return min(max(int(limit), 1), EVENT_QUERY_MAX_LIMIT)
+
+
+def build_events_query(
+    k8s: str,
+    start_time,
+    end_time,
+    limit,
+    namespace: str = None,
+    count: int = None,
+    level: str = None,
+    kind: str = None,
+    name: str = None,
+    reason: str = None,
+    reporting_component: str = None,
+    reporting_instance: str = None,
+    message: str = None,
+) -> tuple[str, List[Any]]:
+    """高级查询 K8S 事件的 SQL 和参数(参数化,ILIKE 大小写不敏感包含匹配)。"""
+    where = []
+    params: List[Any] = []
+
+    def add(cond, val):
+        params.append(val)
+        where.append(cond.replace('?', f'${len(params)}'))
+
+    add("k8s = ?", k8s)
+    start_ts, end_ts = day_range(start_time, end_time)
+    add("lasttimestamp >= ?", start_ts)
+    add("lasttimestamp < ?", end_ts)
+
+    if namespace and namespace != "[全部]":
+        if namespace == "[空值]":
+            where.append("(namespace IS NULL OR namespace = '')")
+        else:
+            add("namespace = ?", namespace)
+    if count is not None:
+        add("count >= ?", count)
+    if level:
+        add("level = ?", level)
+    if kind and kind != "[全部]":
+        if kind == "[空值]":
+            where.append("(kind IS NULL OR kind = '')")
+        else:
+            add("kind = ?", kind)
+    if name and name != "[全部]":
+        if name == "[空值]":
+            where.append("(name IS NULL OR name = '')")
+        else:
+            add("name = ?", name)
+    if reason and reason != "[全部]":
+        if reason == "[空值]":
+            where.append("(reason IS NULL OR reason = '')")
+        else:
+            add("reason ILIKE ?", f'%{reason}%')
+    if reporting_component and reporting_component != "[全部]":
+        if reporting_component == "[空值]":
+            where.append("(reportingcomponent IS NULL OR reportingcomponent = '')")
+        else:
+            add("reportingcomponent = ?", reporting_component)
+    if reporting_instance and reporting_instance != "[全部]":
+        if reporting_instance == "[空值]":
+            where.append("(reportinginstance IS NULL OR reportinginstance = '')")
+        else:
+            add("reportinginstance = ?", reporting_instance)
+    if message:
+        add("message ILIKE ?", f'%{message}%')
+
+    where_clause = " AND ".join(where)
+    params.append(clamp_limit(limit))
+    sql = f"""
+    SELECT
+        eventstatus, level, count, kind, k8s, namespace, name,
+        reason, message, firsttimestamp, lasttimestamp,
+        reportingcomponent, reportinginstance
+    FROM k8s_events
+    WHERE {where_clause}
+    ORDER BY lasttimestamp DESC
+    LIMIT ${len(params)}
+    """
+    logger.debug("执行SQL: {} 参数: {}", sql, params)
+    return sql, params
+
+
+def build_menu_query(k8s: str, start_ts, end_ts, namespace: str = None) -> tuple[str, List[Any]]:
+    """事件页筛选菜单:一条 SQL、扫一遍事件,取 MENU_FIELDS 各字段的不同取值(排好序,每个最多 MENU_LIMIT 个)。
+
+    以前是 6 条 SELECT DISTINCT 各扫一遍、各占一个线程和一个连接。命名空间这一项不按所选命名空间过滤,
+    其他字段按所选命名空间过滤,和以前一样;[全部] 不过滤,[空值] 是命名空间为空的事件。
+    """
+    params: List[Any] = [k8s, start_ts, end_ts]
+    ns_filter = ""
+    if namespace and namespace != "[全部]":
+        if namespace == "[空值]":
+            ns_filter = "(namespace IS NULL OR namespace = '')"
+        else:
+            params.append(namespace)
+            ns_filter = f"namespace = ${len(params)}"
+    columns = []
+    for field, _ in MENU_FIELDS:
+        aggregate = f"array_agg(DISTINCT {field} ORDER BY {field})"
+        if ns_filter and field != 'namespace':
+            aggregate += f" FILTER (WHERE {ns_filter})"
+        columns.append(f"({aggregate})[1:{MENU_LIMIT}] AS {field}")
+    sql = (
+        f"SELECT {', '.join(columns)} FROM k8s_events "
+        "WHERE k8s = $1 AND lasttimestamp >= $2 AND lasttimestamp < $3"
+    )
+    return sql, params
+
 
 class PgEventClient:
     """PostgreSQL K8S 事件客户端。"""
@@ -72,93 +199,16 @@ class PgEventClient:
                 event_data.get('reportingInstance', ''),
             ]
             self.pool.execute_command(sql, params)
-            logger.debug(f"已更新事件: {event_data.get('eventUid')} 在命名空间 {event_data.get('namespace')}")
+            logger.debug("已更新事件: {} 在命名空间 {}", event_data.get('eventUid'), event_data.get('namespace'))
         except Exception as e:
             logger.error(f"更新事件数据失败: {e}")
             logger.error(f"事件数据: {event_data}")
             raise
 
-    def query_events_advanced(
-        self,
-        k8s: str,
-        start_time,
-        end_time,
-        limit: int,
-        namespace: str = None,
-        count: int = None,
-        level: str = None,
-        kind: str = None,
-        name: str = None,
-        reason: str = None,
-        reporting_component: str = None,
-        reporting_instance: str = None,
-        message: str = None,
-    ) -> List[Any]:
-        """高级查询 K8S 事件(参数化,ILIKE 大小写不敏感包含匹配)。"""
+    def query_events_advanced(self, k8s: str, start_time, end_time, limit: int, **filters) -> List[Any]:
+        """高级查询 K8S 事件(同步桥,只能在线程里调;aiohttp handler 用 build_events_query + db.pg_fetch)。"""
         try:
-            where = []
-            params: List[Any] = []
-
-            def add(cond, val):
-                params.append(val)
-                where.append(cond.replace('?', f'${len(params)}'))
-
-            add("k8s = ?", k8s)
-            start_ts, end_ts = day_range(start_time, end_time)
-            add("lasttimestamp >= ?", start_ts)
-            add("lasttimestamp < ?", end_ts)
-
-            if namespace and namespace != "[全部]":
-                if namespace == "[空值]":
-                    where.append("(namespace IS NULL OR namespace = '')")
-                else:
-                    add("namespace = ?", namespace)
-            if count is not None:
-                add("count >= ?", count)
-            if level:
-                add("level = ?", level)
-            if kind and kind != "[全部]":
-                if kind == "[空值]":
-                    where.append("(kind IS NULL OR kind = '')")
-                else:
-                    add("kind = ?", kind)
-            if name and name != "[全部]":
-                if name == "[空值]":
-                    where.append("(name IS NULL OR name = '')")
-                else:
-                    add("name = ?", name)
-            if reason and reason != "[全部]":
-                if reason == "[空值]":
-                    where.append("(reason IS NULL OR reason = '')")
-                else:
-                    add("reason ILIKE ?", f'%{reason}%')
-            if reporting_component and reporting_component != "[全部]":
-                if reporting_component == "[空值]":
-                    where.append("(reportingcomponent IS NULL OR reportingcomponent = '')")
-                else:
-                    add("reportingcomponent = ?", reporting_component)
-            if reporting_instance and reporting_instance != "[全部]":
-                if reporting_instance == "[空值]":
-                    where.append("(reportinginstance IS NULL OR reportinginstance = '')")
-                else:
-                    add("reportinginstance = ?", reporting_instance)
-            if message:
-                add("message ILIKE ?", f'%{message}%')
-
-            where_clause = " AND ".join(where)
-            params.append(int(limit))
-            sql = f"""
-            SELECT
-                eventstatus, level, count, kind, k8s, namespace, name,
-                reason, message, firsttimestamp, lasttimestamp,
-                reportingcomponent, reportinginstance
-            FROM k8s_events
-            WHERE {where_clause}
-            ORDER BY lasttimestamp DESC
-            LIMIT ${len(params)}
-            """
-            logger.debug(f"执行SQL: {sql}")
-            logger.debug(f"参数: {params}")
+            sql, params = build_events_query(k8s, start_time, end_time, limit, **filters)
             return self.pool.execute_query(sql, params)
         except Exception as e:
             logger.error(f"高级查询事件失败: {e}")

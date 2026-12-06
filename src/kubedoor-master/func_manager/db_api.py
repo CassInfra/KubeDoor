@@ -585,9 +585,23 @@ ALERT_COLUMNS = [
 
 
 async def alert_envs(request):
+    """告警里出现过的集群(含已删除集群的历史告警、集群名为空的告警),只返回当前用户能看到的。
+
+    告警表保留 365 天,SELECT DISTINCT env 要全表扫。改成沿 (env, start_time) 索引逐个跳到下一个集群名
+    (递归 CTE 模拟松散索引扫描):每个集群只读一条索引项,结果和 SELECT DISTINCT env ... ORDER BY env 一样。
+    可见集群的条件放在最外层,不影响跳跃(放进递归里,看不到的集群有多少行就要逐行跳过多少行)。
+    """
     params = []
-    where = _visible_where(request, 'env', params)
-    rows = await pg_fetch(f"SELECT DISTINCT env FROM k8s_pod_alert_days{_where_sql(where)} ORDER BY env", *params)
+    where = _visible_where(request, 'env', params, ['env IS NOT NULL'])
+    rows = await pg_fetch(
+        "WITH RECURSIVE envs AS ("
+        " (SELECT env FROM k8s_pod_alert_days ORDER BY env LIMIT 1)"
+        " UNION ALL"
+        " SELECT (SELECT a.env FROM k8s_pod_alert_days a WHERE a.env > envs.env ORDER BY a.env LIMIT 1)"
+        " FROM envs WHERE envs.env IS NOT NULL"
+        f") SELECT env FROM envs{_where_sql(where)} ORDER BY env",
+        *params,
+    )
     return _table_response(rows, ['env'])
 
 

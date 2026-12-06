@@ -5,12 +5,30 @@ import functools
 from datetime import datetime, timezone
 from aiohttp import web
 from auth import principal_of
+from func_manager.async_cache import AsyncTTLCache
 
 from .kubernetes import InstallError
 from . import health
 from .service import Service, public_defaults, repair_target
 
 KEY = web.AppKey('agent_install', Service)
+
+# Agent 管理页「组件」列:为找 4 个组件要让 Agent 列出全集群的 Pod。按集群缓存 60 秒,多个标签页 / 多个人
+# 同时打开只查一次;refresh=1(页面上的「刷新」「检查组件」、清理之后)跳过缓存重新查。
+# 只缓存真正查到组件的结果:Agent 离线、检查失败或超时都不缓存,恢复后马上能查到
+COMPONENTS_TTL = 60
+_components_cache = AsyncTTLCache(ttl=COMPONENTS_TTL, max_items=512)
+COMPONENTS_TIMEOUT = 20
+
+
+def _has_components(summary):
+    return bool(isinstance(summary, dict) and summary.get('components'))
+
+
+def invalidate_components(env):
+    """集群里的组件被改动后(清理、去重)丢掉这个集群的缓存"""
+    if isinstance(env, str) and env:
+        _components_cache.invalidate(env)
 
 
 def endpoint(function):
@@ -87,9 +105,11 @@ async def agent_components(request):
 
     不走 @endpoint（那个要求管理员）：只读用户也能看自己有权限的集群。envs 是逗号分隔的集群名，
     不传时只查当前在线的集群；每个集群都按 principal.can_read 过滤。
+    结果按集群缓存 COMPONENTS_TTL 秒（checked_at 是实际检查的时间），refresh=1 时重新检查。
     """
     service = request.app[KEY]
     principal = principal_of(request)
+    refresh = request.query.get('refresh') in ('1', 'true')
     requested = [value.strip() for value in (request.query.get('envs') or '').split(',') if value.strip()]
     if not requested:
         requested = [env for env, data in service.clients.items() if data.get('online')]
@@ -105,15 +125,20 @@ async def agent_components(request):
         return web.json_response({'success': True, 'data': {}})
     semaphore = asyncio.Semaphore(5)
 
-    async def one(env):
+    async def check(env):
         async with semaphore:
             try:
-                summary = await asyncio.wait_for(
-                    health.component_summary(env, service.clients, service.call_agent), 20)
+                return await asyncio.wait_for(
+                    health.component_summary(env, service.clients, service.call_agent), COMPONENTS_TIMEOUT)
             except Exception as exc:
-                summary = {'env': env, 'status': 'error', 'summary': f'检查失败：{str(exc) or type(exc).__name__}',
-                           'components': [], 'checked_at': datetime.now(timezone.utc).isoformat()}
-            return env, summary
+                return {'env': env, 'status': 'error', 'summary': f'检查失败：{str(exc) or type(exc).__name__}',
+                        'components': [], 'checked_at': datetime.now(timezone.utc).isoformat()}
+
+    async def one(env):
+        if not (service.clients.get(env) or {}).get('online'):
+            return env, await check(env)  # 离线马上显示「未检查」，不拿缓存里离线前的结果
+        summary = await _components_cache.get(env, lambda: check(env), refresh=refresh, cacheable=_has_components)
+        return env, summary
 
     data = dict(await asyncio.gather(*(one(env) for env in envs)))
     return web.json_response({'success': True, 'data': data})
@@ -127,8 +152,13 @@ async def components_cleanup(request):
     """
     service = request.app[KEY]
     payload = await body(request)
-    return await service.cleanup_components(payload.get('env'), principal_of(request).username,
-                                            payload.get('components'), dry_run=payload.get('dry_run') is not False)
+    dry_run = payload.get('dry_run') is not False
+    try:
+        return await service.cleanup_components(payload.get('env'), principal_of(request).username,
+                                                payload.get('components'), dry_run=dry_run)
+    finally:
+        if not dry_run:  # 失败时也可能已经删了一部分
+            invalidate_components(payload.get('env'))
 
 
 @endpoint
@@ -139,8 +169,13 @@ async def components_dedupe(request):
     """
     service = request.app[KEY]
     payload = await body(request)
-    return await service.dedupe_components(payload.get('env'), principal_of(request).username, payload.get('scope'),
-                                           dry_run=payload.get('dry_run') is not False, confirm=payload.get('confirm'))
+    dry_run = payload.get('dry_run') is not False
+    try:
+        return await service.dedupe_components(payload.get('env'), principal_of(request).username,
+                                               payload.get('scope'), dry_run=dry_run, confirm=payload.get('confirm'))
+    finally:
+        if not dry_run:  # 失败时也可能已经删了一部分
+            invalidate_components(payload.get('env'))
 
 
 @endpoint

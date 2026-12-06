@@ -24,6 +24,8 @@ import jvm_config
 from multidict import MultiDict
 from istio_route import handlers as istio_handlers
 from func_manager import namespace_cache
+from func_manager import online_index
+from func_manager import prom_http
 from func_manager import prom_overview
 from func_manager import top_queries
 from func_manager import db_api
@@ -245,13 +247,14 @@ async def websocket_handler(request):
                     elif data.get("type") == "k8s_event":
                         # 处理来自agent的K8S事件消息（单条）
                         # 使用 create_task 发射后不管，避免阻塞WebSocket消息循环
-                        logger.debug(f"💯[K8S事件]客户端 env={env}: {data}")
+                        # 惰性格式化:INFO 级别下不会把整条事件转成字符串
+                        logger.debug("💯[K8S事件]客户端 env={}: {}", env, data)
                         asyncio.create_task(process_k8s_event_async(data))
                     elif data.get("type") == "k8s_event_batch":
                         # 处理来自agent的K8S事件批量消息
                         # 使用 create_task 发射后不管，避免阻塞WebSocket消息循环
                         events = data.get("data", [])
-                        logger.debug(f"💯[K8S事件批量]客户端 env={env}: 收到 {len(events)} 个事件")
+                        logger.debug("💯[K8S事件批量]客户端 env={}: 收到 {} 个事件", env, len(events))
                         for event_data in events:
                             single_event = {"type": "k8s_event", "data": event_data}
                             asyncio.create_task(process_k8s_event_async(single_event))
@@ -281,6 +284,17 @@ async def websocket_handler(request):
             fail_pending_requests(env)
 
     return ws
+
+
+def compact_json_response(data, status=200):
+    """转发 agent 回包用:紧凑分隔、中文不转成 \\uXXXX(Pod 列表这类几 MB 的响应能小一截)。
+    Content-Type 带 charset=utf-8,浏览器和 nginx(只转发字节、gzip)都按 UTF-8 处理;
+    遇到 UTF-8 编不出来的字符(孤立的代理项)退回默认的 \\u 转义写法。"""
+    try:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps(data, separators=(",", ":")).encode("ascii")
+    return web.Response(body=body, status=status, content_type="application/json", charset="utf-8")
 
 
 async def http_handler(request):
@@ -401,8 +415,8 @@ async def http_handler(request):
             # agent 明确返回 success 字段时以其为准；否则含 error 字段即视为失败
             if isinstance(response, dict):
                 success = response.get("success", "error" not in response)
-                return web.json_response({**response, "success": success})
-            return web.json_response({"success": True, "data": response})
+                return compact_json_response({**response, "success": success})
+            return compact_json_response({"success": True, "data": response})
     except asyncio.TimeoutError:
         logger.warning(f"等待客户端响应超时，env={env}, request_id={request_id}")
     except Exception as e:
@@ -472,8 +486,8 @@ async def status_handler(request):
 async def prom_query_handler(request):
     env_value = request.query.get('env')
     namespace_value = request.query.get('ns')
-    # 10 条 PromQL 串行查询 + 数据整合都是阻塞操作,放进线程池,不能卡住主 loop
-    metrics_data = await utils.run_blocking(prom_real_time_data.get_metrics_data, env_value, namespace_value)
+    # 10 条 PromQL 并发查(共享连接、带超时);拼数据是纯 Python 计算,服务多时放线程里,不长时间占住主 loop
+    metrics_data = await prom_real_time_data.get_metrics_data(env_value, namespace_value)
     final_data = await utils.run_blocking(prom_real_time_data.process_metrics_data, metrics_data)
     return web.json_response({'success': True, 'data': final_data})
 
@@ -681,11 +695,13 @@ async def start_background_tasks(app):
     app["heartbeat_task"] = asyncio.create_task(heartbeat_check())
     app["retention_task"] = asyncio.create_task(data_retention.retention_loop())  # 每天清理过期数据
     app["image_update_task"] = asyncio.create_task(image_updates.check_loop())  # 每 4 小时检查镜像更新
+    # 给已有大表在线补索引(CREATE INDEX CONCURRENTLY,单独连接、不阻塞读写和启动;db.sql 里做不了,见模块说明)
+    app["online_index_task"] = asyncio.create_task(online_index.ensure_indexes())
 
 
 async def cleanup_background_tasks(app):
     """清理后台任务。逐个取消并等待,某个任务抛出 CancelledError 不影响后面的清理"""
-    for name in ("heartbeat_task", "retention_task", "image_update_task", "load_balance_task"):
+    for name in ("heartbeat_task", "retention_task", "image_update_task", "load_balance_task", "online_index_task"):
         task = app.get(name)
         if task is None:
             continue
@@ -694,6 +710,7 @@ async def cleanup_background_tasks(app):
             await task
         except asyncio.CancelledError:
             pass
+    await prom_http.close()  # 时序库查询的共享连接
 
 
 # ==================== 负载均衡接口 ====================

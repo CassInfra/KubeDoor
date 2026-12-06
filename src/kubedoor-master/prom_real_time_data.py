@@ -1,5 +1,7 @@
-import requests
+import asyncio
+
 import utils
+from func_manager import prom_http
 
 
 def _pod_owner_query(env_key, env_value, namespace_part):
@@ -34,7 +36,8 @@ def process_promql_queries(env_key, env_value, namespace_value):
         "max_cpu_usage": f'max by({env_key},namespace,deployment) (rate(container_cpu_usage_seconds_total{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}[2m]) * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
         "cpu_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
         "cpu_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="cpu", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})*1000',
-        "avg_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
+        # 和 avg_cpu_usage 一样先按 pod 取最大的容器再按 deployment 平均(以前和 max_memory_wss 逐字相同,「平均内存」显示的其实是最大值)
+        "avg_memory_wss": f'avg by({env_key},namespace,deployment) (max by({env_key},namespace,pod) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}}) * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
         "max_memory_wss": f'max by({env_key},namespace,deployment) (container_memory_working_set_bytes{{{namespace_part} {env_key}="{env_value}",container!="",container!="POD"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
         "mem_requests": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_requests{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
         "mem_limit": f'avg by({env_key},namespace,deployment) (kube_pod_container_resource_limits{{resource="memory", {namespace_part} {env_key}="{env_value}"}} * on ({env_key},namespace,pod) group_left(deployment) {owner_deployment})/1024/1024',
@@ -43,31 +46,13 @@ def process_promql_queries(env_key, env_value, namespace_value):
     return promql_queries
 
 
-# Prometheus查询函数(查询地址取通用配置,每次查询时取)
-def query_prometheus(promql):
-    params = {'query': promql}
-    try:
-        response = requests.get(utils.get_prom_url(), params=params, timeout=utils.PROM_TIMEOUT)
-        response.raise_for_status()
-        data = response.json()
-        return data['data']['result']
-    except requests.exceptions.RequestException as e:
-        # 查询失败不能只 print:重复采集导致的 422 会被当成空数据,页面显示一片 0
-        utils.logger.warning(f"Prometheus 查询失败: {utils.redact_credentials(e)}; promql={promql}")
-        return []
-
-
-# 获取所有指标的数据
-def get_metrics_data(env_value, namespace_value):
-    # 用于存储所有数据的字典
-    metrics_data = {}
+# 获取所有指标的数据:10 条 PromQL 并发查(共享连接、带超时,见 func_manager/prom_http.py);
+# 查询地址和集群标签 key 每次从通用配置取。失败的那条按空结果算(prom_http 里记了 warning)
+async def get_metrics_data(env_value, namespace_value):
     query_dict = process_promql_queries(utils.tag_key(), env_value, namespace_value)
-    # 执行每个查询
-    for metric, query in query_dict.items():
-        result = query_prometheus(query)
-        metrics_data[metric] = result
-
-    return metrics_data
+    names = list(query_dict)
+    results = await asyncio.gather(*(prom_http.instant_query(query_dict[name], name) for name in names))
+    return {name: result or [] for name, result in zip(names, results)}
 
 
 # 四舍五入到整数

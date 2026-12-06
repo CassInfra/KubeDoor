@@ -80,7 +80,7 @@ class EventAlertProcessor:
             # 硬编码忽略 eventStatus=DELETED 的事件，不做任何告警处理
             if event.get('eventStatus') == 'DELETED':
                 self.stats['ignored_events'] += 1
-                logger.debug(f"DELETED事件被直接忽略: {event.get('eventUid')}")
+                logger.debug("DELETED事件被直接忽略: {}", event.get('eventUid'))
                 return None
 
             # 先看忽略规则,再按顺序匹配告警规则(同一份规则快照)
