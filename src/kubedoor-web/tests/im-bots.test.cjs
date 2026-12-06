@@ -881,7 +881,9 @@ test("lay-user/index.vue 显示「绑定 IM 账号」并在 404 时回退旧版�
       },
       "@iconify-icons/ri/logout-circle-r-line": {},
       "@iconify-icons/ri/lock-password-line": {},
-      "@iconify-icons/ri/chat-3-line": {}
+      "@iconify-icons/ri/chat-3-line": {},
+      "@iconify-icons/ri/plug-line": {},
+      "@/utils/permission": permUtils
     },
     true
   ).default;

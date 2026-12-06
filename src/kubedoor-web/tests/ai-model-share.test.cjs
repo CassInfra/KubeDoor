@@ -9,7 +9,7 @@ const { transformSync } = Module.createRequire(
   require.resolve("vite/package.json")
 )("esbuild");
 
-// 网页 AI 助手：默认用企微专用模型 / 自定义模型的切换，以及会话分享（utils 纯函数 + store）
+// 网页 AI 助手：默认用统一全局模型 / 自定义模型的切换，以及会话分享（utils 纯函数 + store）
 function compile(filename, overrides = {}) {
   const target = path.resolve(__dirname, filename);
   const instance = new Module(target, module);
@@ -57,7 +57,7 @@ const flush = async () => {
   }
 };
 
-test("没在模型设置里选过时：企微专用模型可用就用它，不可用才退回浏览器里的自定义配置", () => {
+test("没在模型设置里选过时：统一全局模型可用就用它，不可用才退回浏览器里的自定义配置", () => {
   const custom = { base_url: "https://x/v1", model: "m" };
   assert.equal(utils.effectiveProviderMode(null, true, custom), "wecom");
   assert.equal(utils.effectiveProviderMode(undefined, false, custom), "custom");
@@ -69,7 +69,7 @@ test("没在模型设置里选过时：企微专用模型可用就用它，不�
     }),
     "wecom"
   );
-  // 保存过的选择优先，即使企微专用模型不可用 / 没有自定义配置
+  // 保存过的选择优先，即使统一全局模型不可用 / 没有自定义配置
   assert.equal(utils.effectiveProviderMode("wecom", false, custom), "wecom");
   assert.equal(utils.effectiveProviderMode("custom", true, null), "custom");
   assert.equal(utils.effectiveProviderMode("other", true, custom), "wecom");
@@ -81,15 +81,15 @@ test("没在模型设置里选过时：企微专用模型可用就用它，不�
 test("输入框下方的模型名、角色名和分享页的进行中提示", () => {
   assert.equal(
     utils.providerLabel("wecom", SHARED, CUSTOM),
-    "企微专用模型 · deepseek-chat"
+    "统一全局模型 · deepseek-chat"
   );
   assert.equal(
     utils.providerLabel("wecom", UNAVAILABLE, CUSTOM),
-    "企微专用模型（管理员尚未配置）"
+    "统一全局模型（管理员尚未配置）"
   );
   assert.equal(
     utils.providerLabel("wecom", null, null),
-    "企微专用模型（管理员尚未配置）"
+    "统一全局模型（管理员尚未配置）"
   );
   assert.equal(utils.providerLabel("custom", SHARED, CUSTOM), "tool-model");
   assert.equal(
@@ -315,12 +315,12 @@ async function harness(
   return { ai, state, calls, storage, streams };
 }
 
-test("统一默认企微专用模型：发送、生成标题、审批都只传来源，不带 API Key", async t => {
-  // 浏览器里留着旧的自定义配置（没有 mode）：企微专用模型可用时也默认用企微
+test("统一默认统一全局模型：发送、生成标题、审批都只传来源，不带 API Key", async t => {
+  // 浏览器里留着旧的自定义配置（没有 mode）：统一全局模型可用时也默认用企微
   const h = await harness(t, { saved: { ...CUSTOM } });
   assert.equal(h.ai.modelMode, "wecom");
   assert.equal(h.ai.configured, true);
-  assert.equal(h.ai.modelLabel, "企微专用模型 · deepseek-chat");
+  assert.equal(h.ai.modelLabel, "统一全局模型 · deepseek-chat");
   assert.equal(h.ai.provider.api_key, "key-alice", "自定义配置保留在浏览器里");
   await h.ai.createSession();
   await h.ai.send("看看服务状态");
@@ -343,7 +343,7 @@ test("统一默认企微专用模型：发送、生成标题、审批都只传�
   await h.ai.cancel();
 });
 
-test("总结记忆也用企微专用模型", async t => {
+test("总结记忆也用统一全局模型", async t => {
   const h = await harness(t);
   await h.ai.selectSession("s1");
   await flush();
@@ -354,7 +354,7 @@ test("总结记忆也用企微专用模型", async t => {
   });
 });
 
-test("管理员没配企微专用模型、账号也没选过：退回浏览器里的自定义配置", async t => {
+test("管理员没配统一全局模型、账号也没选过：退回浏览器里的自定义配置", async t => {
   const h = await harness(t, { shared: UNAVAILABLE, saved: { ...CUSTOM } });
   assert.equal(h.ai.modelMode, "custom");
   assert.equal(h.ai.configured, true);
@@ -366,7 +366,7 @@ test("管理员没配企微专用模型、账号也没选过：退回浏览器�
   await h.ai.cancel();
 });
 
-test("明确选了企微专用模型而管理员没配：不能发送，提示改用自定义模型", async t => {
+test("明确选了统一全局模型而管理员没配：不能发送，提示改用自定义模型", async t => {
   const h = await harness(t, {
     shared: UNAVAILABLE,
     saved: { ...CUSTOM, mode: "wecom" }
@@ -375,7 +375,7 @@ test("明确选了企微专用模型而管理员没配：不能发送，提示�
   assert.equal(h.ai.configured, false);
   assert.match(h.ai.modelHint, /改用自定义模型/);
   await h.ai.createSession();
-  await assert.rejects(h.ai.send("看看"), /管理员还没有配置企微专用模型/);
+  await assert.rejects(h.ai.send("看看"), /管理员还没有配置统一全局模型/);
   assert.equal(h.calls.run.length, 0);
 });
 

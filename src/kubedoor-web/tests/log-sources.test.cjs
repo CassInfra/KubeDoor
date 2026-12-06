@@ -2379,7 +2379,7 @@ test("测试连接结果、预览结果、错误提示的显示", () => {
   assert.equal(utils.errorText(null, "失败"), "失败");
   assert.match(
     utils.describeErrorText({ status: 409, code: "shared_model_unavailable" }),
-    /企微专用模型还没有配置好/
+    /统一全局模型还没有配置好/
   );
   assert.match(
     utils.describeErrorText({ status: 504, code: "describe_timeout" }),
