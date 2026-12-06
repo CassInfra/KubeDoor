@@ -17,6 +17,8 @@ const emit = defineEmits<{ open: [] }>();
     @click="emit('open')"
   >
     <span class="ai-header-effects" aria-hidden="true">
+      <span class="ai-header-flow" />
+      <span class="ai-header-tint" />
       <span class="ai-header-sheen" />
       <span class="ai-header-spark">✦</span>
     </span>
@@ -44,25 +46,14 @@ const emit = defineEmits<{ open: [] }>();
   color: #fff;
   white-space: nowrap;
   cursor: pointer;
-  background: linear-gradient(
-    115deg,
-    #075bc6,
-    #6341ce 42%,
-    #b92789 76%,
-    #ba315f
-  );
-  background-size: 240% 240%;
   isolation: isolate;
-  border: 1px solid rgb(255 255 255 / 35%);
+  border: 1px solid transparent;
   border-radius: 999px;
-  box-shadow:
-    0 4px 12px rgb(92 61 201 / 25%),
-    inset 0 1px 0 rgb(255 255 255 / 20%);
+  box-shadow: 0 4px 12px rgb(92 61 201 / 25%);
   transition:
     transform 200ms ease,
     box-shadow 200ms ease;
   transform: translateX(-50%);
-  animation: ai-color-flow 9s ease-in-out infinite;
 
   &::before {
     position: absolute;
@@ -77,11 +68,26 @@ const emit = defineEmits<{ open: [] }>();
     animation: ai-halo-pulse 4.5s ease-in-out infinite;
   }
 
+  /* 白色描边和顶部内高光画在渐变层上面(渐变层是子元素,会盖住按钮自身的边框和内阴影) */
+  &::after {
+    position: absolute;
+    inset: -1px;
+    z-index: 1;
+    pointer-events: none;
+    content: "";
+    border: 1px solid rgb(255 255 255 / 35%);
+    border-radius: inherit;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 20%);
+    transition: box-shadow 200ms ease;
+  }
+
   &:hover {
-    box-shadow:
-      0 6px 18px rgb(92 61 201 / 38%),
-      inset 0 1px 0 rgb(255 255 255 / 30%);
+    box-shadow: 0 6px 18px rgb(92 61 201 / 38%);
     transform: translate(-50%, -1px) scale(1.03);
+
+    &::after {
+      box-shadow: inset 0 1px 0 rgb(255 255 255 / 30%);
+    }
   }
 
   &:active {
@@ -95,11 +101,44 @@ const emit = defineEmits<{ open: [] }>();
 }
 
 .ai-header-effects {
+  /* inset -1px:盖到 1px 边框底下(渐变底色原来是按钮自身背景,默认铺满含边框的区域) */
   position: absolute;
-  inset: 0;
+  inset: -1px;
   overflow: hidden;
   pointer-events: none;
   border-radius: inherit;
+}
+
+.ai-header-flow {
+  /*
+   * 流动的渐变底色。以前是按钮自身 background-position 动画,浏览器没法交给合成线程,
+   * 空闲时主线程也每秒重绘约 60 次;现在放到一个 240% 大小的层上用 transform 平移,
+   * 位置和节奏与原来的 background-position 0% → 100% 一致(平移 140% / 240%)
+   */
+  position: absolute;
+  top: -70%;
+  left: 0;
+  width: 240%;
+  height: 240%;
+  background: linear-gradient(
+    115deg,
+    #075bc6,
+    #6341ce 42%,
+    #b92789 76%,
+    #ba315f
+  );
+  animation: ai-color-flow 9s ease-in-out infinite;
+}
+
+.ai-header-tint {
+  /* 原来叠在底色上的光晕色调:光晕 ::before 在底色层下面,按钮内部这部分在这里补上 */
+  position: absolute;
+  inset: -3px;
+  background: linear-gradient(110deg, #22b9e8, #8b5cf6 50%, #ed5cba);
+  filter: blur(7px);
+  border-radius: 999px;
+  opacity: 0.3;
+  animation: ai-halo-pulse 4.5s ease-in-out infinite;
 }
 
 .ai-header-sheen {
@@ -120,8 +159,8 @@ const emit = defineEmits<{ open: [] }>();
 
 .ai-header-spark {
   position: absolute;
-  top: 3px;
-  right: 7px;
+  top: 4px;
+  right: 8px;
   font-size: 8px;
   color: #e1faff;
   opacity: 0.75;
@@ -153,11 +192,11 @@ const emit = defineEmits<{ open: [] }>();
 @keyframes ai-color-flow {
   0%,
   100% {
-    background-position: 0% 50%;
+    transform: translateX(0);
   }
 
   50% {
-    background-position: 100% 50%;
+    transform: translateX(-58.3333%);
   }
 }
 
@@ -210,6 +249,8 @@ const emit = defineEmits<{ open: [] }>();
 @media (prefers-reduced-motion: reduce) {
   .ai-header-button,
   .ai-header-button::before,
+  .ai-header-flow,
+  .ai-header-tint,
   .ai-header-sheen,
   .ai-header-spark,
   .ai-header-robot {

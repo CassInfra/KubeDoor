@@ -15,6 +15,19 @@ import {
   toggleTheme
 } from "@pureadmin/theme/dist/browser-utils";
 
+/**
+ * 切换导航主题样式表。toggleTheme 每次都新建一个 <link>,加载完再删掉旧的,整个页面的样式都要重算;
+ * 布局首次挂载时会连着调好几次同一个主题,已经是这个样式表时直接返回
+ */
+export function applyLayoutTheme(scopeName: string) {
+  const link = document.getElementById("theme-link-tag");
+  if (link?.getAttribute("href")?.endsWith(`/${scopeName}.css`)) return;
+  toggleTheme({ scopeName });
+}
+
+/** 上次写到页面上的 Element Plus 主题色(含暗色模式),没变就不重写那一组 CSS 变量 */
+let appliedEpTheme = "";
+
 export function useDataThemeChange() {
   const { layoutTheme, layout } = useLayout();
   const themeColors = ref<Array<themeColorsType>>([
@@ -54,9 +67,7 @@ export function useDataThemeChange() {
     isClick = true
   ) {
     layoutTheme.value.theme = theme;
-    toggleTheme({
-      scopeName: `layout-theme-${theme}`
-    });
+    applyLayoutTheme(`layout-theme-${theme}`);
     // 如果非isClick，保留之前的themeColor
     const storageThemeColor = $storage.layout.themeColor;
     $storage.layout = {
@@ -87,6 +98,9 @@ export function useDataThemeChange() {
   /** 设置 `element-plus` 主题色 */
   const setEpThemeColor = (color: string) => {
     useEpThemeStoreHook().setEpThemeColor(color);
+    const key = `${color}|${dataTheme.value ? "dark" : "light"}`;
+    if (key === appliedEpTheme) return;
+    appliedEpTheme = key;
     document.documentElement.style.setProperty("--el-color-primary", color);
     for (let i = 1; i <= 2; i++) {
       setPropertyPrimary("dark", i, color);

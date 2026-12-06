@@ -3,7 +3,7 @@ import path from "path";
 import { getConfig } from "@/config";
 import { menuType } from "@/layout/types";
 import { ReText } from "@/components/ReText";
-import { useNav } from "@/layout/hooks/useNav";
+import { useNavMenuItem } from "@/layout/hooks/useNav";
 import { transformI18n } from "@/plugins/i18n";
 import SidebarLinkItem from "./SidebarLinkItem.vue";
 import SidebarExtraIcon from "./SidebarExtraIcon.vue";
@@ -23,7 +23,7 @@ import ArrowLeft from "@iconify-icons/ep/arrow-left-bold";
 import ArrowRight from "@iconify-icons/ep/arrow-right-bold";
 
 const attrs = useAttrs();
-const { layout, isCollapse, tooltipEffect, getDivStyle } = useNav();
+const { layout, isCollapse, tooltipEffect, getDivStyle } = useNavMenuItem();
 
 const props = defineProps({
   item: {

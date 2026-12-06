@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { h, onMounted, ref, useSlots } from "vue";
+import { h, onBeforeUnmount, ref, useSlots } from "vue";
 import { type TippyOptions, useTippy } from "vue-tippy";
 
 defineOptions({
@@ -37,17 +37,25 @@ const getTippyProps = () => ({
   ...props.tippyProps
 });
 
+// 第一次悬停、文字确实被截断时才创建 tippy:侧边栏几十个菜单项都用这个组件,
+// 挂载时就创建的话每项一个 tippy 加一个隐藏的 Vue 应用(内容是 VNode)
 function handleHover(event: MouseEvent) {
   if (isTextEllipsis(event.target as HTMLElement)) {
-    tippyFunc.value.setProps(getTippyProps());
+    if (!tippyFunc.value) {
+      tippyFunc.value = useTippy(textRef.value?.$el, getTippyProps());
+    } else {
+      tippyFunc.value.setProps(getTippyProps());
+    }
     tippyFunc.value.enable();
   } else {
-    tippyFunc.value.disable();
+    tippyFunc.value?.disable();
   }
 }
 
-onMounted(() => {
-  tippyFunc.value = useTippy(textRef.value?.$el, getTippyProps());
+// 在事件回调里创建的 tippy 不会随组件自动销毁
+onBeforeUnmount(() => {
+  tippyFunc.value?.destroy();
+  tippyFunc.value = null;
 });
 </script>
 

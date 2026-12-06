@@ -14,10 +14,12 @@ import { emitter } from "@/utils/mitt";
 import LayPanel from "../lay-panel/index.vue";
 import { useNav } from "@/layout/hooks/useNav";
 import { useAppStoreHook } from "@/store/modules/app";
-import { toggleTheme } from "@pureadmin/theme/dist/browser-utils";
 import { useMultiTagsStoreHook } from "@/store/modules/multiTags";
 import Segmented, { type OptionsType } from "@/components/ReSegmented";
-import { useDataThemeChange } from "@/layout/hooks/useDataThemeChange";
+import {
+  applyLayoutTheme,
+  useDataThemeChange
+} from "@/layout/hooks/useDataThemeChange";
 import { useDark, useGlobal, debounce, isNumber } from "@pureadmin/utils";
 
 import Check from "@iconify-icons/ep/check";
@@ -50,9 +52,7 @@ const {
 if (unref(layoutTheme)) {
   const layout = unref(layoutTheme).layout;
   const theme = unref(layoutTheme).theme;
-  toggleTheme({
-    scopeName: `layout-theme-${theme}`
-  });
+  applyLayoutTheme(`layout-theme-${theme}`);
   setLayoutModel(layout);
 }
 
@@ -257,25 +257,29 @@ function setLayoutModel(layout: string) {
   useAppStoreHook().setLayout(layout);
 }
 
-watch($storage, ({ layout }) => {
-  switch (layout["layout"]) {
-    case "vertical":
-      toggleClass(true, "is-select", unref(verticalRef));
-      debounce(setFalse([horizontalRef]), 50);
-      debounce(setFalse([mixRef]), 50);
-      break;
-    case "horizontal":
-      toggleClass(true, "is-select", unref(horizontalRef));
-      debounce(setFalse([verticalRef]), 50);
-      debounce(setFalse([mixRef]), 50);
-      break;
-    case "mix":
-      toggleClass(true, "is-select", unref(mixRef));
-      debounce(setFalse([verticalRef]), 50);
-      debounce(setFalse([horizontalRef]), 50);
-      break;
+// 只看布局字段:直接 watch($storage) 会深度监听整个本地存储,任何配置写入都会触发
+watch(
+  () => $storage.layout?.layout,
+  layout => {
+    switch (layout) {
+      case "vertical":
+        toggleClass(true, "is-select", unref(verticalRef));
+        debounce(setFalse([horizontalRef]), 50);
+        debounce(setFalse([mixRef]), 50);
+        break;
+      case "horizontal":
+        toggleClass(true, "is-select", unref(horizontalRef));
+        debounce(setFalse([verticalRef]), 50);
+        debounce(setFalse([mixRef]), 50);
+        break;
+      case "mix":
+        toggleClass(true, "is-select", unref(mixRef));
+        debounce(setFalse([verticalRef]), 50);
+        debounce(setFalse([horizontalRef]), 50);
+        break;
+    }
   }
-});
+);
 
 const mediaQueryList = window.matchMedia("(prefers-color-scheme: dark)");
 

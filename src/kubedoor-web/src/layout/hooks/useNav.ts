@@ -20,6 +20,27 @@ import Fullscreen from "@iconify-icons/ri/fullscreen-fill";
 const errorInfo =
   "The current routing configuration is incorrect, please check the configuration";
 
+/**
+ * 侧边栏菜单项用到的几个值。菜单项有几十个,不要每项都调 useNav():
+ * 它会注册全屏监听(useFullscreen 给 document 加事件)、取路由和菜单数据等,菜单项都用不上
+ */
+export function useNavMenuItem() {
+  const pureApp = useAppStoreHook();
+  const { $storage } = useGlobal<GlobalPropertiesApi>();
+  return {
+    layout: computed(() => $storage?.layout?.layout),
+    isCollapse: computed(() => !pureApp.getSidebarStatus),
+    tooltipEffect: getConfig()?.TooltipEffect ?? "light",
+    getDivStyle: {
+      width: "100%",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      overflow: "hidden"
+    } as CSSProperties
+  };
+}
+
 export function useNav() {
   const pureApp = useAppStoreHook();
   const routers = useRouter().options.routes;

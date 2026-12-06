@@ -596,10 +596,14 @@ export const rollbackIstioLiveVS = (
   });
 
 // ---------------------------------------------------------------- 矩阵 / 现状 / 对比 / 纳管
-export const getIstioMatrix = (groupId: number) =>
-  http.request<Result<IstioMatrix>>("get", "/api/istio/matrix", {
-    params: { group_id: groupId }
-  });
+/** silent:乐观预取时用,失败不弹提示(组可能已删除或没权限,由调用方按原流程重试) */
+export const getIstioMatrix = (groupId: number, silent = false) =>
+  http.request<Result<IstioMatrix>>(
+    "get",
+    "/api/istio/matrix",
+    { params: { group_id: groupId } },
+    silent ? { silent: true } : undefined
+  );
 
 /** 刷新集群现状:不传集群就是组里全部集群 */
 export const collectIstio = (groupId: number, k8sNames?: string[]) =>
@@ -726,12 +730,44 @@ export const applyIstio = (items: ApplyItem[]) =>
   });
 
 // ---------------------------------------------------------------- 规则编辑辅助
-/** 已接入的集群列表(监控、资源等多个页面也从这里引用) */
-export const getAgentNames = () =>
-  http.request<{ success: boolean; data?: Array<any>; count?: any }>(
-    "get",
-    "/api/agent_names"
-  );
+type AgentNamesResult = { success: boolean; data?: Array<any>; count?: any };
+
+/** 集群列表缓存 30 秒:十几个页面打开时都要取一次,切菜单时直接用;同时发出的请求合并成一次 */
+const AGENT_NAMES_TTL = 30 * 1000;
+let agentNamesCache: { at: number; value: Promise<AgentNamesResult> } | null =
+  null;
+
+/**
+ * 已接入的集群列表(监控、资源等多个页面也从这里引用)。
+ * refresh 为 true 时不用缓存;每个调用方拿到各自的数组副本,改了也不影响别的页面。
+ */
+export const getAgentNames = (
+  options: { refresh?: boolean } = {}
+): Promise<AgentNamesResult> => {
+  const now = Date.now();
+  if (
+    options.refresh ||
+    !agentNamesCache ||
+    now - agentNamesCache.at >= AGENT_NAMES_TTL
+  ) {
+    const value = http.request<AgentNamesResult>("get", "/api/agent_names");
+    const entry = { at: now, value };
+    agentNamesCache = entry;
+    // 失败的结果不缓存,下次重新请求
+    value.then(
+      res => {
+        if (!res?.success && agentNamesCache === entry) agentNamesCache = null;
+      },
+      () => {
+        if (agentNamesCache === entry) agentNamesCache = null;
+      }
+    );
+  }
+  return agentNamesCache.value.then(res => ({
+    ...res,
+    data: Array.isArray(res?.data) ? [...res.data] : res?.data
+  }));
+};
 
 /** 获取服务的第一个端口号 */
 export const getServiceFirstPort = (

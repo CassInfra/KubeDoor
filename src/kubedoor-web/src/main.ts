@@ -3,6 +3,8 @@ import router from "./router";
 import { setupStore } from "@/store";
 import { useI18n } from "@/plugins/i18n";
 import { getPlatformConfig } from "./config";
+import { prefetchMe } from "@/api/auth";
+import { prefetchRouteComponents } from "@/router/prefetch";
 // import { useEcharts } from "@/plugins/echarts";
 import { createApp, type Directive } from "vue";
 import { useElementPlus } from "@/plugins/elementPlus";
@@ -55,6 +57,11 @@ import "tippy.js/dist/tippy.css";
 import "tippy.js/themes/light.css";
 import VueTippy from "vue-tippy";
 app.use(VueTippy);
+
+// 首屏要用的东西和平台配置并行准备:当前登录用户(/api/auth/me)、当前地址对应的布局和页面代码。
+// 以前要等平台配置 → 安装标记 → 当前用户依次返回,才开始下载布局和页面代码
+prefetchMe();
+prefetchRouteComponents(window.location.hash.slice(1) || "/");
 
 getPlatformConfig(app).then(async config => {
   setupStore(app);

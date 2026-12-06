@@ -99,7 +99,12 @@ async function openDefaultMenu() {
   // 当前路由的父菜单已由 Element Plus 自动展开时不再强行切换，
   // 避免把用户正在访问的页面菜单收起。
   if (menuRef.value.$el?.querySelector(".el-sub-menu.is-opened")) return;
-  menuRef.value.open(path.posix.resolve(target.path, target.path));
+  try {
+    menuRef.value.open(path.posix.resolve(target.path, target.path));
+  } catch {
+    // 只有一个子页面的菜单(如 ISTIO管理)渲染成普通菜单项,没有子菜单可展开,
+    // Element Plus 的 open 找不到子菜单会抛错,忽略即可
+  }
 }
 
 function getSubMenuData() {
@@ -127,11 +132,24 @@ function startResize(event: PointerEvent) {
   const startWidth = sidebarWidth.value;
   isResizing.value = true;
 
+  // 拖动中每帧最多改一次宽度、不写本地存储(每改一次主内容区都要重排);松手时再保存
+  let frame = 0;
+  let nextWidth = startWidth;
   const onMove = (moveEvent: PointerEvent) => {
-    setSidebarWidth(startWidth + moveEvent.clientX - startX);
+    nextWidth = startWidth + moveEvent.clientX - startX;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      setSidebarWidth(nextWidth, false);
+    });
   };
 
   const stop = () => {
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    setSidebarWidth(nextWidth);
     isResizing.value = false;
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", stop);

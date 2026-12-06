@@ -156,9 +156,9 @@ export const useUserStore = defineStore({
       if (res?.success) this.setUser(res.data);
       return res;
     },
-    /** 拉取当前登录用户;未登录时抛出异常 */
-    async fetchMe() {
-      const res = await fetchMeApi();
+    /** 拉取当前登录用户;未登录时抛出异常。pending 是打开站点时提前发出的同一个请求(只给首次导航用) */
+    async fetchMe(pending?: ReturnType<typeof fetchMeApi> | null) {
+      const res = await (pending ?? fetchMeApi());
       if (!res?.success) throw new Error("not logged in");
       this.setUser(res.data);
       return res.data;

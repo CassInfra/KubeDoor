@@ -517,10 +517,14 @@ onClickOutside(contextmenuRef, closeMenu, {
   detectIframe: true
 });
 
-watch(route, () => {
-  activeIndex.value = -1;
-  dynamicTagView();
-});
+// 只看 fullPath:直接 watch(route) 会深度遍历整个路由对象(标签栏隐藏时组件也一直在)
+watch(
+  () => route.fullPath,
+  () => {
+    activeIndex.value = -1;
+    dynamicTagView();
+  }
+);
 
 onMounted(() => {
   if (!instance) return;

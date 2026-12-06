@@ -47,6 +47,23 @@ export const loginApi = (data: {
 export const fetchMeApi = () =>
   http.request<AuthResult>("get", "/api/auth/me", {}, quiet);
 
+/** 打开站点时提前发出的 /api/auth/me,和加载平台配置、页面代码并行;只给首次导航用 */
+let earlyMe: ReturnType<typeof fetchMeApi> | null = null;
+
+export function prefetchMe() {
+  if (earlyMe) return;
+  earlyMe = fetchMeApi();
+  // 结果由首次导航处理;没被用到(比如打开的是登录页)时不报未处理的拒绝
+  earlyMe.catch(() => undefined);
+}
+
+/** 取走提前发出的请求(之后再取都是 null):登录页不用它,登录后必须重新请求 */
+export function takePrefetchedMe() {
+  const pending = earlyMe;
+  earlyMe = null;
+  return pending;
+}
+
 export const logoutApi = () =>
   http.request<{ success: boolean }>("post", "/api/auth/logout", {}, quiet);
 

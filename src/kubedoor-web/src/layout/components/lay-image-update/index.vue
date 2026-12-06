@@ -99,7 +99,10 @@ function latestClass(row: { status: string }): string {
 async function loadData(background = false) {
   if (!background) loading.value = true;
   try {
-    const res = await getImageUpdates();
+    // 后台加载(打开站点后的首次加载、定时刷新)静默:不拉进度条,失败也不弹提示
+    const res = await getImageUpdates(
+      background ? { silent: true } : undefined
+    );
     if (res.success) {
       data.value = res.data;
     } else if (!background) {
@@ -259,12 +262,32 @@ async function submitBatch() {
   }
 }
 
+// 打开站点时不和首屏请求抢连接:等 2.5 秒再在后台加载;这之前点开弹层就立即加载
+let initialTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleInitialLoad() {
+  if (initialTimer || data.value) return;
+  initialTimer = setTimeout(() => {
+    initialTimer = null;
+    if (isAdmin.value && !data.value) loadData(true);
+  }, 2500);
+}
+
+function onPopoverShow() {
+  if (data.value || loading.value) return;
+  if (initialTimer) {
+    clearTimeout(initialTimer);
+    initialTimer = null;
+  }
+  loadData();
+}
+
 watch(isAdmin, value => {
-  if (value) loadData();
+  if (value) scheduleInitialLoad();
 });
 
 onMounted(() => {
-  if (isAdmin.value) loadData();
+  if (isAdmin.value) scheduleInitialLoad();
 });
 
 onBeforeUnmount(() => {
@@ -272,16 +295,23 @@ onBeforeUnmount(() => {
     clearTimeout(refreshTimer);
     refreshTimer = null;
   }
+  if (initialTimer) {
+    clearTimeout(initialTimer);
+    initialTimer = null;
+  }
 });
 </script>
 
 <template>
   <div v-if="isAdmin" class="lay-image-update">
+    <!-- 弹层里是一整张表:打开时才渲染,不在布局挂载时就隐藏渲染 -->
     <el-popover
       placement="bottom-end"
       :width="860"
       trigger="click"
       popper-class="image-update-popper"
+      :persistent="false"
+      @show="onPopoverShow"
     >
       <template #reference>
         <span

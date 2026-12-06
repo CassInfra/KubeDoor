@@ -35,12 +35,13 @@ export function useSidebarWidth() {
     width.value = readStoredWidth();
   }
 
-  function setWidth(value: number) {
+  /** persist 为 false 时只改宽度不写本地存储(拖动过程中) */
+  function setWidth(value: number, persist = true) {
     width.value = Math.min(
       SIDEBAR_MAX_WIDTH,
       Math.max(SIDEBAR_MIN_WIDTH, Math.round(value))
     );
-    storageLocal().setItem(storageKey(), width.value);
+    if (persist) storageLocal().setItem(storageKey(), width.value);
   }
 
   function resetWidth() {

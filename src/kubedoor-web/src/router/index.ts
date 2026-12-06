@@ -8,6 +8,7 @@ import { usePermissionStoreHook } from "@/store/modules/permission";
 import { useUserStoreHook } from "@/store/modules/user";
 import { isUrl, isAllEmpty } from "@pureadmin/utils";
 import { getSetupMarker } from "@/api/setup";
+import { takePrefetchedMe } from "@/api/auth";
 import {
   ascending,
   getTopMenu,
@@ -105,7 +106,19 @@ export function resetRouter() {
 
 /** 路由白名单(不需要登录) */
 const whiteList = ["/login", "/setup"];
-let initialSetupCheck: Promise<boolean> | undefined;
+
+/**
+ * 只依据独立引导标记进入安装;master/数据库故障不能触发重新初始化。
+ * 路由模块加载时就发出请求(和平台配置、页面代码并行),首次导航只查这一次,完成向导后可正常进入登录页。
+ * 安装完成后没有标记文件(marker 为 null),不用加载安装向导的工具代码
+ */
+const initialSetupCheck: Promise<boolean> = getSetupMarker()
+  .then(async marker =>
+    marker
+      ? (await import("@/views/setup/setup-utils")).needsSetup(marker)
+      : false
+  )
+  .catch(() => false);
 
 /** 当前用户能否访问该路由:meta.roles 里写了角色的(如系统管理、Grafana 看板)只对这些角色开放 */
 function routeAllowed(to: ToRouteType) {
@@ -117,17 +130,8 @@ function routeAllowed(to: ToRouteType) {
 }
 
 router.beforeEach(async (to: ToRouteType, _from, next) => {
-  // 只依据独立引导标记进入安装；master/数据库故障不能触发重新初始化。
-  // 首次导航只查一次，完成向导后可正常进入登录页。
-  // 安装完成后没有标记文件(marker 为 null),不用加载安装向导的工具代码
-  if (!initialSetupCheck)
-    initialSetupCheck = getSetupMarker()
-      .then(async marker =>
-        marker
-          ? (await import("@/views/setup/setup-utils")).needsSetup(marker)
-          : false
-      )
-      .catch(() => false);
+  // 打开站点时 main.ts 提前发出的 /api/auth/me 只给首次导航用;之后(包括登录后)都重新请求
+  const earlyMe = takePrefetchedMe();
   if (
     _from.name === undefined &&
     to.path !== "/setup" &&
@@ -165,7 +169,7 @@ router.beforeEach(async (to: ToRouteType, _from, next) => {
   const userStore = useUserStoreHook();
   if (!userStore.loaded) {
     try {
-      await userStore.fetchMe();
+      await userStore.fetchMe(earlyMe);
     } catch {
       userStore.clearUser();
       next({ path: "/login", query: { redirect: to.fullPath } });

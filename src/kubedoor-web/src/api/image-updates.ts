@@ -1,4 +1,5 @@
 import { http } from "@/utils/http";
+import type { PureHttpRequestConfig } from "@/utils/http/types";
 
 export type UpdateStatus = "update_available" | "up_to_date" | "unknown";
 export type RunningStatus =
@@ -74,8 +75,13 @@ export interface AgentApplyResult {
   message?: string;
 }
 
-export const getImageUpdates = () =>
-  http.request<Result<ImageUpdatesPayload>>("get", "/api/admin/image-updates");
+export const getImageUpdates = (config?: PureHttpRequestConfig) =>
+  http.request<Result<ImageUpdatesPayload>>(
+    "get",
+    "/api/admin/image-updates",
+    {},
+    config
+  );
 
 export const checkImageUpdates = () =>
   http.request<Result<ImageUpdatesPayload>>(

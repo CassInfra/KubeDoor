@@ -30,7 +30,6 @@ import LayNavbar from "./components/lay-navbar/index.vue";
 import LayContent from "./components/lay-content/index.vue";
 import LaySetting from "./components/lay-setting/index.vue";
 import NavVertical from "./components/lay-sidebar/NavVertical.vue";
-import NavHorizontal from "./components/lay-sidebar/NavHorizontal.vue";
 import BackTopIcon from "@/assets/svg/back_top.svg?component";
 import AIHeaderButton from "@/components/AI/AIHeaderButton.vue";
 import ChangePasswordDialog from "@/components/ChangePasswordDialog.vue";
@@ -38,6 +37,7 @@ import WecomBindDialog from "@/components/WecomBindDialog.vue";
 import McpAccessDialog from "@/components/McpAccessDialog.vue";
 import { getConfig } from "@/config";
 import { useSidebarWidth } from "./hooks/useSidebarWidth";
+import { prefetchCommonPages } from "@/router/prefetch";
 
 const { t } = useI18n();
 const appWrapperRef = ref();
@@ -50,6 +50,10 @@ const route = useRoute();
 const { width: sidebarWidth, isResizing } = useSidebarWidth();
 const AIChatDialog = defineAsyncComponent(
   () => import("@/components/AI/AIChatDialog.vue")
+);
+// 只有横向布局才用到;它带着菜单搜索(拼音字典约 200KB),不进布局首屏
+const NavHorizontal = defineAsyncComponent(
+  () => import("./components/lay-sidebar/NavHorizontal.vue")
 );
 const { $storage } = useGlobal<GlobalPropertiesApi>();
 
@@ -98,6 +102,12 @@ const set: setType = reactive({
 });
 
 function setTheme(layoutModel: string) {
+  // 窗口缩放时尺寸监听每帧都会调到这里:布局没变就不再写本地存储(每次都要 JSON 序列化)
+  if (
+    $storage.layout?.layout === layoutModel &&
+    window.document.body.getAttribute("layout") === layoutModel
+  )
+    return;
   window.document.body.setAttribute("layout", layoutModel);
   $storage.layout = {
     layout: `${layoutModel}`,
@@ -111,6 +121,9 @@ function setTheme(layoutModel: string) {
 }
 
 function toggle(device: string, bool: boolean) {
+  const app = useAppStoreHook();
+  // 同上:设备类型和侧边栏展开状态都没变就跳过(每次都会读写本地存储)
+  if (app.device === device && app.sidebar.opened === bool) return;
   useAppStoreHook().toggleDevice(device);
   useAppStoreHook().toggleSideBar(bool, "resize");
 }
@@ -150,6 +163,8 @@ onMounted(() => {
   if (isMobile) {
     toggle("mobile", false);
   }
+  // 浏览器空闲时预取常用菜单页面的代码,第一次点这些菜单时不用再等下载
+  prefetchCommonPages();
 });
 
 onBeforeMount(() => {

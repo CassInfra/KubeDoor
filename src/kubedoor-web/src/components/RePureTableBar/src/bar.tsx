@@ -303,12 +303,14 @@ export default defineComponent({
               </el-dropdown>
               <el-divider direction="vertical" /> */}
 
+              {/* 列设置面板打开时才渲染(每列一个勾选框和拖拽手柄) */}
               <el-popover
                 v-slots={reference}
                 placement="bottom-start"
                 popper-style={{ padding: 0 }}
                 width="200"
                 trigger="click"
+                persistent={false}
               >
                 <div class={[topClass.value]}>
                   <el-checkbox
