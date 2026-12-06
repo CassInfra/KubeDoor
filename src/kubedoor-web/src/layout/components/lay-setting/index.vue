@@ -52,7 +52,7 @@ const {
 if (unref(layoutTheme)) {
   const layout = unref(layoutTheme).layout;
   const theme = unref(layoutTheme).theme;
-  applyLayoutTheme(`layout-theme-${theme}`);
+  applyLayoutTheme(theme);
   setLayoutModel(layout);
 }
 

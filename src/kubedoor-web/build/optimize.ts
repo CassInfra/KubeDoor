@@ -27,8 +27,7 @@ const include = [
  */
 const exclude = [
   "@iconify-icons/ep",
-  "@iconify-icons/ri",
-  "@pureadmin/theme/dist/browser-utils"
+  "@iconify-icons/ri"
 ];
 
 export { include, exclude };
