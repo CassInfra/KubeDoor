@@ -59,7 +59,9 @@ export const getPodList = (
   namespaces?: string[],
   nodeName?: string
 ) => {
-  const params: Record<string, string> = {};
+  // slim=1:agent 不返回 Pod 页用不到的 image / image_id / start_time,并用紧凑格式序列化
+  // (5000 个 Pod 约小 28%);旧版 agent 不认这个参数,照常返回完整字段
+  const params: Record<string, string> = { slim: "1" };
   if (env) {
     params.env = env;
   }
