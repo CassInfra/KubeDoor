@@ -1,8 +1,12 @@
 <script setup lang="ts">
 // Markdown 文本框：普通 textarea（等宽字体）+ 预览（用 AI 助手的 Markdown 渲染，不允许 HTML）
-import { nextTick, ref, watch } from "vue";
+import { defineAsyncComponent, nextTick, ref, watch } from "vue";
 import type { InputInstance } from "element-plus";
-import AIMarkdown from "@/components/AI/AIMarkdown.vue";
+
+// 预览用的 Markdown 渲染(含 markdown-it,一百多 KB)切到「预览」时才加载
+const AIMarkdown = defineAsyncComponent(
+  () => import("@/components/AI/AIMarkdown.vue")
+);
 
 defineOptions({ name: "LogMarkdownEditor" });
 

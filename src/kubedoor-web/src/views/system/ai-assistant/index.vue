@@ -4,23 +4,6 @@ import { useRoute, useRouter } from "vue-router";
 
 defineOptions({ name: "SystemAIAssistant" });
 
-const WecomAI = defineAsyncComponent(
-  () => import("@/views/system/wecom-ai/index.vue")
-);
-const AIPublicShare = defineAsyncComponent(
-  () => import("@/views/system/ai-public-share/index.vue")
-);
-const Tracing = defineAsyncComponent(
-  () => import("@/views/system/tracing/index.vue")
-);
-const LogSources = defineAsyncComponent(
-  () => import("@/views/system/log-sources/index.vue")
-);
-const NetworkArchitecture = defineAsyncComponent(
-  () => import("./network-architecture.vue")
-);
-const TencentCloud = defineAsyncComponent(() => import("./tencent-cloud.vue"));
-
 const TABS = [
   "bots",
   "public-share",
@@ -31,6 +14,23 @@ const TABS = [
 ] as const;
 type TabName = (typeof TABS)[number];
 
+/** 各页签的代码:异步组件和下面的提前加载共用(同一个模块只下载一次) */
+const TAB_LOADERS = {
+  bots: () => import("@/views/system/wecom-ai/index.vue"),
+  "public-share": () => import("@/views/system/ai-public-share/index.vue"),
+  tracing: () => import("@/views/system/tracing/index.vue"),
+  network: () => import("./network-architecture.vue"),
+  logs: () => import("@/views/system/log-sources/index.vue"),
+  tencentcloud: () => import("./tencent-cloud.vue")
+} satisfies Record<TabName, () => Promise<unknown>>;
+
+const WecomAI = defineAsyncComponent(TAB_LOADERS.bots);
+const AIPublicShare = defineAsyncComponent(TAB_LOADERS["public-share"]);
+const Tracing = defineAsyncComponent(TAB_LOADERS.tracing);
+const LogSources = defineAsyncComponent(TAB_LOADERS.logs);
+const NetworkArchitecture = defineAsyncComponent(TAB_LOADERS.network);
+const TencentCloud = defineAsyncComponent(TAB_LOADERS.tencentcloud);
+
 const route = useRoute();
 const router = useRouter();
 /** 本页的 path:离场动画期间 route 已经是新页面的,这时不再同步页签和地址栏 */
@@ -39,6 +39,10 @@ const selfPath = route.path;
 const tabOf = (value: unknown): TabName =>
   TABS.find(item => item === value) ?? "bots";
 const activeTab = ref<TabName>(tabOf(route.query.tab));
+// 直接打开 ?tab=logs 这类地址时,现在就开始下载这个页签的代码,不等页签渲染到它;
+// 失败时不管,页签渲染时异步组件会再加载一次并照常报错
+const preloadTab: () => Promise<unknown> = TAB_LOADERS[activeTab.value];
+preloadTab().catch(() => undefined);
 
 // 切 tab 时把 tab 写进地址栏，刷新 / 分享链接能回到同一个页签
 watch(activeTab, value => {

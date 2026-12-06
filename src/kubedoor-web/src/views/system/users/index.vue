@@ -517,10 +517,25 @@ function roleDesc(role?: string) {
   return ROLE_OPTIONS.find(item => item.value === role)?.desc ?? "";
 }
 
+/** 每个用户单独授权的集群(按集群名排序):用户列表变了才重算,模板里每行要取好几次 */
+const grantsByUser = computed(() => {
+  const map = new Map<
+    number,
+    Array<{ env: string; permission: ClusterPermission }>
+  >();
+  for (const user of users.value) {
+    map.set(
+      user.id,
+      Object.entries(user.clusters ?? {})
+        .map(([env, permission]) => ({ env, permission }))
+        .sort((a, b) => a.env.localeCompare(b.env))
+    );
+  }
+  return map;
+});
+
 function grantList(user: SystemUser) {
-  return Object.entries(user.clusters ?? {})
-    .map(([env, permission]) => ({ env, permission }))
-    .sort((a, b) => a.env.localeCompare(b.env));
+  return grantsByUser.value.get(user.id) ?? [];
 }
 
 function formatTime(value: string) {

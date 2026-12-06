@@ -9,6 +9,7 @@ import {
   watch
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { refDebounced } from "@vueuse/core";
 import { ElMessageBox } from "element-plus";
 import {
   Clock,
@@ -150,7 +151,9 @@ function needsAction(row: MatrixRow) {
   return Object.values(row.cells).some(c => ACTION_STATUSES.includes(c.status));
 }
 
-const terms = computed(() => searchTerms(keyword.value));
+/** 停止输入 200ms 后才按关键字过滤:VS 多时每按一个键都重新匹配全部规则内容、重绘表格,输入会卡 */
+const debouncedKeyword = refDebounced(keyword, 200);
+const terms = computed(() => searchTerms(debouncedKeyword.value));
 /** 每行的搜索内容(名称、各集群 hosts、规则内容),矩阵刷新时算一次 */
 const searchIndex = computed(() => {
   const index = new Map<string, SearchEntry>();
@@ -237,14 +240,32 @@ async function loadGroups(prefer?: number | null) {
   groupId.value = wanted.find(id => id && ids.includes(id)) ?? ids[0] ?? null;
 }
 
-async function loadMatrix() {
+type MatrixRequest = ReturnType<typeof getIstioMatrix>;
+/** 矩阵请求序号:切组、刷新时先发出的请求晚回来,不覆盖新的结果 */
+let matrixSeq = 0;
+
+/** 重新取当前组的矩阵(刷新按钮、弹窗操作完成后都绑的它,不带参数:事件参数不会被当成下面的 prefetched) */
+function loadMatrix() {
+  return fetchMatrix();
+}
+
+/** prefetched:打开页面时和组列表同时发出的静默矩阵请求(组列表核对过这个组还在才传进来) */
+async function fetchMatrix(prefetched?: MatrixRequest) {
+  const seq = ++matrixSeq;
   if (groupId.value === null) {
     matrix.value = null;
+    loading.value = false;
     return;
   }
+  const id = groupId.value;
   loading.value = true;
   try {
-    const res = await getIstioMatrix(groupId.value);
+    const early = prefetched ? await prefetched.catch(() => null) : null;
+    // 等待期间切了组或又刷新了一次:这次的结果已经过时
+    if (seq !== matrixSeq) return;
+    // 预取是静默的:失败时按原来的方式再取一次,出错照常提示
+    const res = early ?? (await getIstioMatrix(id));
+    if (seq !== matrixSeq) return;
     const previous = new Set(
       matrix.value?.group.clusters.map(c => c.k8s_name) ?? []
     );
@@ -255,11 +276,12 @@ async function loadMatrix() {
       name => !previous.has(name) || shownClusters.value.includes(name)
     );
   } finally {
-    loading.value = false;
+    // 有更新的请求时由它结束加载状态
+    if (seq === matrixSeq) loading.value = false;
   }
 }
 
-async function selectGroup(id: number | null) {
+async function selectGroup(id: number | null, prefetched?: MatrixRequest) {
   groupId.value = id;
   if (id !== null) {
     localStorage.setItem(GROUP_KEY, String(id));
@@ -270,7 +292,7 @@ async function selectGroup(id: number | null) {
   matrix.value = null;
   // 表格跟着矩阵一起重建,原来的勾选已经不在了,记下的勾选也清掉(以前切组会重建整个页面)
   selectedKeys.value = [];
-  await loadMatrix();
+  await fetchMatrix(prefetched);
 }
 
 async function onGroupSaved(id: number | null) {
@@ -620,8 +642,20 @@ let initialized = false;
 
 onMounted(async () => {
   try {
+    // 地址栏或上次选的组已知时,矩阵和组列表同时取(静默,不弹错误);组列表回来后核对:
+    // 还是这个组就直接用,组已经不在(被删、没权限)或换成了别的组时丢掉,和原来一样按组列表选
+    const guess =
+      Number(route.query.group) ||
+      Number(localStorage.getItem(GROUP_KEY)) ||
+      null;
+    const prefetched = guess ? getIstioMatrix(guess, true) : undefined;
+    // 用不上时(组列表失败、换了组)没人等它,失败也不算未处理的错误
+    prefetched?.catch(() => undefined);
     await loadGroups();
-    await selectGroup(groupId.value);
+    await selectGroup(
+      groupId.value,
+      guess !== null && groupId.value === guess ? prefetched : undefined
+    );
   } finally {
     initialized = true;
   }

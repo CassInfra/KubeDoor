@@ -61,9 +61,10 @@
         </el-button>
       </el-alert>
 
+      <!-- 页签都是 lazy:第一次切到时才渲染,之后保留;表单内容都在本页的状态里,切页签、保存不受影响 -->
       <el-tabs v-model="activeTab" @tab-change="handleTabChange">
         <!-- Tab 1: 通知通道管理 -->
-        <el-tab-pane label="通知通道管理" name="channels">
+        <el-tab-pane label="通知通道管理" name="channels" lazy>
           <div class="toolbar">
             <el-button
               type="primary"
@@ -169,7 +170,7 @@
         </el-tab-pane>
 
         <!-- Tab 2: 路由与分发规则 -->
-        <el-tab-pane label="路由与分发规则" name="routes">
+        <el-tab-pane label="路由与分发规则" name="routes" lazy>
           <div class="section-header">
             <span class="section-title">默认兜底通道</span>
             <span class="hint inline">
@@ -353,7 +354,7 @@
         </el-tab-pane>
 
         <!-- Tab 3: 投递审计日志 -->
-        <el-tab-pane label="投递审计日志" name="deliveries">
+        <el-tab-pane label="投递审计日志" name="deliveries" lazy>
           <div class="toolbar">
             <el-select
               v-model="deliveryFilter.env"
@@ -1274,9 +1275,15 @@ async function load() {
 
   try {
     if (supportsV2) {
-      await loadProviders();
+      // 通道类型和 v2 配置同时取;都回来后再应用配置(通道表单要按通道类型展开)。
+      // loadProviders 自己处理失败(退回内置的通道类型),不会 reject
+      const [, configResult] = await Promise.allSettled([
+        loadProviders(),
+        getNotificationConfigV2(true)
+      ]);
       try {
-        const res = await getNotificationConfigV2(true);
+        if (configResult.status === "rejected") throw configResult.reason;
+        const res = configResult.value;
         if (!res.success) throw new Error(res.message || "读取通知配置失败");
         applySavedV2(res.data);
         if (activeTab.value === "deliveries") {

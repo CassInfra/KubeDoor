@@ -16,7 +16,7 @@
             <el-button type="primary" @click="handleSearch">刷新</el-button>
             <el-button @click="handleReset">重置</el-button>
             <el-button
-              :loading="componentLoadingAll"
+              :loading="componentLoadingAll || componentRevalidating"
               @click="loadAllComponents(true)"
             >
               检查组件
@@ -849,6 +849,11 @@ import {
   hasComponentIssue,
   hasDuplicateComponents
 } from "./component-utils";
+import {
+  cachedComponents,
+  rememberComponents,
+  staleComponentEnvs
+} from "./component-cache";
 
 const KubeconfigDialog = defineAsyncComponent(
   () => import("@/components/AI/KubeconfigDialog.vue")
@@ -1021,6 +1026,8 @@ const onlyComponentIssues = ref(false);
 const componentData = ref<Record<string, AgentComponentSummary>>({});
 const componentLoadingAll = ref(false);
 const componentLoadingKeys = ref<Record<string, boolean>>({});
+/** 进页面时在后台重新检查过期的集群:已有上次结果的照常显示,没有的显示「检查中」 */
+const componentRevalidating = ref(false);
 const componentIssueCount = computed(() =>
   countComponentIssues(componentData.value)
 );
@@ -1047,7 +1054,17 @@ const filteredTableData = computed(() => {
 });
 
 function componentLoading(env: string) {
-  return componentLoadingAll.value || !!componentLoadingKeys.value[env];
+  return (
+    componentLoadingAll.value ||
+    !!componentLoadingKeys.value[env] ||
+    (componentRevalidating.value && !componentData.value[env])
+  );
+}
+
+/** 合并检查结果,并记进缓存(下次进页面先显示) */
+function applyComponents(data: Record<string, AgentComponentSummary>) {
+  componentData.value = { ...componentData.value, ...data };
+  rememberComponents(data);
 }
 
 function componentStatus(env: string) {
@@ -1082,12 +1099,42 @@ async function loadAllComponents(force = false) {
   componentLoadingAll.value = true;
   try {
     const res = await getAgentComponents(envs, force);
-    if (res.data) componentData.value = { ...componentData.value, ...res.data };
+    if (res.data) applyComponents(res.data);
   } catch (error) {
     console.error("检查 Agent 组件失败:", error);
     ElMessage.error("检查 Agent 组件失败");
   } finally {
     componentLoadingAll.value = false;
+  }
+}
+
+/**
+ * 进页面时:上次的检查结果先显示出来,60 秒内检查过的集群不再检查;没检查过的、超过 60 秒的在后台检查,
+ * 期间已有结果的照常显示。第一次打开(没有上次的结果)和原来一样全部检查。
+ * 手动「刷新」「重置」「检查组件」、操作后的刷新都不走这里,照旧全部重新检查
+ */
+async function revalidateComponents() {
+  const envs = tableData.value.map(row => row.key);
+  const cached = cachedComponents(envs);
+  if (!Object.keys(cached).length) return loadAllComponents();
+  componentData.value = { ...cached, ...componentData.value };
+  const stale = staleComponentEnvs(envs);
+  if (
+    !stale.length ||
+    componentLoadingAll.value ||
+    componentRevalidating.value
+  ) {
+    return;
+  }
+  componentRevalidating.value = true;
+  try {
+    const res = await getAgentComponents(stale);
+    if (res.data) applyComponents(res.data);
+  } catch (error) {
+    console.error("检查 Agent 组件失败:", error);
+    ElMessage.error("检查 Agent 组件失败");
+  } finally {
+    componentRevalidating.value = false;
   }
 }
 
@@ -1162,7 +1209,7 @@ async function loadComponents(env: string, force = false) {
   try {
     const res = await getAgentComponents([env], force);
     if (res.data?.[env]) {
-      componentData.value = { ...componentData.value, [env]: res.data[env] };
+      applyComponents({ [env]: res.data[env] });
     }
   } catch (error) {
     console.error(`检查 ${env} 的组件失败:`, error);
@@ -1259,8 +1306,13 @@ const loadNamespaceOptions = async (env: string) => {
   }
 };
 
+/** 进页面的第一次加载:组件列先用上次的检查结果(见 revalidateComponents) */
+let firstLoad = true;
+
 // 获取Agent状态数据
 const getAgentData = async () => {
+  const useComponentCache = firstLoad;
+  firstLoad = false;
   loading.value = true;
   void refreshConnections();
   try {
@@ -1282,7 +1334,7 @@ const getAgentData = async () => {
     } else {
       tableData.value = [];
     }
-    void loadAllComponents();
+    void (useComponentCache ? revalidateComponents() : loadAllComponents());
   } catch (error) {
     console.error("获取Agent状态数据失败:", error);
     ElMessage.error("获取Agent状态数据失败");

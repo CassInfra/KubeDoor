@@ -34,7 +34,7 @@
               filterable
               clearable
               style="width: 200px"
-              @change="getAlarmData"
+              @clear="getAlarmData()"
             >
               <el-option
                 v-for="item in envOptions"
@@ -252,14 +252,19 @@ const handleTimeRangeChange = (val: number) => {
   getAlarmData({ startTime: startTime.format("YYYY-MM-DD HH:mm:ss") });
 };
 
+/** 统计请求序号:先发出的请求(比如打开页面时按上次的集群查的)晚回来,不覆盖新的结果 */
+let alarmSeq = 0;
+
 // 获取告警统计数据
 const getAlarmData = async (data?: Partial<typeof queryParams>) => {
+  const seq = ++alarmSeq;
   try {
     loading.value = true;
     // 合并查询参数
     Object.assign(queryParams, data);
     console.log(queryParams);
     const res = await getAlarmTotal(queryParams.env, queryParams.startTime);
+    if (seq !== alarmSeq) return;
     statistics.value = res.data;
 
     // 如果勾选了隐藏0告警，过滤掉告警数为0的项
@@ -269,7 +274,7 @@ const getAlarmData = async (data?: Partial<typeof queryParams>) => {
   } catch (error) {
     console.error("获取告警统计数据失败:", error);
   } finally {
-    loading.value = false;
+    if (seq === alarmSeq) loading.value = false;
   }
 };
 
@@ -292,7 +297,7 @@ const getEnvOptions = async () => {
   }
 };
 
-// 监听环境变化
+// 监听环境变化:选了集群由这里查;清空集群由下拉的 @clear 查(以前下拉 @change 也查,切集群会请求两次)
 watch(
   () => queryParams.env,
   newVal => {
@@ -309,13 +314,14 @@ const handleHideZeroChange = (val: boolean) => {
 };
 
 // 页面初始化时获取数据
-onMounted(async () => {
-  const envBefore = queryParams.env;
-  await getEnvOptions();
-  // getEnvOptions 换了集群时,上面监听集群变化的 watch 会查一次,这里不再重复查;没换才在这里查
-  if (queryParams.env && queryParams.env === envBefore) {
+onMounted(() => {
+  // store 里已有集群:统计和集群列表同时查,不等列表。列表里没有这个集群时 getEnvOptions 会换成第一个,
+  // 上面监听集群变化的 watch 再查一次(序号保证旧结果不覆盖);没有集群时等列表选好,由 watch 查
+  if (queryParams.env) {
     getAlarmData();
   }
+  // 失败已在 getEnvOptions 里记日志;统计照常显示
+  getEnvOptions().catch(() => undefined);
 });
 
 onUnmounted(() => {

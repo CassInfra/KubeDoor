@@ -34,6 +34,8 @@ const envType = (k8s: string) =>
   props.clusters.find(c => c.k8s_name === k8s)?.env_type ?? "test";
 
 const key = (item: ApplyItem) => `${item.vs_id}@${item.k8s_name}`;
+/** 表格的 row-key:按表格的行类型声明(Element Plus 2.14 的表格按它推断行类型,勾选事件给的也是这个类型) */
+const rowKey = (row: ApplyPreviewItem) => key(row);
 /** 下发后会带来域名冲突(集群里原来没有,是这次下发带来的):不能下发,后端也会拒绝 */
 const blocked = (row: ApplyPreviewItem) => row.domain_issues.some(i => i.new);
 const selectable = (row: ApplyPreviewItem) => !row.error && !blocked(row);
@@ -196,7 +198,7 @@ async function submit() {
       ref="tableRef"
       v-loading="loading"
       :data="preview"
-      :row-key="key"
+      :row-key="rowKey"
       border
       size="small"
       max-height="560"

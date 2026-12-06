@@ -41,66 +41,53 @@
             </el-select>
           </div>
 
+          <!-- 下面 6 个菜单字段每个最多 1001 项:用 el-select-v2(虚拟滚动),只渲染看得见的几行;
+               fit-input-width=false 让下拉按最长的选项撑开,和原来的 el-select 一样 -->
           <!-- 命名空间字段选择 -->
           <div class="filter-item">
             <label class="filter-label">空间</label>
-            <el-select
+            <el-select-v2
               v-model="selectedNamespace"
+              :options="namespaceOptions"
               placeholder="请选择命名空间"
               filterable
               clearable
+              :fit-input-width="false"
               :disabled="!selectedK8s"
               style="width: 100px"
               @clear="() => (selectedNamespace = '[全部]')"
-            >
-              <el-option
-                v-for="item in namespaceList"
-                :key="item"
-                :label="item"
-                :value="item"
-              />
-            </el-select>
+            />
           </div>
 
           <!-- Kind字段选择 -->
           <div class="filter-item">
             <label class="filter-label">Kind</label>
-            <el-select
+            <el-select-v2
               v-model="selectedKind"
+              :options="kindOptions"
               placeholder="请选择Kind"
               filterable
               clearable
+              :fit-input-width="false"
               :disabled="!selectedK8s"
               style="width: 120px"
               @clear="() => (selectedKind = '[全部]')"
-            >
-              <el-option
-                v-for="item in kindList"
-                :key="item"
-                :label="item"
-                :value="item"
-              />
-            </el-select>
+            />
           </div>
 
           <!-- Name字段选择 -->
           <div class="filter-item">
             <label class="filter-label">名称</label>
-            <el-select
+            <el-select-v2
               v-model="selectedName"
+              :options="nameOptions"
               filterable
               clearable
+              :fit-input-width="false"
               :disabled="!selectedK8s"
               style="width: 200px"
               @clear="() => (selectedName = '[全部]')"
-            >
-              <el-option
-                v-for="item in nameList"
-                :key="item"
-                :label="item"
-                :value="item"
-              />
-            </el-select>
+            />
           </div>
 
           <!-- Reason字段选择 -->
@@ -111,23 +98,18 @@
               placement="top"
               effect="dark"
             >
-              <el-select
+              <el-select-v2
                 v-model="selectedReason"
+                :options="reasonOptions"
                 placeholder="支持输入, 模糊匹配"
                 filterable
                 clearable
                 allow-create
+                :fit-input-width="false"
                 :disabled="!selectedK8s"
                 style="width: 180px"
                 @clear="() => (selectedReason = '[全部]')"
-              >
-                <el-option
-                  v-for="item in reasonList"
-                  :key="item"
-                  :label="item"
-                  :value="item"
-                />
-              </el-select>
+              />
             </el-tooltip>
           </div>
 
@@ -184,43 +166,33 @@
             <!-- ReportingComponent字段选择 -->
             <div class="filter-item">
               <label class="filter-label">来源</label>
-              <el-select
+              <el-select-v2
                 v-model="selectedReportingComponent"
+                :options="reportingComponentOptions"
                 placeholder="请选择ReportingComponent"
                 filterable
                 clearable
+                :fit-input-width="false"
                 :disabled="!selectedK8s"
                 style="width: 220px"
                 @clear="() => (selectedReportingComponent = '[全部]')"
-              >
-                <el-option
-                  v-for="item in reportingComponentList"
-                  :key="item"
-                  :label="item"
-                  :value="item"
-                />
-              </el-select>
+              />
             </div>
 
             <!-- ReportingInstance字段选择 -->
             <div class="filter-item">
               <label class="filter-label">来源IP</label>
-              <el-select
+              <el-select-v2
                 v-model="selectedReportingInstance"
+                :options="reportingInstanceOptions"
                 placeholder="请选择ReportingInstance"
                 filterable
                 clearable
+                :fit-input-width="false"
                 :disabled="!selectedK8s"
                 style="width: 140px"
                 @clear="() => (selectedReportingInstance = '[全部]')"
-              >
-                <el-option
-                  v-for="item in reportingInstanceList"
-                  :key="item"
-                  :label="item"
-                  :value="item"
-                />
-              </el-select>
+              />
             </div>
 
             <!-- Count字段输入 -->
@@ -405,7 +377,7 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, onMounted, watch, nextTick } from "vue";
+import { ref, computed, onMounted, watch, nextTick } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import type { LocationQueryRaw, LocationQueryValue } from "vue-router";
 import { ElMessage } from "element-plus";
@@ -459,7 +431,23 @@ const reportingComponentList = ref<string[]>([]);
 const reportingInstanceList = ref<string[]>([]);
 const eventsMenuData = ref<EventMenuData | null>(null);
 const eventsData = ref<any[]>([]);
-const loading = ref(false);
+/** 菜单和事件同时查,两个都结束才算加载完 */
+const loadingCount = ref(0);
+const loading = computed(() => loadingCount.value > 0);
+
+/** el-select-v2 的选项(值和显示一样) */
+const toOptions = (list: string[]) =>
+  list.map(value => ({ value, label: value }));
+const namespaceOptions = computed(() => toOptions(namespaceList.value));
+const kindOptions = computed(() => toOptions(kindList.value));
+const nameOptions = computed(() => toOptions(nameList.value));
+const reasonOptions = computed(() => toOptions(reasonList.value));
+const reportingComponentOptions = computed(() =>
+  toOptions(reportingComponentList.value)
+);
+const reportingInstanceOptions = computed(() =>
+  toOptions(reportingInstanceList.value)
+);
 
 const getStringFromQuery = (
   value: LocationQueryValue | LocationQueryValue[] | undefined
@@ -552,8 +540,9 @@ let filtersInitialized = false;
 let filterWatcherSuppressDepth = 0;
 let allowWatcherDrivenReloads = false;
 let routeWatcherReady = false;
-let agentNamesCache: string[] | null = null;
-let agentNamesPromise: ReturnType<typeof getAgentNames> | null = null;
+/** 菜单、事件各自的请求序号:筛选变了又查一次时,先发出的请求晚回来也不覆盖新结果 */
+let menuSeq = 0;
+let querySeq = 0;
 
 const syncRouteQueryFromFilters = () => {
   // 已经离开本页:不能把筛选条件写进新页面的地址栏
@@ -819,55 +808,44 @@ const shortcuts = [
   }
 ];
 
-// 加载K8S列表
+// 加载K8S列表:只填下拉选项,选哪个集群见 onMounted(getAgentNames 自带 30 秒缓存,同时发出的请求合并成一次)
 const loadK8sList = async () => {
   try {
-    if (!agentNamesCache) {
-      if (!agentNamesPromise) {
-        agentNamesPromise = getAgentNames();
-      }
-      const response = await agentNamesPromise;
-      agentNamesPromise = null;
-      if (response.success && Array.isArray(response.data)) {
-        if (response.data.length > 0 && typeof response.data[0] === "string") {
-          agentNamesCache = response.data;
-        } else if (
-          response.data.length > 0 &&
-          Array.isArray(response.data[0])
-        ) {
-          agentNamesCache = response.data.map((item: any) => item[0]);
-        } else if (
-          response.data.length > 0 &&
-          typeof response.data[0] === "object"
-        ) {
-          agentNamesCache = response.data.map(
-            (item: any) => Object.values(item)[0] as string
-          );
-        } else {
-          agentNamesCache = [];
-        }
-      } else {
-        agentNamesCache = [];
+    const response = await getAgentNames();
+    let names: string[] = [];
+    if (response.success && Array.isArray(response.data)) {
+      if (response.data.length > 0 && typeof response.data[0] === "string") {
+        names = response.data;
+      } else if (response.data.length > 0 && Array.isArray(response.data[0])) {
+        names = response.data.map((item: any) => item[0]);
+      } else if (
+        response.data.length > 0 &&
+        typeof response.data[0] === "object"
+      ) {
+        names = response.data.map(
+          (item: any) => Object.values(item)[0] as string
+        );
       }
     }
-
-    if (agentNamesCache) {
-      runWithFilterWatcherSuppressed(() => {
-        k8sList.value = [...agentNamesCache!];
-        if (k8sList.value.length > 0) {
-          if (searchStore.env && k8sList.value.includes(searchStore.env)) {
-            selectedK8s.value = searchStore.env;
-          } else {
-            selectedK8s.value = k8sList.value[0];
-            searchStore.setEnv(k8sList.value[0]);
-          }
-        }
-      });
-    }
+    k8sList.value = names;
   } catch (error) {
     console.error("加载K8S列表失败:", error);
     ElMessage.error("加载K8S列表失败");
   }
+};
+
+/** 按集群列表选集群:上次选的(store 里的)还在就用它,否则用第一个 */
+const pickK8sFromList = () => {
+  runWithFilterWatcherSuppressed(() => {
+    if (k8sList.value.length > 0) {
+      if (searchStore.env && k8sList.value.includes(searchStore.env)) {
+        selectedK8s.value = searchStore.env;
+      } else {
+        selectedK8s.value = k8sList.value[0];
+        searchStore.setEnv(k8sList.value[0]);
+      }
+    }
+  });
 };
 
 // 切换高级筛选显示状态
@@ -925,7 +903,8 @@ const queryEventsData = async () => {
     return;
   }
 
-  loading.value = true;
+  const seq = ++querySeq;
+  loadingCount.value += 1;
   try {
     const params: EventQueryParams = {
       k8s: selectedK8s.value,
@@ -980,6 +959,8 @@ const queryEventsData = async () => {
     }
 
     const response = await queryEvents(params);
+    // 之后又按新的筛选查了一次:这次的结果已经过时
+    if (seq !== querySeq) return;
 
     console.log("事件查询API响应:", response);
     if (response.success && response.data) {
@@ -992,12 +973,13 @@ const queryEventsData = async () => {
       ElMessage.warning("未查询到相关事件数据");
     }
   } catch (error) {
+    if (seq !== querySeq) return;
     console.error("查询事件数据失败:", error);
     ElMessage.error("查询事件数据失败");
     // 清空事件数据
     eventsData.value = [];
   } finally {
-    loading.value = false;
+    loadingCount.value -= 1;
   }
 };
 
@@ -1008,7 +990,8 @@ const loadEventsMenu = async () => {
     return;
   }
 
-  loading.value = true;
+  const seq = ++menuSeq;
+  loadingCount.value += 1;
   try {
     const params: EventMenuParams = {
       k8s: selectedK8s.value,
@@ -1038,6 +1021,8 @@ const loadEventsMenu = async () => {
     }
 
     const response = await getEventsMenu(params);
+    // 之后又按新的集群 / 时间 / 命名空间取了一次菜单:这次的结果已经过时
+    if (seq !== menuSeq) return;
 
     console.log("事件菜单API响应:", response);
     if (response.success && response.data) {
@@ -1099,6 +1084,7 @@ const loadEventsMenu = async () => {
       ElMessage.warning("未查询到相关事件数据");
     }
   } catch (error) {
+    if (seq !== menuSeq) return;
     console.error("加载事件菜单失败:", error);
     ElMessage.error("加载事件菜单失败");
     // 清空菜单数据
@@ -1110,7 +1096,7 @@ const loadEventsMenu = async () => {
     reportingInstanceList.value = [];
     eventsMenuData.value = null;
   } finally {
-    loading.value = false;
+    loadingCount.value -= 1;
   }
 };
 
@@ -1143,8 +1129,10 @@ const requestDataReload = (options: RequestReloadOptions = {}) => {
   if (reloadScheduled) {
     return;
   }
+  // 同一轮里的多次请求合并成一次;上一次还没查完时再请求,照常再查一次(旧结果按序号丢掉)
   reloadScheduled = true;
   Promise.resolve().then(async () => {
+    reloadScheduled = false;
     try {
       if (!filtersInitialized || applyingRouteToFilters) {
         return;
@@ -1154,16 +1142,17 @@ const requestDataReload = (options: RequestReloadOptions = {}) => {
       }
       const shouldReloadMenu = menuReloadNeeded;
       menuReloadNeeded = false;
-      if (shouldReloadMenu) {
-        await loadEventsMenu();
-      }
-      await queryEventsData();
+      // 菜单和事件同时查:菜单回来后只把空的筛选换成「[全部]」,后端对空值和「[全部]」一样不过滤,
+      // 所以事件不用等菜单
+      await Promise.all([
+        shouldReloadMenu ? loadEventsMenu() : undefined,
+        queryEventsData()
+      ]);
     } catch (error) {
       console.error("刷新事件数据失败:", error);
     } finally {
       allowWatcherDrivenReloads = true;
       routeWatcherReady = true;
-      reloadScheduled = false;
     }
   });
 };
@@ -1254,10 +1243,18 @@ watch(
 
 // 组件挂载时加载数据
 onMounted(async () => {
-  await loadK8sList();
-  // 等集群列表期间已经离开本页:不再读新页面的 query、不再查询
-  if (route.path !== selfPath) {
-    return;
+  // 地址栏带了集群,或者 store 里有上次选的集群:集群列表和菜单、事件同时取,不等集群列表;
+  // 只有还没选过集群时才要先等集群列表
+  const urlK8s = getStringFromQuery(route.query.k8s);
+  const assumedK8s = urlK8s || selectedK8s.value;
+  const k8sListReady = loadK8sList();
+  if (!assumedK8s) {
+    await k8sListReady;
+    // 等集群列表期间已经离开本页:不再读新页面的 query、不再查询
+    if (route.path !== selfPath) {
+      return;
+    }
+    pickK8sFromList();
   }
   applyingRouteToFilters = true;
   applyRouteQueryToFilters();
@@ -1267,6 +1264,26 @@ onMounted(async () => {
   if (selectedK8s.value && dateRange.value) {
     requestDataReload({ reloadMenu: true });
   }
+  if (!assumedK8s || urlK8s) {
+    // 地址栏指定的集群直接用,不按列表核对(和原来一样)
+    return;
+  }
+  await k8sListReady;
+  // 集群列表回来后核对:上次选的集群已经不在列表里时,和原来一样改成第一个,并重新查菜单和事件
+  if (
+    route.path !== selfPath ||
+    selectedK8s.value !== assumedK8s ||
+    !k8sList.value.length ||
+    k8sList.value.includes(assumedK8s)
+  ) {
+    return;
+  }
+  // 不经过筛选的 watch(第一次查询结束前它不会触发查询);store 由 selectedK8s 的 watch 同步
+  runWithFilterWatcherSuppressed(() => {
+    selectedK8s.value = k8sList.value[0];
+  });
+  syncRouteQueryFromFilters();
+  requestDataReload({ reloadMenu: true, clearMenu: true });
 });
 </script>
 

@@ -86,11 +86,10 @@
         <!-- 状态 -->
         <el-table-column label="状态" width="104" align="center">
           <template #default="{ row }">
-            <el-tooltip
-              effect="dark"
-              :content="statusTooltip(row)"
-              placement="top"
-            >
+            <!-- 提示里有每秒走动的剩余时间:写在 content 插槽里,只在悬停显示时才计算,
+                 不让整张表跟着时间重渲染 -->
+            <el-tooltip effect="dark" placement="top">
+              <template #content>{{ statusTooltip(row) }}</template>
               <el-tag
                 :type="STATUS_META[row.status].tagType"
                 :effect="row.status === 'active' ? 'dark' : 'plain'"
@@ -159,24 +158,10 @@
           </template>
         </el-table-column>
 
-        <!-- 剩余时间 -->
+        <!-- 剩余时间:每秒走动,在小组件里读当前时间(见 SilenceRemain) -->
         <el-table-column label="剩余" width="150">
           <template #default="{ row }">
-            <div v-if="row.status === 'active'">
-              <el-progress
-                :percentage="elapsedPercent(row)"
-                :stroke-width="6"
-                :show-text="false"
-                :color="elapsedColor(row)"
-              />
-              <div class="remain-text">{{ remainText(row) }}</div>
-            </div>
-            <div v-else-if="row.status === 'pending'" class="remain-text">
-              {{ pendingText(row) }}后生效
-            </div>
-            <div v-else class="remain-text muted">
-              {{ endedText(row) }}
-            </div>
+            <SilenceRemain :row="row" />
           </template>
         </el-table-column>
 
@@ -326,7 +311,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
+import {
+  ref,
+  reactive,
+  computed,
+  onMounted,
+  onUnmounted,
+  provide,
+  watch
+} from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { Search, Plus, ArrowDown, RefreshRight } from "@element-plus/icons-vue";
@@ -344,6 +337,13 @@ import {
 import { useUserStoreHook } from "@/store/modules/user";
 import { usePermission } from "@/utils/usePermission";
 import SilenceEditDialog from "./components/SilenceEditDialog.vue";
+import SilenceRemain from "./components/SilenceRemain.vue";
+import {
+  SILENCE_NOW,
+  endedText,
+  pendingText,
+  remainText
+} from "./components/silence-time";
 
 defineOptions({ name: "AlarmSilence" });
 
@@ -395,8 +395,10 @@ const dialogVisible = ref(false);
 const editingRule = ref<SilenceRule | null>(null);
 const prefillMatchers = ref<SilenceMatcher[] | null>(null);
 
-// 每秒推进一次，驱动剩余时间与进度条实时刷新
+// 每秒推进一次，驱动剩余时间与进度条实时刷新。只有「剩余」列的小组件(SilenceRemain)和
+// 正在显示的状态提示读它,时间走动时不重渲染整张表;列表里有生效中 / 待生效的规则才计时
 const nowTs = ref(Date.now());
+provide(SILENCE_NOW, nowTs);
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 
 const autoRefreshInterval = ref(0);
@@ -444,70 +446,35 @@ const isRegexOp = (op: string) => op === "=~" || op === "!~";
 const formatTime = (value: string | null) =>
   value ? dayjs(value).format("YYYY-MM-DD HH:mm:ss") : "—";
 
-const humanize = (seconds: number) => {
-  const abs = Math.max(0, Math.floor(seconds));
-  const d = Math.floor(abs / 86400);
-  const h = Math.floor((abs % 86400) / 3600);
-  const m = Math.floor((abs % 3600) / 60);
-  const s = abs % 60;
-  if (d > 0) return `${d}天${h}小时`;
-  if (h > 0) return `${h}小时${m}分`;
-  if (m > 0) return `${m}分${s}秒`;
-  return `${s}秒`;
-};
-
-const remainSeconds = (row: SilenceRule) => {
-  if (!row.ends_at) return null;
-  return (dayjs(row.ends_at).valueOf() - nowTs.value) / 1000;
-};
-
-const remainText = (row: SilenceRule) => {
-  const remain = remainSeconds(row);
-  if (remain === null) return "长期有效";
-  return remain <= 0 ? "即将过期" : `还剩 ${humanize(remain)}`;
-};
-
-const pendingText = (row: SilenceRule) =>
-  humanize((dayjs(row.starts_at).valueOf() - nowTs.value) / 1000);
-
-const endedText = (row: SilenceRule) => {
-  if (row.status === "revoked") {
-    const by = row.revoked_by ? `由 ${row.revoked_by} ` : "";
-    return `${by}已解除`;
-  }
-  if (!row.ends_at) return "已结束";
-  return `已过期 ${humanize((nowTs.value - dayjs(row.ends_at).valueOf()) / 1000)}`;
-};
-
-const elapsedPercent = (row: SilenceRule) => {
-  if (!row.ends_at) return 0;
-  const start = dayjs(row.starts_at).valueOf();
-  const end = dayjs(row.ends_at).valueOf();
-  if (end <= start) return 100;
-  const pct = ((nowTs.value - start) / (end - start)) * 100;
-  return Math.min(100, Math.max(0, Math.round(pct)));
-};
-
-// 越接近结束越醒目，提醒运维该规则快要失效
-const elapsedColor = (row: SilenceRule) => {
-  const pct = elapsedPercent(row);
-  if (pct >= 90) return "#F56C6C";
-  if (pct >= 70) return "#E6A23C";
-  return "#67C23A";
-};
-
+// 只在状态提示显示时调用(el-tooltip 的 content 插槽),这时才读每秒走动的时间
 const statusTooltip = (row: SilenceRule) => {
+  const now = nowTs.value;
   switch (row.status) {
     case "active":
-      return `${remainText(row)}，命中的告警不会推送通知`;
+      return `${remainText(row, now)}，命中的告警不会推送通知`;
     case "pending":
-      return `${pendingText(row)}后开始屏蔽`;
+      return `${pendingText(row, now)}后开始屏蔽`;
     case "expired":
-      return `${endedText(row)}，规则已不再生效`;
+      return `${endedText(row, now)}，规则已不再生效`;
     default:
-      return `${formatTime(row.revoked_at)} ${endedText(row)}`;
+      return `${formatTime(row.revoked_at)} ${endedText(row, now)}`;
   }
 };
+
+/** 有生效中 / 待生效的规则时剩余时间才会变,才需要每秒计时 */
+const hasLiveRows = computed(() =>
+  tableData.value.some(
+    row => row.status === "active" || row.status === "pending"
+  )
+);
+watch(hasLiveRows, live => {
+  if (live && !tickTimer) {
+    tickTimer = setInterval(() => (nowTs.value = Date.now()), 1000);
+  } else if (!live && tickTimer) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+  }
+});
 
 // 过期/解除的行整体淡化，与生效中的规则形成明显区分
 const rowClassName = ({ row }: { row: SilenceRule }) =>
@@ -523,6 +490,8 @@ const fetchList = async () => {
       page: query.page,
       pageSize: query.pageSize
     });
+    // 没有生效中 / 待生效的规则时不计时,已过期多久按拿到列表时的时间算
+    nowTs.value = Date.now();
     tableData.value = res.data || [];
     total.value = res.total || 0;
     stats.value = res.stats || stats.value;
@@ -687,7 +656,6 @@ onMounted(() => {
   }
 
   fetchList();
-  tickTimer = setInterval(() => (nowTs.value = Date.now()), 1000);
 });
 
 onUnmounted(() => {
@@ -785,12 +753,6 @@ onUnmounted(() => {
 
 .period-end {
   color: var(--el-text-color-secondary);
-}
-
-.remain-text {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--el-text-color-regular);
 }
 
 .muted {

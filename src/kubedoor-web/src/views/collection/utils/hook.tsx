@@ -1,5 +1,5 @@
 // import "./reset.css";
-// import dayjs from "dayjs";
+import dayjs from "dayjs";
 import { deviceDetection } from "@pureadmin/utils";
 import { getCollection, getEnv } from "@/api/resource";
 // import { ElMessageBox } from "element-plus";
@@ -159,15 +159,20 @@ export function useCollection(searchStore: any) {
   );
 
   onMounted(async () => {
-    const [envRes] = await Promise.all([getEnv()]);
+    const envRes = await getEnv();
     envList.value = envRes.data;
 
-    // 如果 store 中有环境值，触发搜索
+    // 如果 store 中有环境值，触发搜索(以前误用 includes 传函数,永远不成立,进页面从不自动查询)。
+    // 采集数据按天查、日期必填:还没选日期时查最近一份完整的数据,也就是昨天的
+    // (kubedoor-collect 每天 01:00 采集到昨天为止,今天的高峰期要到明天才采集)
     if (
       searchStore.env &&
-      envList.value.includes(item => item[0] == searchStore.env)
+      envList.value.some(item => item[0] == searchStore.env)
     ) {
       queryForm.env = searchStore.env;
+      if (!queryForm.date) {
+        queryForm.date = dayjs().subtract(1, "day").format("YYYY-MM-DD");
+      }
       onSearch();
     }
   });

@@ -56,6 +56,8 @@ const domainRoutes = computed(() =>
     .map((route, index) => ({ route, position: index + 1 }))
     .filter(({ route }) => domainBlockCount(route.match_rules))
 );
+/** 规则表格的 row-key:固定函数(模板里写箭头函数每次渲染都是新的),Element Plus 要求返回字符串 */
+const domainRowKey = (row: { route: IstioRoute }) => String(row.route.id);
 
 /** 可复制的来源:其他集群(纳入了的用组标准里的 hosts 和域名,没纳入的用集群现状) */
 const copySources = computed(() =>
@@ -289,7 +291,7 @@ async function save() {
             size="small"
             border
             max-height="340"
-            :row-key="r => r.route.id"
+            :row-key="domainRowKey"
           >
             <el-table-column label="规则" min-width="260">
               <template #default="{ row }">
