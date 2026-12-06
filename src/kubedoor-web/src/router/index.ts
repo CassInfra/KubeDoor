@@ -8,7 +8,6 @@ import { usePermissionStoreHook } from "@/store/modules/permission";
 import { useUserStoreHook } from "@/store/modules/user";
 import { isUrl, isAllEmpty } from "@pureadmin/utils";
 import { getSetupMarker } from "@/api/setup";
-import { needsSetup } from "@/views/setup/setup-utils";
 import {
   ascending,
   getTopMenu,
@@ -120,8 +119,15 @@ function routeAllowed(to: ToRouteType) {
 router.beforeEach(async (to: ToRouteType, _from, next) => {
   // 只依据独立引导标记进入安装；master/数据库故障不能触发重新初始化。
   // 首次导航只查一次，完成向导后可正常进入登录页。
+  // 安装完成后没有标记文件(marker 为 null),不用加载安装向导的工具代码
   if (!initialSetupCheck)
-    initialSetupCheck = getSetupMarker().then(marker => needsSetup(marker));
+    initialSetupCheck = getSetupMarker()
+      .then(async marker =>
+        marker
+          ? (await import("@/views/setup/setup-utils")).needsSetup(marker)
+          : false
+      )
+      .catch(() => false);
   if (
     _from.name === undefined &&
     to.path !== "/setup" &&

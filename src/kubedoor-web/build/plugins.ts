@@ -48,12 +48,12 @@ export function getPluginsList(
      * vite-plugin-router-warn只在开发环境下启用，只处理vue-router文件并且只在服务启动或重启时运行一次，性能消耗可忽略不计
      */
     removeNoMatch(),
-    // mock支持
+    // mock 只在开发环境用;生产包不注入(enableProd 会把 xhook 拦截层打进主包,所有 XHR / fetch 都要多包一层)
     vitePluginFakeServer({
       logger: false,
       include: "mock",
       infixName: false,
-      enableProd: true
+      enableProd: false
     }),
     // 自定义主题
     themePreprocessorPlugin({

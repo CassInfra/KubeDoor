@@ -32,6 +32,16 @@ data:
         keepalive_timeout  7200;
         client_max_body_size 50m;
 
+        # 压缩:前端构建时已生成 .gz,静态文件直接发预压缩版本(gzip_static);
+        # 接口 JSON 等动态响应实时压缩。SSE(text/event-stream)不在 gzip_types 里,不受影响
+        gzip  on;
+        gzip_static  on;
+        gzip_comp_level  5;
+        gzip_min_length  1024;
+        gzip_vary  on;
+        gzip_proxied  any;
+        gzip_types  text/plain text/css application/javascript text/javascript application/json image/svg+xml;
+
         map "$time_iso8601 # $msec" $time_iso8601_ms { "~(^[^+]+)(\+[0-9:]+) # \d+\.(\d+)$" $1.$3$2; }
         # 登录、改密、账号与 LDAP 管理的请求体里有明文口令,不进日志
         map $uri $kd_log_body {
@@ -85,6 +95,13 @@ data:
             # ---------- 静态页面(前端是 hash 路由,不需要 try_files;登录页不需要认证) ----------
             location / {
                 root /www/dist;
+                # index.html、platform-config.json 等文件名不带 hash,每次都向服务端确认(没变时回 304)
+                add_header Cache-Control "no-cache";
+            }
+            # 构建产物的文件名带内容 hash,内容一变文件名就变,可以长期缓存、不再发请求确认
+            location ^~ /static/ {
+                root /www/dist;
+                add_header Cache-Control "public, max-age=31536000, immutable";
             }
 
             # ---------- 接口和 WebSocket(Pod 日志、实时状态、agent 注册):直接转给 master ----------

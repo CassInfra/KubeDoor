@@ -7,21 +7,22 @@ export const configCompressPlugin = (
 ): Plugin | Plugin[] => {
   if (compress === "none") return null;
 
+  // 只压缩文本类资源:图片、字体本身已压缩,再压只会多出无用的 .gz
+  const textAsset = /\.(js|mjs|json|css|html|svg|txt)$/i;
   const gz = {
     // 生成的压缩包后缀
     ext: ".gz",
-    // 体积大于threshold才会被压缩
-    threshold: 0,
-    // 默认压缩.js|mjs|json|css|html后缀文件，设置成true，压缩全部文件
-    filter: () => true,
+    // 体积大于threshold才会被压缩(和 nginx 的 gzip_min_length 一致)
+    threshold: 1024,
+    filter: textAsset,
     // 压缩后是否删除原始文件
     deleteOriginFile: false
   };
   const br = {
     ext: ".br",
     algorithm: "brotliCompress",
-    threshold: 0,
-    filter: () => true,
+    threshold: 1024,
+    filter: textAsset,
     deleteOriginFile: false
   };
 

@@ -59,7 +59,8 @@ export default ({ mode }: ConfigEnv): UserConfigExport => {
     },
     build: {
       // https://cn.vitejs.dev/guide/build.html#browser-compatibility
-      target: "es2015",
+      // es2020:对象展开、async/await、可选链等保持原生写法,不再降级转译(产物更小、执行更快)
+      target: "es2020",
       sourcemap: false,
       // 消除打包大小超过500kb警告
       chunkSizeWarningLimit: 4000,
