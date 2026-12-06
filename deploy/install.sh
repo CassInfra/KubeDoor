@@ -758,9 +758,14 @@ EOF
 
 upgrade_nginx_patch() {
     printf 'data:\n  nginx.conf: |\n'
+    nginx_root_block=false
     while IFS= read -r nginx_line || [ -n "$nginx_line" ]; do
+        # 去掉行首空白和行尾 \r 后再比较，缩进、换行符不同的配置也能认出
+        nginx_trim=${nginx_line#"${nginx_line%%[![:space:]]*}"}
+        nginx_trim=${nginx_trim%"$CR"}
         case "$nginx_line" in
             *'location ~ ^/(api|ws)(/|$) {'*)
+                [ "$NGINX_AGENT_LOCATION" = true ] || { printf '    %s\n' "$nginx_line"; continue; }
                 # 2.3.0 的通用 API 日志包含 body；新 Agent 安装接口会接收 kubeconfig。
                 yaml <<'EOF'
                 location ^~ /api/admin/agent-installations {
@@ -777,6 +782,48 @@ EOF
                 ;;
         esac
         printf '    %s\n' "$nginx_line"
+        # 2.7 起前端构建时生成 .gz：开 gzip（静态文件发预压缩版本，接口 JSON 实时压缩），插在 http 段开头
+        if [ "$NGINX_GZIP" = true ]; then
+            case "$nginx_trim" in
+                'http {')
+                    yaml <<'EOF'
+        # 压缩：前端构建时已生成 .gz，静态文件直接发预压缩版本（gzip_static）；
+        # 接口 JSON 等动态响应实时压缩。SSE（text/event-stream）不在 gzip_types 里，不受影响
+        gzip  on;
+        gzip_static  on;
+        gzip_comp_level  5;
+        gzip_min_length  1024;
+        gzip_vary  on;
+        gzip_proxied  any;
+        gzip_types  text/plain text/css application/javascript text/javascript application/json image/svg+xml;
+
+EOF
+                    ;;
+            esac
+        fi
+        # 静态页面：文件名不带 hash 的每次协商，带 hash 的 /static/ 长期缓存
+        if [ "$NGINX_STATIC_CACHE" = true ]; then
+            case "$nginx_trim" in
+                'location / {') nginx_root_block=true ;;
+                'root /www/dist;')
+                    [ "$nginx_root_block" != true ] || printf '%s\n' \
+                        '                # index.html、platform-config.json 等文件名不带 hash，每次都向服务端确认（没变时回 304）' \
+                        '                add_header Cache-Control "no-cache";'
+                    ;;
+                '}')
+                    if [ "$nginx_root_block" = true ]; then
+                        nginx_root_block=false
+                        yaml <<'EOF'
+            # 构建产物的文件名带内容 hash，内容一变文件名就变，可以长期缓存、不再发请求确认
+            location ^~ /static/ {
+                root /www/dist;
+                add_header Cache-Control "public, max-age=31536000, immutable";
+            }
+EOF
+                    fi
+                    ;;
+            esac
+        fi
     done <<EOF
 $UPGRADE_NGINX
 EOF
@@ -1027,6 +1074,7 @@ upgrade_control() {
     UPGRADE_NGINX=$(field ConfigMap nginx-config '{.data.nginx\.conf}')
     [ -n "$UPGRADE_NGINX" ] || die '缺少 nginx-config/nginx.conf，无法核对升级兼容性'
     NGINX_PATCH=false
+    NGINX_AGENT_LOCATION=false
     case "$UPGRADE_NGINX" in
         *'location ^~ /api/admin/agent-installations'*) ;;
         *)
@@ -1037,9 +1085,27 @@ upgrade_control() {
             case "$UPGRADE_NGINX" in *'log_format ai_safe'*'upstream kubedoor_master'*) ;;
                 *) die 'Nginx 缺少 ai_safe 日志或 kubedoor_master upstream，请先人工核对配置' ;; esac
             NGINX_PATCH=true
+            NGINX_AGENT_LOCATION=true
             printf '%s\n' '  Nginx: 补充 Agent 安装接口代理及安全日志，保留其他现有配置'
             ;;
     esac
+    # 2.7 起开 gzip、给静态资源加缓存头；老配置里没有的补上，认不出插入位置时只提示、不影响升级
+    NGINX_GZIP=false
+    NGINX_STATIC_CACHE=false
+    case "$UPGRADE_NGINX" in
+        *gzip_static*) ;;
+        *'http {'*) NGINX_GZIP=true ;;
+        *) warn 'Nginx 配置里没有找到 http 段，跳过开启 gzip；可参照新版 40-web.yaml 手动补上' ;;
+    esac
+    case "$UPGRADE_NGINX" in
+        *'location ^~ /static/ {'*) ;;
+        *'root /www/dist;'*) NGINX_STATIC_CACHE=true ;;
+        *) warn 'Nginx 配置里没有静态页面的 location，跳过静态资源缓存头；可参照新版 40-web.yaml 手动补上' ;;
+    esac
+    if [ "$NGINX_GZIP" = true ] || [ "$NGINX_STATIC_CACHE" = true ]; then
+        NGINX_PATCH=true
+        printf '%s\n' '  Nginx: 开启 gzip 压缩、给静态资源加缓存头，保留其他现有配置'
+    fi
     UPGRADE_RESOURCES="$UPGRADE_RESOURCES configmap/nginx-config"
     # Grafana 看板：装了 Grafana（kubedoor-dash）才同步；它和挂载着的 kubedoor-dash-* ConfigMap 都进备份
     DASH_MAPS=
