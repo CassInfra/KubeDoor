@@ -43,6 +43,16 @@ export default {
       }
     },
     {
+      path: "/monit/configmap",
+      name: "ConfigMapManager",
+      component: () => import("@/views/monit/configmap/index.vue"),
+      meta: {
+        title: "ConfigMap",
+        icon: "ep:document",
+        showLink: VITE_HIDE_HOME === "true" ? false : true
+      }
+    },
+    {
       path: "/monit/service",
       name: "ServiceManager",
       component: () => import("@/views/monit/service/index.vue"),
@@ -62,17 +72,6 @@ export default {
         showLink: VITE_HIDE_HOME === "true" ? false : true
       }
     },
-    {
-      path: "/monit/configmap",
-      name: "ConfigMapManager",
-      component: () => import("@/views/monit/configmap/index.vue"),
-      meta: {
-        title: "ConfigMap",
-        icon: "ep:document",
-        showLink: VITE_HIDE_HOME === "true" ? false : true
-      }
-    },
-
     {
       path: "/monit/statefulset",
       name: "StatefulSetManager",
@@ -99,7 +98,7 @@ export default {
       name: "CoreDnsManager",
       component: () => import("@/views/monit/coredns/index.vue"),
       meta: {
-        title: "CoreDNS管理",
+        title: "CoreDNS",
         icon: "ep:compass",
         showLink: VITE_HIDE_HOME === "true" ? false : true
       }

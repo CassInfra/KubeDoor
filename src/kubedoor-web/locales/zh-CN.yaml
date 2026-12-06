@@ -85,7 +85,7 @@ menus:
   resourceCollection: 每日高峰资源
   resourceStatistics: 高峰资源看板📊
   resourceMonit: 资源管理
-  k8sOverview: K8S资源总览
+  k8sOverview: Dashboard
   RealtimeResource: Deployment
   resourceMonitk8s: K8S监控看板📊
   resourceMonitnode: 节点监控看板📊
