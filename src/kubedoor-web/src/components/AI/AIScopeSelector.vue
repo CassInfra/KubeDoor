@@ -339,21 +339,27 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: nowrap;
   gap: 10px 12px;
-  align-items: flex-end;
+  align-items: center;
 }
 
+// 字段名和下拉框同一行，省掉原来单独一行的字段名高度
 .scope-field {
+  display: flex;
+  gap: 8px;
+  align-items: center;
   min-width: 0;
 
   > span {
-    display: block;
-    margin-bottom: 6px;
+    flex: 0 0 auto;
     font-size: 12px;
     color: var(--el-text-color-regular);
+    white-space: nowrap;
   }
 
   .el-select {
-    width: 100%;
+    flex: 1;
+    width: auto;
+    min-width: 0;
   }
 }
 
@@ -371,12 +377,13 @@ onBeforeUnmount(() => {
 }
 
 .field-execution {
-  flex: 1 1 136px;
-  max-width: 190px;
+  flex: 1 1 180px;
+  max-width: 240px;
 }
 
 .field-concurrency {
-  flex: 0 0 112px;
+  flex: 1 1 180px;
+  max-width: 220px;
 
   .el-input-number {
     width: 100%;

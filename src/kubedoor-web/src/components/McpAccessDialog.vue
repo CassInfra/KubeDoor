@@ -4,7 +4,6 @@ import dayjs from "dayjs";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
 import { copyTextToClipboard } from "@pureadmin/utils";
-import PlugLine from "@iconify-icons/ri/plug-line";
 import { emitter } from "@/utils/mitt";
 import {
   createMcpTokenApi,
@@ -26,7 +25,10 @@ const createdJustNow = ref(false);
 const activeTab = ref("json");
 
 const origin = window.location.origin;
-const baseUrl = `${origin}/mcp`;
+const transport = ref<"streamable" | "sse">("streamable");
+const baseUrl = computed(() =>
+  transport.value === "streamable" ? `${origin}/mcp` : `${origin}/sse`
+);
 const tokenOrPlaceholder = computed(() => token.value || "<你的 MCP Token>");
 
 const statusText = computed(() => {
@@ -44,7 +46,7 @@ const jsonConfig = computed(() =>
     {
       mcpServers: {
         kubedoor: {
-          url: baseUrl,
+          url: baseUrl.value,
           headers: { Authorization: `Bearer ${tokenOrPlaceholder.value}` }
         }
       }
@@ -56,12 +58,13 @@ const jsonConfig = computed(() =>
 
 const claudeCommand = computed(
   () =>
-    `claude mcp add --transport http kubedoor ${baseUrl} \\\n  --header "Authorization: Bearer ${tokenOrPlaceholder.value}"`
+    `claude mcp add --transport ${transport.value === "streamable" ? "http" : "sse"} kubedoor ${baseUrl.value} \\\n  --header "Authorization: Bearer ${tokenOrPlaceholder.value}"`
 );
 
-const curlCommand = computed(
-  () =>
-    `curl -N ${baseUrl} \\\n  -H "Authorization: Bearer ${tokenOrPlaceholder.value}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'`
+const curlCommand = computed(() =>
+  transport.value === "streamable"
+    ? `curl -N ${baseUrl.value} \\\n  -H "Authorization: Bearer ${tokenOrPlaceholder.value}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'`
+    : `curl -N ${baseUrl.value} \\\n  -H "Authorization: Bearer ${tokenOrPlaceholder.value}"`
 );
 
 const currentSnippet = computed(() => {
@@ -176,25 +179,16 @@ onBeforeUnmount(() => emitter.off("openMcpAccess", open));
     class="mcp-access-dialog"
   >
     <template #header>
-      <div class="mcp-hero">
-        <div class="mcp-hero-orb mcp-hero-orb-a" />
-        <div class="mcp-hero-orb mcp-hero-orb-b" />
-        <div class="mcp-hero-main">
-          <div class="mcp-hero-icon">
-            <IconifyIconOffline :icon="PlugLine" />
-          </div>
-          <div class="mcp-hero-copy">
-            <div class="mcp-eyebrow">MCP · KUBE DOOR</div>
-            <h3>接入 MCP</h3>
-            <p>
-              用你自己的独立 Token，把花折 AI 接到 Claude Desktop、Cursor
-              等客户端。
-            </p>
-          </div>
-          <el-tag class="mcp-hero-tag" effect="dark" round>独立 Token</el-tag>
+      <div class="mcp-header">
+        <div class="mcp-header-copy">
+          <h3>接入 MCP</h3>
+          <p>
+            用你自己的 MCP Token，把花折 AI 接到 Claude Desktop、Cursor
+            等客户端。
+          </p>
         </div>
         <button
-          class="mcp-hero-close"
+          class="mcp-header-close"
           type="button"
           aria-label="关闭"
           @click="visible = false"
@@ -279,6 +273,10 @@ onBeforeUnmount(() => emitter.off("openMcpAccess", open));
         <section class="mcp-card">
           <div class="mcp-step">01</div>
           <div class="mcp-card-title">接入地址</div>
+          <el-radio-group v-model="transport" class="mcp-transport">
+            <el-radio value="streamable">Streamable HTTP（推荐）</el-radio>
+            <el-radio value="sse">SSE（旧客户端）</el-radio>
+          </el-radio-group>
           <div class="mcp-endpoint">
             <code>{{ baseUrl }}</code>
             <el-button link type="primary" @click="copy(baseUrl, '地址已复制')">
@@ -286,8 +284,11 @@ onBeforeUnmount(() => emitter.off("openMcpAccess", open));
             </el-button>
           </div>
           <div class="mcp-card-sub">
-            推荐 Streamable HTTP；旧客户端可把 <code>/mcp</code> 换成
-            <code>/sse</code>。
+            {{
+              transport === "streamable"
+                ? "新版 MCP 的 HTTP 传输，地址以 /mcp 结尾。"
+                : "旧版 HTTP + SSE 传输，消息走 /messages；只支持 SSE 的客户端用这个。"
+            }}
           </div>
         </section>
 
@@ -396,124 +397,61 @@ onBeforeUnmount(() => emitter.off("openMcpAccess", open));
 </style>
 
 <style lang="scss" scoped>
-.mcp-hero {
-  position: relative;
+.mcp-header {
   display: flex;
-  align-items: center;
-  padding: 22px 26px;
-  overflow: hidden;
-  color: #fff;
-  background:
-    radial-gradient(
-      circle at 85% 20%,
-      rgb(255 255 255 / 18%) 0,
-      transparent 35%
-    ),
-    linear-gradient(135deg, #4f46e5 0%, #7c3aed 45%, #db2777 100%);
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 20px 24px 16px;
+  background: var(--el-bg-color);
+  border-bottom: 1px solid var(--el-border-color-lighter);
 }
 
-.mcp-hero-orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(2px);
-  pointer-events: none;
-}
-
-.mcp-hero-orb-a {
-  top: -40px;
-  right: 80px;
-  width: 160px;
-  height: 160px;
-  background: rgb(255 255 255 / 10%);
-}
-
-.mcp-hero-orb-b {
-  right: -30px;
-  bottom: -60px;
-  width: 130px;
-  height: 130px;
-  background: rgb(255 255 255 / 8%);
-}
-
-.mcp-hero-main {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex: 1;
-  gap: 14px;
-  align-items: center;
-  min-width: 0;
-}
-
-.mcp-hero-icon {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 46px;
-  height: 46px;
-  font-size: 24px;
-  color: #fff;
-  background: rgb(255 255 255 / 16%);
-  border: 1px solid rgb(255 255 255 / 22%);
-  border-radius: 14px;
-  backdrop-filter: blur(8px);
-}
-
-.mcp-hero-copy {
+.mcp-header-copy {
   min-width: 0;
 
   h3 {
-    margin: 2px 0 3px;
-    font-size: 22px;
+    margin: 0;
+    font-size: 20px;
     font-weight: 700;
-    letter-spacing: 0.2px;
+    color: var(--el-text-color-primary);
   }
 
   p {
-    margin: 0;
+    margin: 6px 0 0;
     font-size: 13px;
     line-height: 1.6;
-    color: rgb(255 255 255 / 82%);
+    color: var(--el-text-color-secondary);
   }
 }
 
-.mcp-eyebrow {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 2px;
-  color: rgb(255 255 255 / 62%);
-}
-
-.mcp-hero-tag {
-  flex: none;
-  margin-left: auto;
-  color: #fff;
-  background: rgb(255 255 255 / 14%);
-  border-color: rgb(255 255 255 / 22%);
-}
-
-.mcp-hero-close {
-  position: relative;
-  z-index: 2;
+.mcp-header-close {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
   width: 30px;
   height: 30px;
-  margin-left: 12px;
-  color: rgb(255 255 255 / 82%);
+  color: var(--el-text-color-secondary);
   cursor: pointer;
-  background: rgb(255 255 255 / 12%);
+  background: var(--el-fill-color-light);
   border: 0;
   border-radius: 50%;
-  transition: background 0.2s ease;
+  transition:
+    background 0.2s ease,
+    color 0.2s ease;
 
   &:hover {
-    color: #fff;
-    background: rgb(255 255 255 / 22%);
+    color: var(--el-text-color-primary);
+    background: var(--el-fill-color);
   }
+}
+
+.mcp-transport {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 8px;
 }
 
 .mcp-body {
@@ -838,30 +776,16 @@ onBeforeUnmount(() => emitter.off("openMcpAccess", open));
 }
 
 @media (max-width: 768px) {
-  .mcp-hero {
-    padding: 18px;
+  .mcp-header {
+    padding: 18px 16px 14px;
   }
 
-  .mcp-hero-main {
-    gap: 10px;
-  }
-
-  .mcp-hero-icon {
-    width: 38px;
-    height: 38px;
-    font-size: 20px;
-  }
-
-  .mcp-hero-copy h3 {
+  .mcp-header-copy h3 {
     font-size: 18px;
   }
 
-  .mcp-hero-copy p {
+  .mcp-header-copy p {
     font-size: 12px;
-  }
-
-  .mcp-hero-tag {
-    display: none;
   }
 
   .mcp-body {

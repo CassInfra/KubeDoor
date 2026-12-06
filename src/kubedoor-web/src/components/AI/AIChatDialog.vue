@@ -2055,22 +2055,29 @@ watch(
 }
 
 // Skills 放在资源选择那一行（AIScopeSelector 的插槽），宽度规则和资源选择一致
+// Skills 字段名和下拉框同一行，和资源选择保持一致
 .skill-field {
+  display: flex;
   flex: 1 1 0;
+  gap: 8px;
+  align-items: center;
   min-width: 0;
   max-width: 300px;
 
   .skill-label {
     display: flex;
+    flex: 0 0 auto;
     gap: 4px;
     align-items: center;
-    margin-bottom: 6px;
     font-size: 12px;
     color: var(--el-text-color-regular);
+    white-space: nowrap;
   }
 
   .el-select {
-    width: 100%;
+    flex: 1;
+    width: auto;
+    min-width: 0;
   }
 }
 
