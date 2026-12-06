@@ -67,8 +67,6 @@ const batchMode = computed(() => !!props.multiple && selected.value.length > 1);
 const deployment = computed(() => resourceKey(props.modelValue.deployment));
 const pod = computed(() => resourceKey(props.modelValue.pod));
 const namespace = computed(() => props.modelValue.namespace || "");
-const label = (resource: AIResource) =>
-  resource.namespace ? `${resource.namespace}/${resource.name}` : resource.name;
 
 function changeCluster(value: string | string[]) {
   const envs = Array.isArray(value)
@@ -276,11 +274,14 @@ onBeforeUnmount(() => {
             filterable
             @change="changeDeployment"
           >
+            <template #label="{ label, value }">
+              {{ parseResourceKey(value)?.name || label || value }}
+            </template>
             <el-option label="全部" value="" />
             <el-option
               v-for="item in deployments"
               :key="resourceKey(item)"
-              :label="label(item)"
+              :label="item.name"
               :value="resourceKey(item)"
             />
           </el-select>
@@ -300,11 +301,14 @@ onBeforeUnmount(() => {
             filterable
             @change="changePod"
           >
+            <template #label="{ label, value }">
+              {{ parseResourceKey(value)?.name || label || value }}
+            </template>
             <el-option label="全部" value="" />
             <el-option
               v-for="item in pods"
               :key="resourceKey(item)"
-              :label="label(item)"
+              :label="item.name"
               :value="resourceKey(item)"
             />
           </el-select>
