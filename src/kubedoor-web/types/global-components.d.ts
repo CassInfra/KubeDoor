@@ -86,7 +86,23 @@ declare module "vue" {
     ElSwitch: (typeof import("element-plus"))["ElSwitch"];
     ElTabPane: (typeof import("element-plus"))["ElTabPane"];
     ElTable: (typeof import("element-plus"))["ElTable"];
-    ElTableColumn: (typeof import("element-plus"))["ElTableColumn"];
+    /**
+     * Element Plus 2.14 起 el-table-column 是泛型组件,插槽 row 默认是 Record<PropertyKey, any>,
+     * 把 scope.row 传给有具体类型的函数会报类型错误(全仓库约 190 处)。这里把行类型实例化成 any,
+     * 和 2.14 之前一样;其余属性的类型检查不受影响。所以 tsconfig 不再引入 element-plus/global(它也声明了这个组件)
+     */
+    ElTableColumn: typeof import("element-plus").ElTableColumn<any>;
+    ElAutoResizer: (typeof import("element-plus"))["ElAutoResizer"];
+    ElAvatarGroup: (typeof import("element-plus"))["ElAvatarGroup"];
+    ElColorPickerPanel: (typeof import("element-plus"))["ElColorPickerPanel"];
+    ElCountdown: (typeof import("element-plus"))["ElCountdown"];
+    ElDatePickerPanel: (typeof import("element-plus"))["ElDatePickerPanel"];
+    ElInputOtp: (typeof import("element-plus"))["ElInputOtp"];
+    ElInputTag: (typeof import("element-plus"))["ElInputTag"];
+    ElMention: (typeof import("element-plus"))["ElMention"];
+    ElSplitter: (typeof import("element-plus"))["ElSplitter"];
+    ElSplitterPanel: (typeof import("element-plus"))["ElSplitterPanel"];
+    ElTableV2: (typeof import("element-plus"))["ElTableV2"];
     ElTabs: (typeof import("element-plus"))["ElTabs"];
     ElTag: (typeof import("element-plus"))["ElTag"];
     ElText: (typeof import("element-plus"))["ElText"];
