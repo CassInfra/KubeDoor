@@ -113,6 +113,8 @@ def create_app(service=None, token=None):
                 # 网页「模型设置」只读显示的企微专用模型（不含 API Key）；MCP 的集群列表不需要，只在这里加
                 result["shared_model"] = svc.shared_model()
                 result["multi_cluster_runs"] = True
+                # 分享弹窗要提示「管理员还没配置公网分享」；这里只给是否已配置，不返回 Token
+                result["public_share_configured"] = await svc.public_share_configured()
             elif endpoint == "tips":
                 result = await svc.ops_tip(identity, (await body(request)).get("provider"))
             elif endpoint == "resources":
@@ -219,6 +221,9 @@ def create_app(service=None, token=None):
             elif endpoint == "public-share-config-test":
                 identity.require_admin()
                 result = await svc.test_public_share_config(identity, await body(request))
+            elif endpoint == "public-share-status":
+                # 所有登录用户可查：分享弹窗在开启前确认管理员是否已配置，只返回 configured
+                result = {"configured": await svc.public_share_configured()}
             elif endpoint == "session":
                 if request.method == "GET":
                     all_view = request.query_params.get("all") in ("1", "true", "True")
@@ -520,6 +525,7 @@ def create_app(service=None, token=None):
     route("/shares/{code}", "share", ["GET"])
     route("/public-share-config", "public-share-config", ["GET", "PUT"])
     route("/public-share-config/test", "public-share-config-test", ["POST"])
+    route("/public-share-status", "public-share-status", ["GET"])
     route("/sessions/{sid}", "session", ["GET", "PATCH", "DELETE"])
     route("/sessions/{sid}/runs", "runs", ["POST"])
     route("/runs/status", "run-statuses", ["POST"])

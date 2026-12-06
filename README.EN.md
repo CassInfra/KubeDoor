@@ -114,7 +114,7 @@ K8S Resource Overview: multi-cluster resources, at-risk nodes, and today's abnor
 - 🔍**Reads code, checks configuration [2.6]**: downloads the source code behind the current image to pinpoint errors; fetches the runtime configuration (passwords are replaced with placeholders, so the model never sees them) and runs read-only queries against MySQL, Redis and Elasticsearch.
 - 💬**WeCom bot [2.3]**: connects over a long-lived connection, so no public callback URL is needed; members chat with it one-on-one, approve changes from a card or by replying 「批准」 (approve), and permissions are checked live against the bound KubeDoor account.
 - 💬**Feishu bot [2.7]**: long-lived connection with CardKit streaming cards; shares the tools, permissions, approvals and audit trail of the Web AI assistant. Manage bots and models in one page, and let members bind their own IM accounts.
-- 🔌**MCP**: the Web entry point serves `/mcp` (Streamable HTTP) and `/sse`, reusing the Web accounts and permissions (Basic auth); you can also connect your own MCP servers under 「MCP 管理」 (MCP management) [2.6].
+- 🔌**MCP**: the Web entry point serves `/mcp` (Streamable HTTP) and `/sse`, reusing the Web accounts and permissions (a personal MCP token, Bearer auth); you can also connect your own MCP servers under 「MCP 管理」 (MCP management) [2.6].
 - 🛡**Guardrails**: permission first, then approval; approved operations run with frozen parameters, K8S writes are dry-run first, and timed-out writes are never replayed; secrets are redacted, and every tool call is stored for auditing.
 
 📖Details: [AI assistant guide](docs/ai-assistant.md) · [WeCom smart bot](src/kubedoor-ai/README.md#企业微信智能机器人) (both in Chinese)

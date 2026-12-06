@@ -94,6 +94,19 @@ AI 通用工具(kubectl / istioctl / K8S API / Pod 内命令 / 诊断)怎么归�
   `allowed_ops`、`ops`、`commands`、`env`(agent 用清单重新给 Pod 内命令分类);旧 agent 只认 `permission`(read / rw),
   声明的操作都允许时给 `rw`。
 
+## MCP Token
+
+外部 MCP 只认独立的 MCP Token,不能用账号口令登录。每个账号最多一个,在右上角用户菜单「接入 MCP」里生成:
+
+- 表 `auth_mcp_tokens`:`user_id`(主键)、`token_hash`(SHA-256)、`created_at`、`last_used_at`、`created_by`;明文只在生成时返回一次。
+- 接口(仅浏览器登录会话,`session`):`GET /api/auth/mcp-token` 查询状态、`POST /api/auth/mcp-token` 生成或轮换、
+  `DELETE /api/auth/mcp-token` 撤销;保存记审计 `mcp.token.generate` / `mcp.token.revoke`,不记明文。
+- 认证:nginx 的 `/_kd_auth/mcp` 子请求把 `Authorization: Bearer <token>` 交给 master,中间件只在
+  `/api/auth/verify?for=mcp` 上解析它(`principal_from_mcp_token`),`verify` 只接受 `via=mcp_token`;
+  Cookie 和 Basic 都不行。Token 校验结果缓存 60 秒,生成 / 撤销会立即清掉。
+- Token 不能用来登录 Web,也不能访问其它 `/api/*`:中间件只在 MCP 的 verify 子请求上认它。
+- 还没改初始口令的账号不能生成 Token。
+
 ## MCP 权限与审批
 
 `auth/mcp_permissions.py` 是另一张独立的表,只管外部 MCP(Claude Desktop、Cursor 等),和「人员和AI权限与审批」互不影响:
@@ -117,8 +130,9 @@ AI 通用工具(kubectl / istioctl / K8S API / Pod 内命令 / 诊断)怎么归�
 2. 会话 Cookie `kubedoor_session`:浏览器登录后的 HttpOnly + SameSite=Strict Cookie。库里只存 token 的
    SHA-256;不勾「记住我」12 小时、空闲 4 小时过期,勾选 7 天(在「系统管理 → 通用配置 · 登录与安全」修改,`general_settings` 的 `auth_*` 项)。改密、禁用、重置口令、
    删除账号会删掉对应会话。
-3. `Authorization: Basic`:只接受非浏览器客户端(没有 `Sec-Fetch-*` 头):agent、MCP 客户端、脚本。
+3. `Authorization: Basic`:只接受非浏览器客户端(没有 `Sec-Fetch-*` 头):agent、脚本。
    浏览器缓存的旧 basic auth 凭据一律忽略,避免被跨站请求利用。校验结果缓存 5 分钟,口令一改缓存失效。
+   外部 MCP 不走 Basic,只认独立的 MCP Token(`Authorization: Bearer`,见下文)。
 
 口令校验(`authn.py`):本地账号优先(scrypt + 由 `AI_ENCRYPTION_KEY` 派生的 pepper,`passwords.py`;
 参数变了或老哈希没加 pepper,登录成功时自动重新哈希;数据库被读走也无法离线破解);
@@ -173,7 +187,7 @@ AI 助手、MCP、Grafana、自定义告警不经过 master,nginx 用 `auth_requ
 | `for=` | 认证方式 | 要求 | 返回头 |
 |---|---|---|---|
 | `session` | 会话 Cookie | Web 用户,不需要改密 | `X-Kubedoor-User` / `X-Kubedoor-Role` / `X-Kubedoor-Clusters`(JSON) |
-| `mcp` | Cookie 或 Basic | 同上 | 同上 |
+| `mcp` | 独立的 MCP Token(Bearer) | 同上 | 同上 |
 | `grafana` | 会话 Cookie | 同上,且能看到全部集群(Grafana 做不到按集群隔离) | 另有 `X-Kubedoor-Grafana-Role`(系统管理员 Admin,其他 Viewer) |
 | `alert` | Basic | Agent 账号或全局角色读写及以上 | 同上 |
 

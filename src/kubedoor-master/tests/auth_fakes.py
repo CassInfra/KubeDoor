@@ -17,6 +17,7 @@ class FakeStore(AuthStore):
         self.agent_bindings = {}
         self.sessions = {}
         self.settings = {}
+        self.mcp_tokens = {}
         self.setting_meta = {}
         self._ids = itertools.count(1)
 
@@ -128,6 +129,41 @@ class FakeStore(AuthStore):
     async def delete_user_sessions(self, user_id, keep=None):
         for key in [k for k, s in self.sessions.items() if s['user_id'] == user_id and k != keep]:
             self.sessions.pop(key)
+
+    # ---- MCP Token ----
+    async def mcp_token_status(self, user_id):
+        row = self.mcp_tokens.get(user_id)
+        return dict(row) if row else None
+
+    async def get_user_by_mcp_token(self, token_hash_value):
+        for user_id, row in self.mcp_tokens.items():
+            if row['token_hash'] == token_hash_value:
+                return await self.get_user(user_id)
+        return None, {}
+
+    async def set_mcp_token(self, user_id, token_hash_value, username):
+        now = datetime.now(timezone.utc)
+        row = self.mcp_tokens.get(user_id)
+        created = row['created_at'] if row else now
+        self.mcp_tokens[user_id] = {
+            'user_id': user_id, 'token_hash': token_hash_value, 'created_at': created,
+            'last_used_at': None, 'created_by': username,
+        }
+        for key, (_, uid) in list(self._mcp_tokens.items()):
+            if uid == user_id:
+                self._mcp_tokens.pop(key, None)
+        return dict(self.mcp_tokens[user_id])
+
+    async def delete_mcp_token(self, user_id):
+        for key, (_, uid) in list(self._mcp_tokens.items()):
+            if uid == user_id:
+                self._mcp_tokens.pop(key, None)
+        return self.mcp_tokens.pop(user_id, None) is not None
+
+    async def touch_mcp_token(self, user_id):
+        row = self.mcp_tokens.get(user_id)
+        if row is not None:
+            row['last_used_at'] = datetime.now(timezone.utc)
 
     # ---- 设置 ----
     async def get_setting(self, key, default=None):

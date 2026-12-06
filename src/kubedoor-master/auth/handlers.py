@@ -1,6 +1,7 @@
-"""登录、退出、当前用户、自助改密,以及给 nginx auth_request 用的身份校验接口。"""
+"""登录、退出、当前用户、自助改密、MCP Token 管理,以及给 nginx auth_request 用的身份校验接口。"""
 
 import json
+import secrets
 
 from aiohttp import web
 
@@ -14,6 +15,10 @@ from .store import SESSION_COOKIE, hash_password, store, token_hash, verify_loca
 
 # 由 auth.setup 注入:返回当前已知的集群名(库里登记过的 + 在线的)
 known_envs = None
+
+
+def _iso(value):
+    return value.isoformat() if value else None
 
 
 def _fail(status, code, message, retry_after=0):
@@ -144,7 +149,7 @@ async def verify(request):
     """nginx auth_request 子请求:判断能否访问 AI 助手 / MCP / Grafana / 自定义告警。
 
     for=session  浏览器里的 AI 助手(只认会话 Cookie)
-    for=mcp      外部 MCP 客户端(会话 Cookie 或 Basic 认证)
+    for=mcp      外部 MCP 客户端(只认独立的 MCP Token,Authorization: Bearer)
     for=grafana  Grafana 看板(会话 Cookie),返回 Grafana auth proxy 用的用户名和角色
     for=alert    自定义告警投递(Agent 账号或全局读写账号,Basic 认证)
     通过返回 204 并在响应头里带身份;未登录 401,权限不足 403(nginx 只认这三种)。
@@ -162,6 +167,10 @@ async def verify(request):
     else:
         if not principal.is_human or principal.must_change_password:
             return web.Response(status=403)
+        if purpose == 'mcp':
+            if principal.via != 'mcp_token':
+                return web.Response(status=401)
+            await store.touch_mcp_token(principal.user_id)
         if purpose == 'session' and principal.via not in ('session',):
             return web.Response(status=401)
         if purpose == 'grafana':
@@ -178,10 +187,62 @@ async def verify(request):
     return response
 
 
+# ---------------------------------------------------------------------------
+# 独立的 MCP Token:用户在右上角菜单里生成,只用于外部 MCP 客户端(Bearer)
+# ---------------------------------------------------------------------------
+def _token_principal(request):
+    """Token 管理只认浏览器登录会话,不接受 Basic / 内部 token。"""
+    principal = request.get('principal')
+    if principal is None or principal.via != 'session' or not principal.is_human:
+        return None
+    return principal
+
+
+async def mcp_token_status(request):
+    principal = _token_principal(request)
+    if principal is None:
+        return _fail(403, 'session_required', '请在 Web 页面登录后管理 MCP Token')
+    if principal.must_change_password:
+        return _fail(403, 'password_change_required', '请先修改初始口令')
+    row = await store.mcp_token_status(principal.user_id)
+    return web.json_response({'success': True, 'data': {
+        'exists': row is not None,
+        'created_at': _iso(row.get('created_at')) if row else None,
+        'last_used_at': _iso(row.get('last_used_at')) if row else None}})
+
+
+async def create_mcp_token(request):
+    principal = _token_principal(request)
+    if principal is None:
+        return _fail(403, 'session_required', '请在 Web 页面登录后管理 MCP Token')
+    if principal.must_change_password:
+        return _fail(403, 'password_change_required', '请先修改初始口令')
+    before = await store.mcp_token_status(principal.user_id)
+    token = 'kd_mcp_' + secrets.token_urlsafe(32)
+    row = await store.set_mcp_token(principal.user_id, token_hash(token), principal.username)
+    audit.record_bg(principal.username, 'mcp.token.generate', ip=client_ip(request),
+                    target=principal.username, detail={'rotated': before is not None})
+    return web.json_response({'success': True, 'data': {
+        'token': token, 'created_at': _iso(row.get('created_at'))}})
+
+
+async def revoke_mcp_token(request):
+    principal = _token_principal(request)
+    if principal is None:
+        return _fail(403, 'session_required', '请在 Web 页面登录后管理 MCP Token')
+    existed = await store.delete_mcp_token(principal.user_id)
+    audit.record_bg(principal.username, 'mcp.token.revoke', ip=client_ip(request),
+                    target=principal.username, detail={'existed': existed})
+    return web.json_response({'success': True, 'data': {'existed': existed}})
+
+
 def register_routes(app):
     app.router.add_post('/api/auth/login', login)
     app.router.add_post('/api/auth/logout', logout)
     app.router.add_get('/api/auth/me', me)
     app.router.add_post('/api/auth/password', change_password)
+    app.router.add_get('/api/auth/mcp-token', mcp_token_status)
+    app.router.add_post('/api/auth/mcp-token', create_mcp_token)
+    app.router.add_delete('/api/auth/mcp-token', revoke_mcp_token)
     # nginx 子请求一般是 GET,个别版本/配置会沿用原请求的方法,所以不限方法
     app.router.add_route('*', '/api/auth/verify', verify)

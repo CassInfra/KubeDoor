@@ -19,12 +19,14 @@ withDefaults(
     publicLink: string;
     publicBusy?: boolean;
     publicDisabled?: boolean;
+    publicConfigured?: boolean;
   }>(),
   {
     loginBusy: false,
     loginDisabled: false,
     publicBusy: false,
-    publicDisabled: false
+    publicDisabled: false,
+    publicConfigured: true
   }
 );
 
@@ -78,14 +80,14 @@ function changePublic(value: string | number | boolean) {
           ><el-icon><User /></el-icon
         ></span>
         <div class="share-card-copy">
-          <div class="share-card-title">登录分享</div>
-          <p>同事登录 KubeDoor 后凭链接查看，之后的新消息也会同步。</p>
+          <div class="share-card-title">内网分享</div>
+          <p>同事在内网登录 KubeDoor 后凭链接查看，之后的新消息也会同步。</p>
         </div>
         <el-switch
           :model-value="loginShared"
           :loading="loginBusy"
           :disabled="loginDisabled || loginBusy"
-          aria-label="开启或关闭登录分享"
+          aria-label="开启或关闭内网分享"
           @change="changeLogin"
         />
       </div>
@@ -94,7 +96,7 @@ function changePublic(value: string | number | boolean) {
           :model-value="loginLink"
           class="share-link-input"
           readonly
-          aria-label="登录分享链接"
+          aria-label="内网分享链接"
         />
         <el-tooltip content="复制链接" placement="top">
           <el-button
@@ -153,7 +155,13 @@ function changePublic(value: string | number | boolean) {
           />
         </el-tooltip>
       </div>
-      <p v-else class="share-card-hint">发布后生成公网链接，取消后立即失效。</p>
+      <p v-else class="share-card-hint">
+        {{
+          publicConfigured
+            ? "发布后生成公网链接，取消后立即失效。"
+            : "管理员还没有配置公网分享，暂不能开启。"
+        }}
+      </p>
     </section>
 
     <el-alert

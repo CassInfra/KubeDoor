@@ -17,6 +17,7 @@ import utils  # noqa: E402
 from auth import ldap_auth, passwords  # noqa: E402
 from auth.context import principal_of  # noqa: E402
 from auth.ratelimit import LoginLimiter  # noqa: E402
+from auth.store import token_hash  # noqa: E402
 from auth_fakes import FakeStore, install  # noqa: E402
 
 TOKEN = 'internal-test-token'
@@ -274,11 +275,12 @@ async def test_initial_password_only_blocks_password_entry_points(fake):
         allowed = await client.get('/api/agent/pods', params={'env': 'prod'}, headers=internal)
         assert allowed.status == 200 and (await allowed.json())['via'] == 'internal'
         assert (await client.post('/api/scale', params={'env': 'prod'}, headers=internal)).status == 403
-        # 用口令进来的照旧要先改:Basic(脚本 / MCP 客户端)、nginx 的 verify、Web 登录后的会话
+        # 用口令进来的照旧要先改:Basic(脚本)、nginx 的 verify、Web 登录后的会话
         password = {'Authorization': basic('wecom-guest', 'Guest-pass-1')}
         blocked = await client.get('/api/agent/pods', params={'env': 'prod'}, headers=password)
         assert blocked.status == 403 and (await blocked.json())['code'] == 'password_change_required'
-        assert (await client.get('/api/auth/verify?for=mcp', headers=password)).status == 403
+        # MCP 只认独立 Token:用账号口令直接 401;还没改初始口令也不能生成 Token(见下一个用例)
+        assert (await client.get('/api/auth/verify?for=mcp', headers=password)).status == 401
         assert (await login(client, 'wecom-guest', 'Guest-pass-1')).status == 200
         assert (await client.get('/api/auth/verify?for=session')).status == 403
         # 停用的账号内部调用也拒绝
@@ -300,8 +302,16 @@ async def test_verify_endpoint_for_nginx_auth_request(fake):
         reader_alert = await client.get('/api/auth/verify?for=alert',
                                         headers={'Authorization': basic('alice', 'Alice-pass-1')})
         assert reader_alert.status == 403
-        mcp = await client.get('/api/auth/verify?for=mcp', headers={'Authorization': basic('alice', 'Alice-pass-1')})
+        alice = await fake.get_user_by_name('alice')
+        mcp_token = 'kd_mcp_' + 'a' * 40
+        await fake.set_mcp_token(alice['id'], token_hash(mcp_token), 'alice')
+        mcp = await client.get('/api/auth/verify?for=mcp',
+                               headers={'Authorization': f'Bearer {mcp_token}'})
         assert mcp.status == 204 and mcp.headers['X-Kubedoor-User'] == 'alice'
+        # MCP 不接受账号口令或会话 Cookie,只认独立 Token
+        assert (await client.get('/api/auth/verify?for=mcp',
+                                 headers={'Authorization': basic('alice', 'Alice-pass-1')})).status == 401
+        assert (await client.get('/api/auth/verify?for=mcp')).status == 401
         assert (await client.get('/api/auth/verify?for=grafana',
                                  headers={'Authorization': basic('alice', 'Alice-pass-1')})).status == 401
         await login(client, 'alice', 'Alice-pass-1')
@@ -697,3 +707,84 @@ def test_login_limiter_reads_general_settings_when_not_fixed(settings):
     assert limiter.retry_after('bob', '10.0.0.2') == 0
     limiter.failure('bob', '10.0.0.2')
     assert limiter.retry_after('bob', '10.0.0.2') == 61
+
+
+@pytest.mark.asyncio
+async def test_mcp_token_is_the_only_way_to_access_mcp(fake):
+    client = await make_client(fake)
+    try:
+        await add_user(fake, 'alice', 'rw', 'Alice-pass-1')
+        assert (await login(client, 'alice', 'Alice-pass-1')).status == 200
+
+        status = (await (await client.get('/api/auth/mcp-token')).json())['data']
+        assert status['exists'] is False and status['created_at'] is None
+
+        created = await client.post('/api/auth/mcp-token')
+        assert created.status == 200
+        token = (await created.json())['data']['token']
+        assert token.startswith('kd_mcp_')
+        status = (await (await client.get('/api/auth/mcp-token')).json())['data']
+        assert status['exists'] is True and status['created_at']
+
+        # Bearer Token 可以过 MCP 的 auth_request
+        ok = await client.get('/api/auth/verify', params={'for': 'mcp'},
+                              headers={'Authorization': f'Bearer {token}'})
+        assert ok.status == 204 and ok.headers['X-Kubedoor-User'] == 'alice'
+        status = (await (await client.get('/api/auth/mcp-token')).json())['data']
+        assert status['last_used_at']
+
+        # 账号口令、会话 Cookie、错误 Token 都不行
+        basic_auth = await client.get('/api/auth/verify', params={'for': 'mcp'},
+                                      headers={'Authorization': basic('alice', 'Alice-pass-1')})
+        assert basic_auth.status == 401
+        cookie = await client.get('/api/auth/verify', params={'for': 'mcp'})
+        assert cookie.status == 401
+        wrong = await client.get('/api/auth/verify', params={'for': 'mcp'},
+                                 headers={'Authorization': 'Bearer kd_mcp_' + 'x' * 40})
+        assert wrong.status == 401
+
+        # 重新生成后旧 Token 立刻失效
+        rotated = (await (await client.post('/api/auth/mcp-token')).json())['data']['token']
+        assert rotated != token
+        assert (await client.get('/api/auth/verify', params={'for': 'mcp'},
+                                 headers={'Authorization': f'Bearer {token}'})).status == 401
+        assert (await client.get('/api/auth/verify', params={'for': 'mcp'},
+                                 headers={'Authorization': f'Bearer {rotated}'})).status == 204
+
+        # Token 不能用来登录 Web 或调其它接口(用没有 Cookie 的新客户端验证)
+        token_client = TestClient(TestServer(client.server.app))
+        await token_client.start_server()
+        try:
+            me = await token_client.get('/api/auth/me', headers={'Authorization': f'Bearer {rotated}'})
+            assert me.status == 401
+        finally:
+            await token_client.close()
+
+        # 撤销后立即失效
+        assert (await client.delete('/api/auth/mcp-token')).status == 200
+        assert (await client.get('/api/auth/verify', params={'for': 'mcp'},
+                                 headers={'Authorization': f'Bearer {rotated}'})).status == 401
+        assert (await (await client.get('/api/auth/mcp-token')).json())['data']['exists'] is False
+
+        # Basic 认证不能管理 Token
+        basic_client = TestClient(TestServer(client.server.app))
+        await basic_client.start_server()
+        try:
+            denied = await basic_client.get('/api/auth/mcp-token',
+                                            headers={'Authorization': basic('alice', 'Alice-pass-1')})
+            assert denied.status == 403 and (await denied.json())['code'] == 'session_required'
+        finally:
+            await basic_client.close()
+
+        # 还没改初始口令的账号不能生成 Token
+        await add_user(fake, 'newbie', 'read', 'Newbie-pass-1', must_change=True)
+        newbie = TestClient(TestServer(client.server.app))
+        await newbie.start_server()
+        try:
+            assert (await login(newbie, 'newbie', 'Newbie-pass-1')).status == 200
+            blocked = await newbie.post('/api/auth/mcp-token')
+            assert blocked.status == 403 and (await blocked.json())['code'] == 'password_change_required'
+        finally:
+            await newbie.close()
+    finally:
+        await client.close()

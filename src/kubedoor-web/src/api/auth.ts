@@ -60,3 +60,37 @@ export const changePasswordApi = (data: {
     { data },
     { skipAuthRedirect: true }
   );
+
+/** 独立的 MCP Token:每个账号最多一个,只用于外部 MCP 客户端(Bearer),不能登录 Web */
+export interface McpTokenStatus {
+  exists: boolean;
+  created_at: string | null;
+  last_used_at: string | null;
+}
+
+type McpTokenResult = {
+  success: boolean;
+  data: McpTokenStatus;
+  message?: string;
+};
+
+type McpTokenCreated = {
+  success: boolean;
+  data: { token: string; created_at: string };
+  message?: string;
+};
+
+export const fetchMcpTokenApi = () =>
+  http.request<McpTokenResult>("get", "/api/auth/mcp-token", {}, quiet);
+
+/** 生成或轮换 MCP Token:明文只返回这一次 */
+export const createMcpTokenApi = () =>
+  http.request<McpTokenCreated>("post", "/api/auth/mcp-token", {}, quiet);
+
+export const revokeMcpTokenApi = () =>
+  http.request<{ success: boolean; data: { existed: boolean } }>(
+    "delete",
+    "/api/auth/mcp-token",
+    {},
+    quiet
+  );

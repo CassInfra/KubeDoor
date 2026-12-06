@@ -454,6 +454,7 @@ CREATE TRIGGER trg_alert_silences_updated BEFORE UPDATE ON alert_silences
 --   auth_user_clusters  按集群单独授权(admin / rw / read / none),优先于全局权限;系统管理员和 Agent 账号没有
 --   auth_sessions       登录会话。只存 token 的 SHA-256,token 本身只在浏览器 Cookie 里
 --   auth_settings       认证相关设置(JSON):LDAP 配置(绑定密码加密存储)、权限与审批(permission_policy)
+--   auth_mcp_tokens     独立的 MCP Token(只存 SHA-256),外部 MCP 客户端用 Bearer 认证
 -- =============================================================================
 CREATE TABLE IF NOT EXISTS auth_users (
     id                   serial PRIMARY KEY,
@@ -526,6 +527,17 @@ CREATE TABLE IF NOT EXISTS auth_settings (
     updated_by text        NOT NULL DEFAULT '',
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- 独立的 MCP Token:每个账号最多一个,只存 SHA-256;外部 MCP 客户端用 Authorization: Bearer <token>,
+-- 不能用来登录 Web。重新生成会覆盖旧 Token,撤销后立即失效
+CREATE TABLE IF NOT EXISTS auth_mcp_tokens (
+    user_id      integer     PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+    token_hash   text        NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz,
+    created_by   text        NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_auth_mcp_tokens_hash ON auth_mcp_tokens (token_hash);
 
 -- =============================================================================
 -- 11. audit_logs —— 操作审计:登录、账号与权限变更、所有写操作(只追加,按 ts 过期清理)

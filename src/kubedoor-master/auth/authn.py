@@ -10,11 +10,12 @@ from loguru import logger
 from . import audit, ldap_auth, passwords
 from .principal import make_principal
 from .ratelimit import limiter
-from .store import hash_password, store, verify_local
+from .store import hash_password, store, token_hash, verify_local
 
 # 用户名字符集:字母数字开头,允许 . _ @ -;同时挡住 LDAP 过滤器 / DN 里的特殊字符
 USERNAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,63}')
 GENERIC_FAILURE = '用户名或口令错误'
+MCP_TOKEN_RE = re.compile(r'kd_mcp_[A-Za-z0-9_-]{20,128}')
 
 
 class AuthFailure(Exception):
@@ -118,3 +119,32 @@ async def principal_from_basic(header, ip):
     store.remember_basic(key, user['id'], user.get('password_hash'))
     user, clusters = await store.get_user(user['id'])
     return make_principal(user, clusters, via='basic')
+
+
+# ---------------------------------------------------------------------------
+# 独立的 MCP Token(Bearer):只用于外部 MCP 客户端,不能登录 Web,也不能访问其它接口
+# ---------------------------------------------------------------------------
+def parse_bearer(header):
+    """解析 Authorization: Bearer,失败返回 None。"""
+    if not header or header[:7].lower() != 'bearer ':
+        return None
+    token = header[7:].strip()
+    return token or None
+
+
+async def principal_from_mcp_token(header, ip):
+    """校验 MCP Token;成功返回用户身份(via=mcp_token),失败抛 AuthFailure(401)。"""
+    token = parse_bearer(header)
+    if token is None or not MCP_TOKEN_RE.fullmatch(token):
+        raise AuthFailure(401, 'invalid_mcp_token', 'MCP Token 无效')
+    key = token_hash(token)
+    user_id = store.mcp_cached(key)
+    if user_id is not None:
+        user, clusters = await store.get_user(user_id)
+        if user and user['enabled']:
+            return make_principal(user, clusters, via='mcp_token')
+    user, clusters = await store.get_user_by_mcp_token(key)
+    if user is None or not user['enabled']:
+        raise AuthFailure(401, 'invalid_mcp_token', 'MCP Token 无效或已撤销')
+    store.remember_mcp(key, user['id'])
+    return make_principal(user, clusters, via='mcp_token')

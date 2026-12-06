@@ -3,7 +3,8 @@
 每个请求:
   1. 拒绝浏览器发起的跨站请求(Sec-Fetch-Site 为 cross-site / same-site):防 CSRF 和跨站 WebSocket 劫持;
   2. 解析身份,优先级:内部 token(AI 服务 / CronJob)> 会话 Cookie > Basic 认证(只接受非浏览器客户端:
-     agent、MCP 客户端、脚本;浏览器缓存的旧 Basic 凭据一律忽略,避免被跨站利用);
+     agent、脚本;浏览器缓存的旧 Basic 凭据一律忽略,避免被跨站利用);外部 MCP 只认独立的 MCP Token
+     (Bearer),不接受 Cookie 或账号口令;
   3. 按 policy.RULES 校验权限;必须先改密的账号只能访问 /api/auth/*;
   4. 写操作记审计日志。
 """
@@ -18,7 +19,7 @@ from loguru import logger
 import general_settings
 
 from . import audit, policy
-from .authn import AuthFailure, principal_from_basic
+from .authn import AuthFailure, principal_from_basic, principal_from_mcp_token
 from .context import client_ip
 from .principal import SYSTEM, Principal
 from .store import SESSION_COOKIE, store
@@ -69,6 +70,13 @@ async def resolve_principal(request, ip):
         if principal is None:
             raise AuthFailure(403, 'unknown_user', f'用户 {username} 不存在、已禁用或不是 Web 账号')
         return principal
+
+    # 外部 MCP 的 auth_request 子请求:只认独立的 MCP Token,不接受 Cookie / Basic
+    if request.path == _VERIFY_PATH and request.query.get('for') == 'mcp':
+        header = request.headers.get('Authorization', '')
+        if header[:7].lower() == 'bearer ':
+            return await principal_from_mcp_token(header, ip)
+        return None
 
     cookie = request.cookies.get(SESSION_COOKIE)
     if cookie:

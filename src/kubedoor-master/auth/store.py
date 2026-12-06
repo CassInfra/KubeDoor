@@ -40,7 +40,8 @@ def idle_timeout():
 
 CACHE_TTL = 30  # 秒
 TOUCH_INTERVAL = 60  # last_seen_at 最多每分钟回写一次
-BASIC_CACHE_TTL = 300  # Basic 认证(agent / MCP / 脚本)校验结果缓存,避免每个请求都做一次哈希或 LDAP 绑定
+BASIC_CACHE_TTL = 300  # Basic 认证(agent / 脚本)校验结果缓存,避免每个请求都做一次哈希或 LDAP 绑定
+MCP_TOKEN_CACHE_TTL = 60  # MCP Token 校验结果缓存;重新生成 / 撤销会立即清掉
 
 USER_COLUMNS = (
     'id, username, source, role, password_hash, display_name, email, enabled, builtin, '
@@ -61,6 +62,7 @@ class AuthStore:
         self._users = {}  # user_id -> (过期时间, user dict, clusters dict)
         self._sessions = {}  # token_hash -> (过期时间, session dict)
         self._basic = {}  # 凭据哈希 -> (过期时间, user_id, 校验时的 password_hash)
+        self._mcp_tokens = {}  # MCP Token 哈希 -> (过期时间, user_id)
         self._agent_envs = {}  # user_id -> (过期时间, 安装绑定的集群名或 None)
         self._tasks = set()
 
@@ -72,11 +74,14 @@ class AuthStore:
             self._sessions.pop(key, None)
         for key in [k for k, (_, uid, _) in self._basic.items() if uid == user_id]:
             self._basic.pop(key, None)
+        for key in [k for k, (_, uid) in self._mcp_tokens.items() if uid == user_id]:
+            self._mcp_tokens.pop(key, None)
 
     def invalidate_all(self):
         self._users.clear()
         self._sessions.clear()
         self._basic.clear()
+        self._mcp_tokens.clear()
         self._agent_envs.clear()
 
     def _spawn(self, coro):
@@ -303,6 +308,60 @@ class AuthStore:
         if len(self._basic) > 5000:
             self._basic.clear()
         self._basic[key] = (time.monotonic() + BASIC_CACHE_TTL, user_id, password_hash)
+
+    # ------------------------------------------------------------------ MCP Token
+    def mcp_cached(self, token_hash_value):
+        cached = self._mcp_tokens.get(token_hash_value)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        self._mcp_tokens.pop(token_hash_value, None)
+        return None
+
+    def remember_mcp(self, token_hash_value, user_id):
+        if len(self._mcp_tokens) > 5000:
+            self._mcp_tokens.clear()
+        self._mcp_tokens[token_hash_value] = (time.monotonic() + MCP_TOKEN_CACHE_TTL, user_id)
+
+    async def mcp_token_status(self, user_id):
+        row = await db.pg_fetchrow(
+            'SELECT user_id, created_at, last_used_at FROM auth_mcp_tokens WHERE user_id=$1', user_id)
+        return dict(row) if row else None
+
+    async def get_user_by_mcp_token(self, token_hash_value):
+        """按 Token 哈希取用户;Token 不存在或用户被禁用时返回 (None, {})。"""
+        row = await db.pg_fetchrow(
+            f'SELECT {USER_COLUMNS} FROM auth_users WHERE id='
+            '(SELECT user_id FROM auth_mcp_tokens WHERE token_hash=$1)', token_hash_value)
+        if row is None:
+            return None, {}
+        user = dict(row)
+        return user, await self.get_clusters(user['id'])
+
+    async def set_mcp_token(self, user_id, token_hash_value, username):
+        """生成或轮换:每个账号只有一行,新 Token 覆盖旧的。"""
+        row = await db.pg_fetchrow(
+            'INSERT INTO auth_mcp_tokens (user_id, token_hash, created_by) VALUES ($1,$2,$3) '
+            'ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash, created_at=now(), '
+            'last_used_at=NULL, created_by=EXCLUDED.created_by '
+            'RETURNING user_id, created_at, last_used_at', user_id, token_hash_value, username)
+        # 旧 Token 的缓存立刻失效
+        for key, (_, uid) in list(self._mcp_tokens.items()):
+            if uid == user_id:
+                self._mcp_tokens.pop(key, None)
+        return dict(row)
+
+    async def delete_mcp_token(self, user_id):
+        row = await db.pg_fetchrow('DELETE FROM auth_mcp_tokens WHERE user_id=$1 RETURNING user_id', user_id)
+        for key, (_, uid) in list(self._mcp_tokens.items()):
+            if uid == user_id:
+                self._mcp_tokens.pop(key, None)
+        return row is not None
+
+    async def touch_mcp_token(self, user_id):
+        """更新最后使用时间,最多每分钟写一次库。"""
+        await db.pg_execute(
+            "UPDATE auth_mcp_tokens SET last_used_at=now() WHERE user_id=$1 "
+            "AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", user_id)
 
     # ------------------------------------------------------------------ 设置
     async def get_setting(self, key, default=None):

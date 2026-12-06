@@ -126,6 +126,8 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
   const publicSharedAt = ref<string | null | undefined>(undefined);
   /** 正在发布 / 取消公网分享 */
   const publishingPublic = ref(false);
+  /** 管理员是否已配置公网分享；旧版 AI 服务没有这个字段时按已配置处理，服务端仍会校验 */
+  const publicShareConfigured = ref(true);
   let publicShareGeneration = 0;
   const submitting = ref(false);
   const deciding = ref("");
@@ -476,6 +478,7 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
       clusters: data.clusters || [],
       skills: data.skills || []
     };
+    publicShareConfigured.value = data.public_share_configured !== false;
     if (!skillIdsInitialized.value) {
       skillIds.value = bootstrap.value.skills.map(
         skill => skill.id || skill.name
@@ -796,12 +799,23 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     }
   }
 
+  /** 分享前再确认一次管理员是否已配置公网分享，避免 bootstrap 里的旧值挡住刚配置好的账号 */
+  async function refreshPublicShareConfigured() {
+    const result = await aiApi.publicShareStatus();
+    publicShareConfigured.value = !!result.configured;
+  }
+
   /** 发布当前会话的公网快照（只有会话本人），返回公网地址 */
   async function publishPublicShare() {
     const id = sessionId.value;
     if (!id || sessions.value.some(item => item.id === id && item.draft))
       throw new Error("会话还没有发送过消息，不能分享。");
     if (!sessionReady.value) throw new Error("正在核验会话状态，请稍后再试。");
+    if (!publicShareConfigured.value) await refreshPublicShareConfigured();
+    if (!publicShareConfigured.value)
+      throw new Error(
+        "管理员还没有配置公网分享，暂时不能开启。请管理员在「系统管理 → AI助手 → AI 公网分享」中完成 Cloudflare 配置。"
+      );
     if (publishingPublic.value)
       throw new Error("上一次公网分享还在处理，请稍候。");
     const username = owner;
@@ -1764,6 +1778,8 @@ export const useAIStore = defineStore("kubedoor-ai", () => {
     setShare,
     publicShareUrl,
     publicSharedAt,
+    publicShareConfigured,
+    refreshPublicShareConfigured,
     publishingPublic,
     publishPublicShare,
     unpublishPublicShare,

@@ -431,11 +431,12 @@ kubedoor-ai 照常先测试连通再保存；`kubedoor_ai_connections.origin` �
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/ai/bootstrap` | 当前用户、集群连接能力、Skills，以及只读显示用的企微专用模型（`shared_model`，不含 Key） |
+| `GET /api/ai/bootstrap` | 当前用户、集群连接能力、Skills、只读显示用的企微专用模型（`shared_model`，不含 Key），以及管理员是否已配置公网分享（`public_share_configured`） |
 | `/api/ai/sessions`、`/api/ai/sessions/{id}/runs` | 会话管理与创建运行 |
 | `PUT /api/ai/sessions/{id}/share`、`GET /api/ai/shares/{code}` | 会话分享：本人开关（`{enabled}`）；任何登录用户凭分享码只读查看，规则见下文「会话分享」 |
 | `POST/DELETE /api/ai/sessions/{id}/public-share` | 公网分享：本人把当前会话发布成脱敏静态快照到 Cloudflare Workers / 取消；再次发布换新码 |
 | `GET/PUT /api/ai/public-share-config`、`POST /api/ai/public-share-config/test` | 管理员配置 Cloudflare（Account ID、API Token、Worker、KV、公网地址）；保存时自动创建 / 绑定 KV 并部署 Worker |
+| `GET /api/ai/public-share-status` | 所有登录用户：管理员是否已配置公网分享（只返回 `configured`，不暴露配置） |
 | `GET/POST /api/ai/memories`、`GET/PATCH/DELETE /api/ai/memories/{id}` | 全局记忆分页查询、按需读取正文及版本检查后的管理 |
 | `POST /api/ai/sessions/{id}/memory-summary` | 生成本人会话的可编辑记忆草稿，保存前不写入全局库 |
 | `GET /api/ai/runs/{id}/events` | 标准 SSE，支持 `after`、`Last-Event-ID` 持久化重放 |
@@ -451,7 +452,7 @@ DeepAgents 加载仓库内 `skills/kubedoor-k8s`，Skills 文件只读；会话�
 
 ### 会话分享
 
-网页 AI 助手「总结为记忆」左边的「分享」勾选框（`Service.set_share` / `shared_session`，前端分享页
+网页 AI 助手「总结为记忆」左边的「内网分享」开关（`Service.set_share` / `shared_session`，前端分享页
 `src/kubedoor-web/src/views/ai-share/`，路由 `/#/ai-share/<分享码>`）：
 
 - 分享码存在 `kubedoor_ai_sessions.share_code`（`token_urlsafe(16)`，128 位随机数，唯一索引），`shared_at` 是开启时间。
@@ -466,7 +467,7 @@ DeepAgents 加载仓库内 `skills/kubedoor-k8s`，Skills 文件只读；会话�
 
 ### 公网分享（Cloudflare Workers）
 
-「分享」是站内的实时链接（要登录）；输入框下方另有「公网分享」按钮，把当前会话发布成**脱敏的静态快照**到
+「内网分享」是站内的实时链接（要登录）；输入框下方另有「公网分享」开关，把当前会话发布成**脱敏的静态快照**到
 Cloudflare Workers（`kubedoor_ai/public_share.py`，`Service.publish_public_share`）：
 
 - 公网链接不需要登录 KubeDoor，地址是 `<公网访问地址>/s/<分享码>`；快照存在 Workers KV，由 AI 服务部署到
@@ -478,13 +479,15 @@ Cloudflare Workers（`kubedoor_ai/public_share.py`，`Service.publish_public_sha
 - 正文和标题会脱敏：密码 / token / API Key / Bearer、常见云密钥格式、URL 里的账号密码、IPv4、邮箱、手机号、
   身份证号（`redact_public_text`）；集群名、命名空间等业务标识不自动打码，发布前需人工确认。Markdown 用
   `markdown-it-py` 渲染，原始 HTML 禁用、图片只显示替代文字。
+- 管理员没有配置时，分享弹窗会提示并禁止开启公网分享（bootstrap 的 `public_share_configured` 为 `false`；开启前还会调用 `GET /api/ai/public-share-status` 再确认一次，避免旧值挡住刚配置好的账号）。
 - 配置在「系统管理 → AI助手 → AI 公网分享」（`/system/ai-assistant?tab=public-share`）：Account ID、API Token、Worker 名称、
   KV Namespace ID（留空自动创建）、公网访问地址。整份配置用 `AI_ENCRYPTION_KEY` 加密存
   `kubedoor_ai_public_share_config`，接口只返回 `api_token_set`；保存时自动创建 / 绑定 KV 并部署 Worker。
 - 审计：发布 / 取消记 `ai.public_share.publish` / `ai.public_share.unpublish`，改配置记
   `ai.public_share_config.update`；Cloudflare 删除失败时取消公网分享会报错并保留本地状态，避免留下无法管理的链接。
 
-外部 MCP 使用 `/mcp`（Streamable HTTP），并保留 `/sse`、`/messages` 兼容入口。
+外部 MCP 使用 `/mcp`（Streamable HTTP），并保留 `/sse`、`/messages` 兼容入口；认证只认用户在右上角
+「接入 MCP」里生成的独立 Token（`Authorization: Bearer <token>`），不支持账号口令。
 工具只有一个统一入口 `kubedoor_tool(operation, arguments, k8s, source, namespace)`：`operation=clusters`
 列出当前账号可访问的集群（不需要 `k8s`），其余 `operation` 按工具目录执行；目录本身通过
 `kubedoor://tools` 资源提供，另有 `skills://kubedoor-k8s`、`skills://kubedoor-code`、`skills://kubedoor-config`、

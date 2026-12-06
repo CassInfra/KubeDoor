@@ -623,19 +623,19 @@ kubedoor-ai 启动时要连接 PostgreSQL，并读取 Secret `kubedoor-ai-securi
 |---|---|
 | 地址（推荐） | `http://<节点IP>:<Web NodePort>/mcp`（Streamable HTTP） |
 | 兼容地址 | `http://<节点IP>:<Web NodePort>/sse`（SSE，消息走 `/messages`） |
-| 认证 | Web 登录账号的 HTTP Basic 认证，请求头 `Authorization: Basic <base64(用户名:密码)>` |
+| 认证 | 独立的 MCP Token：右上角用户头像菜单「接入 MCP」生成，请求头 `Authorization: Bearer <token>`；不支持账号口令 |
 | 工具 | 只有一个统一入口 `kubedoor_tool`（`operation=clusters` 列集群，其余按工具目录执行）；目录见 `kubedoor://tools`，用法见 6 个 Skill 资源 |
 
-生成认证头的值：
+Token 的生成、重新生成和撤销都在右上角用户头像菜单「接入 MCP」里，弹窗里会给出已经填好的客户端配置。明文 Token 只显示一次，请立即保存；重新生成或撤销后旧 Token 立即失效。
 
-```bash
-printf '%s' '<用户名>:<密码>' | base64
-```
-
-- 返回 401 说明没带或带错了 `Authorization` 头。kubedoor-ai 本身只在集群内（ClusterIP），必须经 Web 地址访问。建议为 MCP 单独建一个账号，并在 Web 前加 HTTPS（见「生产环境需要 HTTPS 吗」）。
+- 返回 401 说明没带或带错了 MCP Token（可能已撤销或重新生成）。kubedoor-ai 本身只在集群内（ClusterIP），必须经 Web 地址访问。建议在 Web 前加 HTTPS（见「生产环境需要 HTTPS 吗」）。
 - 权限分两层：先看该账号对各集群的权限（设为「无」的集群看不到），再按「系统管理 → MCP权限与审批」的工具类别勾选（默认只读账号只能调用查询类工具，变更 / 通用 / 定时要读写及以上）；本地账号和 LDAP 账号都可以用。
 - 需要批准的操作（由「MCP权限与审批」的「审批」列决定，默认包括重启、扩缩容、更新镜像、删除或隔离 Pod、JVM 诊断等写操作）不会直接执行，而是返回 `"pending": true` 和 `browserlink`（形如 `/#/workbench/index?ai_session=…&ai_run=…` 的相对路径）。在浏览器打开 Web 地址加上这段路径，用**同一个账号**登录，在弹出的 AI 对话里点「批准这次操作」或「拒绝」，30 分钟内有效。执行结果不会推回 MCP 客户端，需要再调用查询工具确认。不需要批准的操作直接执行并返回结果。
 - 每次 MCP 调用都会在该账号的 AI 会话列表里生成一条「MCP · <操作名>」会话。
+
+### Q：MCP Token 在哪里生成？能用账号密码吗？
+
+不能。外部 MCP 只认右上角用户头像菜单「接入 MCP」里生成的独立 Token：点「生成 MCP Token」后把明文保存好（只显示一次），填到客户端的 `Authorization: Bearer <token>` 请求头里。Token 继承你的集群权限和「MCP权限与审批」，不能用来登录 Web；重新生成或撤销后旧 Token 立即失效。
 
 ### Q：怎么关闭外部 MCP？
 

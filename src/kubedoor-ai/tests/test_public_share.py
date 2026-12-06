@@ -417,6 +417,49 @@ async def test_service_save_config_requires_admin_and_test_uses_verify():
     assert result["success"] is True and publisher.verifies == 1 and publisher.closed == 1
 
 
+@pytest.mark.asyncio
+async def test_service_public_share_configured_tracks_saved_config():
+    store = FakeStore()
+    svc = make_service(store, FakePublisher())
+    assert await svc.public_share_configured() is False
+    await svc.save_public_share_config(ADMIN, {
+        "account_id": "a" * 32, "api_token": "cf-token", "worker_name": "kubedoor-ai-share",
+        "kv_namespace_id": "", "public_base_url": "https://share.example.com",
+    })
+    assert await svc.public_share_configured() is True
+
+
+@pytest.mark.asyncio
+async def test_service_public_share_configured_survives_corrupt_config():
+    store = FakeStore(config=b"not-encrypted")
+    svc = make_service(store, FakePublisher())
+    assert await svc.public_share_configured() is False
+
+
+def test_bootstrap_reports_public_share_configured_without_exposing_config():
+    service = SimpleNamespace(
+        bootstrap=AsyncMock(return_value={"clusters": []}),
+        shared_model=lambda: None,
+        public_share_configured=AsyncMock(return_value=False),
+    )
+    headers = {"X-Kubedoor-Token": "test-token", "X-User-Name": "alice", "X-User-Permission": "read"}
+    with TestClient(create_app(service, token="test-token")) as client:
+        response = client.get("/api/ai/bootstrap", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["public_share_configured"] is False
+    service.public_share_configured.assert_awaited_once()
+
+
+def test_public_share_status_is_available_to_every_logged_in_user():
+    service = SimpleNamespace(public_share_configured=AsyncMock(return_value=True))
+    headers = {"X-Kubedoor-Token": "test-token", "X-User-Name": "alice", "X-User-Permission": "read"}
+    with TestClient(create_app(service, token="test-token")) as client:
+        response = client.get("/api/ai/public-share-status", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"configured": True}
+    service.public_share_configured.assert_awaited_once()
+
+
 def test_public_share_http_routes_and_admin_guard():
     service = SimpleNamespace(
         publish_public_share=AsyncMock(return_value={"id": "s-1", "public_shared": True}),

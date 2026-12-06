@@ -89,6 +89,9 @@ def test_env_condition_sql():
 @pytest.mark.parametrize('method,path,kind', [
     ('POST', '/api/auth/login', 'public'),
     ('GET', '/api/auth/me', 'session'),
+    ('GET', '/api/auth/mcp-token', 'session'),
+    ('POST', '/api/auth/mcp-token', 'session'),
+    ('DELETE', '/api/auth/mcp-token', 'session'),
     ('DELETE', '/api/admin/users/3', 'admin'),
     ('GET', '/ws', 'agent'),
     ('GET', '/ws/pod-logs', 'env_read'),

@@ -186,7 +186,12 @@ function detail(id, code) {
 
 async function harness(
   t,
-  { shared = SHARED, saved = undefined, legacy = false } = {}
+  {
+    shared = SHARED,
+    saved = undefined,
+    legacy = false,
+    publicShareConfigured = undefined
+  } = {}
 ) {
   const oldWindow = global.window,
     oldStorage = global.localStorage;
@@ -205,7 +210,8 @@ async function harness(
     shares: new Map(),
     detail: null,
     setShare: null,
-    sessions: [{ id: "s1", title: "排查" }]
+    sessions: [{ id: "s1", title: "排查" }],
+    publicShareConfigured: publicShareConfigured ?? true
   };
   const calls = { run: [], title: [], summary: [], decision: [], share: [] };
   const streams = new Map();
@@ -218,7 +224,20 @@ async function harness(
       skills: [],
       clusters: [{ env: "cluster-a", online: true }],
       // legacy：旧版 AI 服务，bootstrap 没有 shared_model
-      ...(legacy ? {} : { shared_model: state.shared })
+      ...(legacy ? {} : { shared_model: state.shared }),
+      ...(publicShareConfigured === undefined
+        ? {}
+        : { public_share_configured: publicShareConfigured })
+    }),
+    publicShareStatus: async () => ({
+      configured: state.publicShareConfigured
+    }),
+    publishPublicShare: async () => ({
+      id: "s1",
+      public_shared: true,
+      public_share_code: "code",
+      public_shared_at: "2026-11-28T10:00:00Z",
+      public_url: "https://share.example.com/s/code"
     }),
     // 列表上的分享标记按服务端当前状态返回
     sessions: async () => ({
@@ -414,6 +433,31 @@ test("会话分享：开关更新列表标记和当前会话的分享码，会�
   assert.equal(h.ai.shareCode, null);
   assert.equal(h.ai.sessions.find(item => item.id === "s1").shared, false);
   assert.equal(h.ai.sharing, false);
+});
+
+test("公网分享：旧版 AI 服务没有 public_share_configured 时按已配置处理", async t => {
+  const h = await harness(t);
+  assert.equal(h.ai.publicShareConfigured, true);
+});
+
+test("公网分享：管理员没配置时拒绝发布，不发请求", async t => {
+  const h = await harness(t, { publicShareConfigured: false });
+  assert.equal(h.ai.publicShareConfigured, false);
+  await h.ai.selectSession("s1");
+  await flush();
+  await assert.rejects(h.ai.publishPublicShare(), /管理员还没有配置公网分享/);
+  assert.equal(h.ai.publishingPublic, false);
+});
+
+test("公网分享：bootstrap 是旧值时，发布前重新确认配置", async t => {
+  const h = await harness(t, { publicShareConfigured: false });
+  assert.equal(h.ai.publicShareConfigured, false);
+  await h.ai.selectSession("s1");
+  await flush();
+  h.state.publicShareConfigured = true;
+  const result = await h.ai.publishPublicShare();
+  assert.equal(result.public_shared, true);
+  assert.equal(h.ai.publicShareConfigured, true);
 });
 
 test("会话分享：草稿不能分享，读取会话时不能开关；回合结束的同步晚于开关回来时以开关结果为准", async t => {

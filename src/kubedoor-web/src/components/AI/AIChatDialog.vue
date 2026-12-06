@@ -5,10 +5,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import {
   ArrowDown,
   Close,
-  FullScreen,
-  InfoFilled,
   QuestionFilled,
-  ScaleToOriginal,
   Share
 } from "@element-plus/icons-vue";
 import { useAIStoreHook } from "@/store/modules/ai";
@@ -190,7 +187,7 @@ const baseList = computed(() =>
 const exportVisible = ref(false);
 const listExportVisible = ref(false);
 const shareVisible = ref(false);
-const maximized = ref(false);
+const maximized = ref(true);
 const currentTags = computed<AITag[]>(
   () =>
     (readOnlyActive.value
@@ -690,7 +687,7 @@ const sessionTitle = (session: AISession) =>
       : session.public_shared
         ? "（公网分享中）"
         : session.shared
-          ? "（分享中）"
+          ? "（内网分享中）"
           : ""
   }${allSessions.value && session.username ? ` · ${session.username}` : ""}`;
 
@@ -827,10 +824,10 @@ async function copyShareLink(code = ai.shareCode) {
     code
   );
   if (await copyText(link)) {
-    ElMessage.success("分享链接已复制，对方登录 KubeDoor 后即可查看。");
+    ElMessage.success("内网分享链接已复制，对方登录 KubeDoor 后即可查看。");
     return;
   }
-  await ElMessageBox.alert(link, "分享链接（请手动复制）", {
+  await ElMessageBox.alert(link, "内网分享链接（请手动复制）", {
     confirmButtonText: "知道了"
   }).catch(() => undefined);
 }
@@ -840,7 +837,7 @@ async function toggleShare(value: string | number | boolean) {
   await action(async () => {
     if (value) {
       await ElMessageBox.confirm(
-        "开启后生成分享链接：拿到链接的登录用户都能看到这个会话的问答正文，工具调用的参数和结果只有对相应集群至少有只读权限的人能看到。之后的新消息也会同步给看链接的人；取消勾选后链接立即失效，再次开启会生成新链接。",
+        "开启后生成内网分享链接：拿到链接的登录用户都能看到这个会话的问答正文，工具调用的参数和结果只有对相应集群至少有只读权限的人能看到。之后的新消息也会同步给看链接的人；取消勾选后链接立即失效，再次开启会生成新链接。",
         "分享会话",
         {
           type: "warning",
@@ -850,7 +847,7 @@ async function toggleShare(value: string | number | boolean) {
       );
     } else {
       await ElMessageBox.confirm(
-        "关闭后分享链接立即失效，看链接的人不能再打开；再次开启会生成新链接。",
+        "关闭后内网分享链接立即失效，看链接的人不能再打开；再次开启会生成新链接。",
         "关闭分享",
         {
           type: "warning",
@@ -862,8 +859,8 @@ async function toggleShare(value: string | number | boolean) {
     const code = await ai.setShare(!!value);
     // 自己的列表由 store 更新；全量列表 / 搜索结果在这里跟着改
     patchListed(id, { shared: !!code });
-    if (code) ElMessage.success("登录分享已开启，链接已生成。");
-    else ElMessage.success("已关闭登录分享，原链接已失效。");
+    if (code) ElMessage.success("内网分享已开启，链接已生成。");
+    else ElMessage.success("已关闭内网分享，原链接已失效。");
   });
 }
 async function copyPublicShareLink(url = ai.publicShareUrl) {
@@ -881,6 +878,19 @@ async function copyPublicShareLink(url = ai.publicShareUrl) {
 async function publishPublicShare() {
   if (readOnlyActive.value) return;
   await action(async () => {
+    // bootstrap 可能还是旧值：管理员刚在系统页配置完时，开启前再向服务端确认一次
+    if (!ai.publicShareConfigured) await ai.refreshPublicShareConfigured();
+    if (!ai.publicShareConfigured) {
+      await ElMessageBox.alert(
+        "管理员还没有配置公网分享，暂时不能开启。请管理员在「系统管理 → AI助手 → AI 公网分享」中完成 Cloudflare 配置。",
+        "暂时无法开启公网分享",
+        {
+          type: "warning",
+          confirmButtonText: "知道了"
+        }
+      ).catch(() => undefined);
+      return;
+    }
     await ElMessageBox.confirm(
       "将当前会话发布成公网快照：任何拿到链接的人都能打开，不需要登录 KubeDoor；只包含发布时的内容，之后的新消息不会同步；工具调用只显示名称，不能展开参数和结果；正文会自动脱敏密码、令牌、API Key、IP、邮箱、手机号等，集群名、命名空间等业务标识请自行确认可以公开。再次发布会生成新链接，旧链接失效。",
       "发布公网分享",
@@ -957,11 +967,12 @@ watch(
   () => ai.visible,
   value => {
     if (!value) {
-      maximized.value = false;
       listExportVisible.value = false;
       opsTipGeneration++;
       return;
     }
+    // AI 助手打开即最大化，不再提供手动还原按钮
+    maximized.value = true;
     if (allSessions.value) void loadAllSessions();
     // 小技巧异步加载，不阻塞会话列表和对话内容
     void loadOpsTip();
@@ -1060,26 +1071,15 @@ watch(
               ai.enabledMcpCount ? `（${ai.enabledMcpCount}）` : ""
             }}</el-button
           >
+          <el-button
+            class="dialog-tool"
+            link
+            :icon="Close"
+            title="关闭"
+            aria-label="关闭"
+            @click="ai.visible = false"
+          />
         </div>
-      </div>
-      <div class="dialog-tools">
-        <el-button
-          class="dialog-tool"
-          link
-          :icon="Close"
-          title="关闭"
-          aria-label="关闭"
-          @click="ai.visible = false"
-        />
-        <el-button
-          v-if="!mobile"
-          class="dialog-tool"
-          link
-          :icon="maximized ? ScaleToOriginal : FullScreen"
-          :title="maximized ? '还原' : '最大化'"
-          :aria-label="maximized ? '还原' : '最大化'"
-          @click="maximized = !maximized"
-        />
       </div>
     </template>
 
@@ -1140,7 +1140,7 @@ watch(
                 <span class="session-title"
                   ><span v-if="session.public_shared" aria-label="公网分享中"
                     >🌐 </span
-                  ><span v-else-if="session.shared" aria-label="分享中"
+                  ><span v-else-if="session.shared" aria-label="内网分享中"
                     >🔗 </span
                   >{{ session.title || "新会话" }}</span
                 >
@@ -1253,36 +1253,30 @@ watch(
               <label v-if="ai.bootstrap.skills.length" class="skill-field">
                 <span class="skill-label">
                   Skills
-                  <el-tooltip
-                    placement="top"
-                    :show-after="200"
-                    content="默认加载全部可用 Skill；选择后只加载选中的 Skill；取消全部仅保留内置 kubedoor-visual"
-                  >
-                    <el-icon class="skill-help" aria-label="Skills 选择说明"
-                      ><QuestionFilled
-                    /></el-icon>
-                  </el-tooltip>
-                  <el-tooltip
-                    v-if="ai.skillIds.length"
-                    placement="top"
-                    :show-after="200"
-                  >
+                  <el-tooltip placement="top" :show-after="200">
                     <template #content>
-                      <div class="skill-tooltip-list">
-                        <div
-                          v-for="id in ai.skillIds"
-                          :key="id"
-                          class="skill-tooltip-item"
-                        >
-                          <strong>{{ skillLabel(id) }}</strong>
-                          <span>{{ skillDescription(id) }}</span>
+                      <div class="skill-tooltip">
+                        <div class="skill-tooltip-intro">
+                          默认加载全部可用 Skill；选择后只加载选中的
+                          Skill；取消全部仅保留内置 kubedoor-visual
                         </div>
+                        <template v-if="ai.skillIds.length">
+                          <div class="skill-tooltip-divider" />
+                          <div class="skill-tooltip-list">
+                            <div
+                              v-for="id in ai.skillIds"
+                              :key="id"
+                              class="skill-tooltip-item"
+                            >
+                              <strong>{{ skillLabel(id) }}</strong>
+                              <span>{{ skillDescription(id) }}</span>
+                            </div>
+                          </div>
+                        </template>
                       </div>
                     </template>
-                    <el-icon
-                      class="skill-info"
-                      aria-label="查看已选 Skills 说明"
-                      ><InfoFilled
+                    <el-icon class="skill-help" aria-label="Skills 选择说明"
+                      ><QuestionFilled
                     /></el-icon>
                   </el-tooltip>
                 </span>
@@ -1605,7 +1599,7 @@ watch(
                   <el-button
                     :class="['share-trigger', { 'is-shared': anyShared }]"
                     :disabled="shareButtonDisabled"
-                    title="管理登录分享和公网分享"
+                    title="管理内网分享和公网分享"
                     @click="shareVisible = true"
                   >
                     <el-icon class="share-trigger-icon"><Share /></el-icon>
@@ -1688,6 +1682,7 @@ watch(
       :public-link="ai.publicShareUrl || ''"
       :public-busy="ai.publishingPublic"
       :public-disabled="!canPublicShare"
+      :public-configured="ai.publicShareConfigured"
       @update:login-shared="toggleShare"
       @update:public-shared="
         value => (value ? publishPublicShare() : unpublishPublicShare())
@@ -1731,7 +1726,7 @@ watch(
 
   .el-dialog__header {
     flex-shrink: 0;
-    padding: 6px 28px 6px 0;
+    padding: 6px 0;
     margin-right: 0;
   }
 
@@ -1749,15 +1744,6 @@ watch(
   gap: 10px;
   align-items: center;
   min-height: 34px;
-}
-
-.dialog-tools {
-  position: absolute;
-  top: 2px;
-  right: 10px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
 }
 
 .dialog-tool {
@@ -2070,9 +2056,9 @@ watch(
 
 // Skills 放在资源选择那一行（AIScopeSelector 的插槽），宽度规则和资源选择一致
 .skill-field {
-  flex: 1 1 170px;
+  flex: 1 1 0;
   min-width: 0;
-  max-width: 260px;
+  max-width: 300px;
 
   .skill-label {
     display: flex;
@@ -2088,7 +2074,6 @@ watch(
   }
 }
 
-.skill-info,
 .skill-help {
   color: var(--el-color-info);
   cursor: help;
@@ -2098,11 +2083,27 @@ watch(
   }
 }
 
-.skill-tooltip-list {
+.skill-tooltip {
   display: flex;
   flex-direction: column;
   gap: 8px;
   max-width: 320px;
+}
+
+.skill-tooltip-intro {
+  line-height: 1.5;
+}
+
+.skill-tooltip-divider {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--el-border-color);
+}
+
+.skill-tooltip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .skill-tooltip-item {
@@ -2439,6 +2440,13 @@ watch(
 .run-hint {
   font-size: 11px;
   color: var(--el-text-color-secondary);
+}
+
+@media (width <= 860px) {
+  .skill-field {
+    flex: 1 1 calc(50% - 4px);
+    max-width: none;
+  }
 }
 
 @media (width <= 760px) {

@@ -174,7 +174,7 @@ onBeforeUnmount(() => {
   <div class="scope-panel">
     <div class="scope-controls">
       <label class="scope-field field-short field-cluster">
-        <span>K8S 集群</span>
+        <span>K8S</span>
         <el-select
           :model-value="multiple ? selected : modelValue.env"
           :multiple="multiple"
@@ -248,7 +248,7 @@ onBeforeUnmount(() => {
       </template>
       <template v-else>
         <label class="scope-field field-short">
-          <span>命名空间</span>
+          <span>空间</span>
           <el-select
             :model-value="namespace"
             :empty-values="[null, undefined]"
@@ -267,7 +267,7 @@ onBeforeUnmount(() => {
           </el-select>
         </label>
         <label class="scope-field field-long">
-          <span>Deployment</span>
+          <span>服务</span>
           <el-select
             :model-value="deployment"
             :empty-values="[null, undefined]"
@@ -334,11 +334,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="scss">
-// 一行排下，宽度按需要分：集群、命名空间名字短，Deployment、Pod 名字长；
-// 对话框窄时一起收窄，再窄才换行
+// 桌面端固定一行，字段按需分配宽度并允许收缩；手机端才换成两列
 .scope-controls {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 10px 12px;
   align-items: flex-end;
 }
@@ -384,24 +383,24 @@ onBeforeUnmount(() => {
   }
 }
 
+// 按可用空间自适应分配：K8S / 空间窄一些，服务 / Pod 中等，Skills 吃掉剩余宽度
 .field-short {
-  flex: 1 1 140px;
-  max-width: 220px;
+  flex: 1 1 0;
+  max-width: 160px;
 }
 
 .field-cluster {
-  flex-basis: 220px;
-  max-width: 320px;
+  flex: 1 1 0;
+  max-width: 190px;
 }
 
 .field-long {
-  flex: 2 1 190px;
-  max-width: 340px;
+  flex: 1.2 1 0;
+  max-width: 220px;
 }
 
 .field-pod {
-  flex-basis: 210px;
-  max-width: 380px;
+  max-width: 220px;
 }
 
 .cluster-state {
@@ -419,8 +418,9 @@ onBeforeUnmount(() => {
   color: var(--el-color-danger);
 }
 
-@media (width <= 760px) {
+@media (width <= 860px) {
   .scope-controls {
+    flex-wrap: wrap;
     gap: 8px;
   }
 

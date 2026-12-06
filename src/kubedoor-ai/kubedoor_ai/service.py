@@ -748,6 +748,14 @@ class Service:
         raw = self.gateway.cipher.decrypt(CONFIG_AAD, bytes(row["encrypted_config"]))
         return PublicShareConfig.parse(raw)
 
+    async def public_share_configured(self):
+        """bootstrap 给所有登录用户带的开关：只说明能不能开启公网分享，不返回配置内容。"""
+        try:
+            return await self._public_share_config() is not None
+        except Exception:
+            # 配置损坏时不能拖垮 bootstrap；真正发布公网分享时仍会报出具体错误
+            return False
+
     def _share_publisher(self, config):
         return CloudflareShare(config)
 

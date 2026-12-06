@@ -251,6 +251,8 @@ export interface AIBootstrap {
   skills: AISkill[];
   /** 企微专用模型；旧版 AI 服务没有这个字段 */
   shared_model?: AISharedModel | null;
+  /** 管理员是否已配置公网分享；旧版 AI 服务没有这个字段 */
+  public_share_configured?: boolean;
 }
 
 export interface AITool {
@@ -1047,6 +1049,9 @@ export const aiApi = {
       `/sessions/${itemPath(id)}/public-share`,
       "DELETE"
     ),
+  /** 所有登录用户：管理员是否已配置公网分享（只返回 configured，不暴露配置） */
+  publicShareStatus: () =>
+    request<{ configured: boolean }>("/public-share-status"),
   /** 管理员：Cloudflare 公网分享配置（保存时会自动创建 / 绑定 KV 并部署 Worker） */
   publicShareConfig: () => request<AIPublicShareConfig>("/public-share-config"),
   savePublicShareConfig: (config: AIPublicShareConfigInput) =>

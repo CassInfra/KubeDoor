@@ -8,6 +8,7 @@ import type { TooltipInstance } from "element-plus";
 import LogoutCircleRLine from "@iconify-icons/ri/logout-circle-r-line";
 import LockPasswordLine from "@iconify-icons/ri/lock-password-line";
 import Chat3Line from "@iconify-icons/ri/chat-3-line";
+import PlugLine from "@iconify-icons/ri/plug-line";
 import {
   PERM_LABELS,
   PERM_TAG,
@@ -139,9 +140,12 @@ onMounted(() => {
             user.source === "ldap" ? "LDAP" : "本地"
           }}账号)
         </el-dropdown-item>
+        <el-dropdown-item divided @click="emitter.emit('openMcpAccess')">
+          <IconifyIconOffline :icon="PlugLine" style="margin: 5px" />
+          接入 MCP
+        </el-dropdown-item>
         <el-dropdown-item
           v-if="user.canChangePassword"
-          divided
           @click="emitter.emit('openChangePassword')"
         >
           <IconifyIconOffline :icon="LockPasswordLine" style="margin: 5px" />
@@ -149,16 +153,12 @@ onMounted(() => {
         </el-dropdown-item>
         <el-dropdown-item
           v-if="imBindable"
-          :divided="!user.canChangePassword"
           @click="emitter.emit('openWecomBind')"
         >
           <IconifyIconOffline :icon="Chat3Line" style="margin: 5px" />
           {{ imMenuLabel }}
         </el-dropdown-item>
-        <el-dropdown-item
-          :divided="!user.canChangePassword && !imBindable"
-          @click="logout"
-        >
+        <el-dropdown-item divided @click="logout">
           <IconifyIconOffline :icon="LogoutCircleRLine" style="margin: 5px" />
           退出登录
         </el-dropdown-item>

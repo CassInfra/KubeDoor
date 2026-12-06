@@ -103,7 +103,7 @@ data:
             }
 
             # ---------- 鉴权子请求:问 master 当前用户是谁、有没有权限,只能 nginx 内部调用 ----------
-            # session 浏览器登录会话;mcp 会话或 Basic 认证;grafana 能看到全部集群的登录会话;alert Agent / 全局读写账号
+            # session 浏览器登录会话;mcp 只认独立 MCP Token(Bearer);grafana 能看到全部集群的登录会话;alert Agent / 全局读写账号
             location ~ ^/_kd_auth/(session|mcp|grafana|alert)$ {
                 internal;
                 proxy_pass http://kubedoor_master/api/auth/verify?for=$1;
@@ -154,7 +154,7 @@ data:
             }
 
             # BEGIN-MCP
-            # ---------- 外部 MCP(Claude Desktop、Cursor 等):KubeDoor 账号的 Basic 认证,SSE 长连接 ----------
+            # ---------- 外部 MCP(Claude Desktop、Cursor 等):独立 MCP Token(Bearer),SSE 长连接 ----------
             location ~ ^/(mcp|sse|messages)(/|$) {
                 auth_request /_kd_auth/mcp;
                 include /etc/nginx/ai-security/gateway.conf;

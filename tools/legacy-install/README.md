@@ -222,7 +222,7 @@ ENABLE_NODE_EXPORTER="false"
 
 `ENABLE_MCP` 只控制 Web 是否对外开放 `/mcp`、`/sse`、`/messages` 代理;设为 `false` 时网页里的 AI 助手不受影响。
 
-外部 MCP 客户端连 `http://<节点IP>:<Web的NodePort>/mcp`(Streamable HTTP,`/sse` 仍兼容),请求头带 Web 账号的 Basic 认证(`Authorization: Basic base64(账号:口令)`,本地账号和 LDAP 账号都可以),工具按该账号的集群权限和「MCP权限与审批」执行(和网页 AI 的「人员和AI权限与审批」相互独立),详见 [AI 助手说明](../../docs/ai-assistant.md)。
+外部 MCP 客户端连 `http://<节点IP>:<Web的NodePort>/mcp`(Streamable HTTP,`/sse` 仍兼容),请求头带独立 MCP Token(`Authorization: Bearer <token>`,在右上角用户菜单「接入 MCP」生成;本地账号和 LDAP 账号都可以),工具按该账号的集群权限和「MCP权限与审批」执行(和网页 AI 的「人员和AI权限与审批」相互独立),详见 [AI 助手说明](../../docs/ai-assistant.md)。
 
 `src/kubedoor-tools` 是共享 Python 库,不是独立服务。构建 `kubedoor-agent` 和 `kubedoor-ai` 镜像时会把它安装进镜像,并通过 `src/kubedoor-tools/install-ai-tools.sh` 安装 kubectl、istioctl 和 yq;jq、curl、dig、openssl、rg 等诊断工具由镜像的系统包管理器安装。
 
@@ -421,7 +421,7 @@ nginx 启动时要解析上游 service 的域名。如果是刚部署的瞬间 s
 | 注入给 master 的变量 | `CK_*` / `DB_*` | `PG_*` |
 | Grafana 数据源 | ClickHouse 插件 + Prometheus | PostgreSQL(内置)+ Prometheus,不再需要装插件 |
 | 部署方式 | `helm install` | `./install.sh master` |
-| MCP 暴露 | NodePort 直连,无认证 | ClusterIP,经 Web 由 master 校验账号(Basic 认证)并按集群授权 |
+| MCP 暴露 | NodePort 直连,无认证 | ClusterIP,经 Web 由 master 校验独立 MCP Token(Bearer)并按集群授权 |
 
 旧版 Helm chart 注入的还是 `CK_*` 变量,而现在的代码只读 `PG_*`,**用旧 chart 装出来的 master 连不上数据库**,不要混用。
 

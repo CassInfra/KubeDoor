@@ -20,7 +20,7 @@ import AIReasoningEffortField from "./AIReasoningEffortField.vue";
 const visible = defineModel<boolean>({ default: false });
 const ai = useAIStoreHook();
 const router = useRouter();
-// 滑块：false = 企微专用模型（管理员配置、只读），true = 自定义模型（自己填写）；点「保存」才生效
+// 滑块：false = 统一全局模型（管理员配置、只读），true = 自定义模型（自己填写）；点「保存」才生效
 const custom = ref(false);
 const form = reactive<AIProvider>({ base_url: "", api_key: "", model: "" });
 const limits = ref<AIModelLimits>(modelLimitsFor(""));
@@ -29,7 +29,7 @@ const testing = ref(false);
 const result = ref("");
 const successful = ref(false);
 const shared = computed(() => ai.sharedModel);
-// 企微专用模型实际生效的上下文设置：没填的项按模型名推断
+// 统一全局模型实际生效的上下文设置：没填的项按模型名推断
 const sharedLimits = computed(() =>
   modelLimitsFor(shared.value?.model || "", shared.value)
 );
@@ -104,7 +104,7 @@ async function test() {
     target = settings();
   } else {
     if (!shared.value?.available) {
-      ElMessage.warning("管理员还没有配置企微专用模型。");
+      ElMessage.warning("管理员还没有配置统一全局模型。");
       return;
     }
     target = { source: "wecom" };
@@ -145,10 +145,10 @@ function save() {
     visible.value = false;
     if (custom.value)
       ElMessage.success("已改用自定义模型，配置保存在当前账号的浏览器存储。");
-    else if (shared.value?.available) ElMessage.success("已改用企微专用模型。");
+    else if (shared.value?.available) ElMessage.success("已改用统一全局模型。");
     else
       ElMessage.warning(
-        "已改用企微专用模型，但管理员还没有配置，暂时不能发送。"
+        "已改用统一全局模型，但管理员还没有配置，暂时不能发送。"
       );
   } catch (reason) {
     ElMessage.error(
@@ -159,7 +159,7 @@ function save() {
 async function forget() {
   try {
     await ElMessageBox.confirm(
-      "清除当前账号保存在此浏览器中的自定义模型配置？清除后默认使用企微专用模型。",
+      "清除当前账号保存在此浏览器中的自定义模型配置？清除后默认使用统一全局模型。",
       "清除模型配置",
       { type: "warning" }
     );
@@ -190,10 +190,10 @@ function openWecomSettings() {
         <el-switch
           v-model="custom"
           class="mode-switch"
-          inactive-text="企微专用模型"
+          inactive-text="统一全局模型"
           active-text="自定义模型"
           :disabled="testing"
-          aria-label="切换企微专用模型和自定义模型"
+          aria-label="切换统一全局模型和自定义模型"
         />
       </div>
     </template>
@@ -203,11 +203,11 @@ function openWecomSettings() {
         type="warning"
         :closable="false"
         show-icon
-        title="管理员还没有配置企微专用模型"
+        title="管理员还没有配置统一全局模型"
         class="shared-alert"
       >
         <p class="alert-text">
-          企微专用模型在「系统管理 → AI
+          统一全局模型在「系统管理 → AI
           机器人与模型」配置，配置好后所有账号都能直接使用；现在可以先滑到「自定义模型」自己填写。
         </p>
         <el-button
@@ -342,7 +342,7 @@ function openWecomSettings() {
   color: var(--el-text-color-primary);
 }
 
-// 滑块不用灰色：企微专用模型绿色、自定义模型蓝色，选中一侧的文字和滑块同色
+// 滑块不用灰色：统一全局模型绿色、自定义模型蓝色，选中一侧的文字和滑块同色
 // （对话框输入框下方的模型名也用这两个颜色）
 .mode-switch {
   --el-switch-on-color: var(--el-color-primary);

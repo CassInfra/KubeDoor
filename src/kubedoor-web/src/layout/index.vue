@@ -38,6 +38,7 @@ import BackTopIcon from "@/assets/svg/back_top.svg?component";
 import AIHeaderButton from "@/components/AI/AIHeaderButton.vue";
 import ChangePasswordDialog from "@/components/ChangePasswordDialog.vue";
 import WecomBindDialog from "@/components/WecomBindDialog.vue";
+import McpAccessDialog from "@/components/McpAccessDialog.vue";
 import { getConfig } from "@/config";
 import { useSidebarWidth } from "./hooks/useSidebarWidth";
 
@@ -246,6 +247,7 @@ const LayHeader = defineComponent({
     <ChangePasswordDialog />
     <!-- 绑定企业微信(右上角用户菜单打开) -->
     <WecomBindDialog />
+    <McpAccessDialog />
     <AIChatDialog v-if="ai.mounted" />
   </div>
 </template>
