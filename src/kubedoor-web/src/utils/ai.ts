@@ -533,8 +533,30 @@ const facts = (pairs: Array<[string, unknown]>) =>
     .map(([label, value]) => `${label}：${value}`)
     .join("\n");
 
+// 和服务端 normalize_scope 的 Deployment / Pod 名称校验保持一致（DNS-1123 子域名）
+const RESOURCE_NAME = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
 const resource = (namespace: string | null, name: unknown) =>
-  namespace && typeof name === "string" && name ? { namespace, name } : null;
+  namespace && typeof name === "string" && RESOURCE_NAME.test(name)
+    ? { namespace, name }
+    : null;
+
+/**
+ * Pod 所属的 Deployment。Agent 返回的 controlled_by 只有控制器类型（如 ReplicaSet），
+ * Deployment 的 Pod 名固定是 <Deployment>-<ReplicaSet哈希>-<后缀>，可据此反推；
+ * StatefulSet / DaemonSet / Job 等没有对应的 Deployment，返回空。
+ */
+export function deploymentOfPod(
+  pod: string,
+  controlledBy?: string | null
+): string {
+  if (!pod || !controlledBy) return "";
+  const [kind, explicit] = controlledBy.split("/");
+  const type = kind.toLowerCase();
+  if (type === "deployment" && explicit) return explicit;
+  if (type !== "replicaset") return "";
+  const segments = pod.split("-");
+  return segments.length >= 3 ? segments.slice(0, -2).join("-") : "";
+}
 
 // 资源选择是逐级的：不知道所属 Deployment 时 Pod 选不上（选项加载不了），只选到命名空间，Pod 名写进问题里
 

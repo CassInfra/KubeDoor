@@ -1865,6 +1865,8 @@ watch(
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+  // 桌面端靠 margin-left:auto 推到右侧；按钮换行时也保持右对齐
+  justify-content: flex-end;
   margin-left: auto;
 }
 

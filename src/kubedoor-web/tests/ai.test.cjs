@@ -536,10 +536,51 @@ test("ask-AI entries preselect the resource and prefill a question with the sour
   const orphan = utils.podQuestion("prod", "demo", "order-1");
   assert.equal(orphan.scope.deployment, null);
   assert.equal(orphan.scope.pod, null);
+  // Agent 的 controlled_by 只带控制器类型，误传时不能当成 Deployment 名（服务端会判名称无效）
+  const kindOnly = utils.podQuestion("prod", "demo", "order-1", "ReplicaSet");
+  assert.deepEqual(kindOnly.scope, {
+    env: "prod",
+    namespace: "demo",
+    deployment: null,
+    pod: null
+  });
   assert.match(
     utils.deploymentQuestion("prod", "demo", "order").prompt,
     /^检查 Deployment demo\/order/
   );
+});
+
+test("deploymentOfPod only derives a Deployment from a ReplicaSet Pod name", () => {
+  assert.equal(
+    utils.deploymentOfPod(
+      "deploy-boss-agent-workbench-6d4f8c9b7-abcde",
+      "ReplicaSet"
+    ),
+    "deploy-boss-agent-workbench"
+  );
+  // Kind/name 形式只认 Deployment，ReplicaSet 名字不是 Deployment
+  assert.equal(utils.deploymentOfPod("web-1", "Deployment/web"), "web");
+  assert.equal(utils.deploymentOfPod("web-1", "ReplicaSet/web-rs"), "");
+  // StatefulSet / DaemonSet / Job 没有对应的 Deployment，名字段数不足时也不猜
+  assert.equal(utils.deploymentOfPod("web-0", "StatefulSet"), "");
+  assert.equal(utils.deploymentOfPod("web-0", "DaemonSet"), "");
+  assert.equal(utils.deploymentOfPod("web-0", "Job"), "");
+  assert.equal(utils.deploymentOfPod("web-0"), "");
+  assert.equal(utils.deploymentOfPod("web-abcde", "ReplicaSet"), "");
+  // 资源管理 Pod 页「问 AI」的完整链路：反推出的 Deployment 能进入资源选择器
+  const pod = "deploy-boss-agent-workbench-6d4f8c9b7-abcde";
+  const ask = utils.podQuestion(
+    "prod",
+    "b2c",
+    pod,
+    utils.deploymentOfPod(pod, "ReplicaSet")
+  );
+  assert.deepEqual(ask.scope, {
+    env: "prod",
+    namespace: "b2c",
+    deployment: { namespace: "b2c", name: "deploy-boss-agent-workbench" },
+    pod: { namespace: "b2c", name: pod }
+  });
 });
 
 test("independent batch holds slots through approval and status errors", async t => {

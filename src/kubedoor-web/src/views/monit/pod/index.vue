@@ -415,7 +415,10 @@
                               searchForm.env,
                               podScope.row.namespace,
                               podScope.row.name,
-                              extractDeploymentName(podScope.row.controlled_by)
+                              deploymentOfPod(
+                                podScope.row.name,
+                                podScope.row.controlled_by
+                              )
                             )
                           )
                         "
@@ -448,7 +451,10 @@
                             searchForm.env,
                             podScope.row.namespace,
                             podScope.row.name,
-                            extractDeploymentName(podScope.row.controlled_by),
+                            deploymentOfPod(
+                              podScope.row.name,
+                              podScope.row.controlled_by
+                            ),
                             podScope.row.containers
                           )
                         "
@@ -461,7 +467,10 @@
                             searchForm.env,
                             podScope.row.namespace,
                             podScope.row.name,
-                            extractDeploymentName(podScope.row.controlled_by),
+                            deploymentOfPod(
+                              podScope.row.name,
+                              podScope.row.controlled_by
+                            ),
                             podScope.row.controlled_by
                           )
                         "
@@ -767,7 +776,7 @@ import { updateServiceContent, getServiceContent } from "@/api/service";
 import { useSearchStoreHook } from "@/store/modules/search";
 import { usePermission } from "@/utils/usePermission";
 import { openPodShell } from "@/utils/podShell";
-import { podQuestion } from "@/utils/ai";
+import { deploymentOfPod, podQuestion } from "@/utils/ai";
 import { useAskAI } from "@/utils/useAskAI";
 import PodLogViewer from "@/views/monit/components/PodLogViewer.vue";
 import RuntimeConfigDialog from "@/views/monit/components/RuntimeConfigDialog.vue";
@@ -1150,12 +1159,6 @@ const getMemoryClass = (value: number | null) => {
 const getRestartClass = (value: number | null) => {
   if (!value) return "";
   return "restart-warning";
-};
-
-const extractDeploymentName = (controlledBy: string | undefined | null) => {
-  if (!controlledBy) return "";
-  const parts = controlledBy.split("/");
-  return parts.length > 1 ? parts[1] : parts[0];
 };
 
 const deriveSchedulerDeploymentName = (
