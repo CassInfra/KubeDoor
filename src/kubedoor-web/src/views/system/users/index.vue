@@ -68,10 +68,20 @@
           <template #default="{ row }">
             <div class="name-cell">
               <span class="username">{{ row.username }}</span>
-              <el-tag v-if="row.super_admin" size="small" type="danger">
+              <el-tag
+                v-if="row.super_admin"
+                size="small"
+                type="danger"
+                disable-transitions
+              >
                 超级管理员
               </el-tag>
-              <el-tag v-else-if="row.builtin" size="small" type="primary">
+              <el-tag
+                v-else-if="row.builtin"
+                size="small"
+                type="primary"
+                disable-transitions
+              >
                 内置
               </el-tag>
               <el-tag
@@ -79,6 +89,7 @@
                 size="small"
                 type="warning"
                 effect="dark"
+                disable-transitions
               >
                 出厂口令
               </el-tag>
@@ -86,6 +97,7 @@
                 v-else-if="row.must_change_password"
                 size="small"
                 type="warning"
+                disable-transitions
               >
                 待改密
               </el-tag>
@@ -97,14 +109,14 @@
         </el-table-column>
         <el-table-column label="来源" width="80" align="center">
           <template #default="{ row }">
-            <el-tag size="small" effect="plain">
+            <el-tag size="small" effect="plain" disable-transitions>
               {{ row.source === "ldap" ? "LDAP" : "本地" }}
             </el-tag>
           </template>
         </el-table-column>
         <el-table-column label="全局权限" width="110" align="center">
           <template #default="{ row }">
-            <el-tag size="small" :type="roleTag(row.role)">
+            <el-tag size="small" :type="roleTag(row.role)" disable-transitions>
               {{ ROLE_LABELS[row.role] || row.role }}
             </el-tag>
           </template>
@@ -124,6 +136,7 @@
                 size="small"
                 :type="PERM_TAG[grant.permission]"
                 class="grant-tag"
+                disable-transitions
               >
                 {{ grant.env }}:{{ PERM_LABELS[grant.permission] }}
               </el-tag>
@@ -131,6 +144,7 @@
                 v-if="grantList(row).length > 4"
                 size="small"
                 class="grant-tag"
+                disable-transitions
               >
                 +{{ grantList(row).length - 4 }}
               </el-tag>
@@ -376,6 +390,7 @@
               :type="row.online ? 'success' : 'info'"
               effect="plain"
               class="ml-2"
+              disable-transitions
             >
               {{ row.online ? "在线" : "离线" }}
             </el-tag>
@@ -385,6 +400,7 @@
               type="warning"
               effect="plain"
               class="ml-2"
+              disable-transitions
             >
               未接入
             </el-tag>
@@ -412,7 +428,11 @@
         </el-table-column>
         <el-table-column label="生效" width="90" align="center">
           <template #default="{ row }">
-            <el-tag size="small" :type="PERM_TAG[effective(row)]">
+            <el-tag
+              size="small"
+              :type="PERM_TAG[effective(row)]"
+              disable-transitions
+            >
               {{ PERM_LABELS[effective(row)] }}
             </el-tag>
           </template>

@@ -661,6 +661,7 @@ function rowClass({ row }: { row: RouteDiffRow }) {
                         :key="h"
                         size="small"
                         class="mr-1"
+                        disable-transitions
                         >{{ h }}</el-tag
                       >
                     </div>
@@ -672,6 +673,7 @@ function rowClass({ row }: { row: RouteDiffRow }) {
                         size="small"
                         type="warning"
                         class="mr-1"
+                        disable-transitions
                         >{{ h }}</el-tag
                       >
                     </div>
@@ -698,9 +700,12 @@ function rowClass({ row }: { row: RouteDiffRow }) {
                     <template v-else>
                       <div v-if="fieldAction(f.key)" class="field-sync">
                         <template v-if="fieldPicks[f.key]">
-                          <el-tag size="small" type="success">{{
-                            fieldAction(f.key)?.pending
-                          }}</el-tag>
+                          <el-tag
+                            size="small"
+                            type="success"
+                            disable-transitions
+                            >{{ fieldAction(f.key)?.pending }}</el-tag
+                          >
                           <span class="hint">{{
                             fieldAction(f.key)?.note
                           }}</span>
@@ -792,14 +797,18 @@ function rowClass({ row }: { row: RouteDiffRow }) {
                   </el-table-column>
                   <el-table-column label="差异" width="190">
                     <template #default="{ row }">
-                      <el-tag size="small" :type="OP_META[row.op].type">{{
-                        OP_META[row.op].label
-                      }}</el-tag>
+                      <el-tag
+                        size="small"
+                        :type="OP_META[row.op].type"
+                        disable-transitions
+                        >{{ OP_META[row.op].label }}</el-tag
+                      >
                       <el-tag
                         v-if="row.moved"
                         size="small"
                         type="info"
                         class="ml-1"
+                        disable-transitions
                         >顺序不同</el-tag
                       >
                     </template>
@@ -830,9 +839,12 @@ function rowClass({ row }: { row: RouteDiffRow }) {
                     <template #default="{ row }">
                       <template v-if="rowAction(row)">
                         <template v-if="isPicked(row)">
-                          <el-tag size="small" type="success">{{
-                            rowAction(row)?.pending
-                          }}</el-tag>
+                          <el-tag
+                            size="small"
+                            type="success"
+                            disable-transitions
+                            >{{ rowAction(row)?.pending }}</el-tag
+                          >
                           <el-button
                             link
                             type="primary"

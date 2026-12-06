@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, h as vnode, onMounted, ref } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  h as vnode,
+  onMounted,
+  reactive,
+  ref
+} from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
 import { ArrowLeft, Edit, Plus, Warning } from "@element-plus/icons-vue";
@@ -18,13 +25,6 @@ import {
   reorderIstioRoutes,
   resetIstioVS
 } from "@/api/istio";
-import RouteDialog from "./components/RouteDialog.vue";
-import VSDialog from "./components/VSDialog.vue";
-import HostsDialog from "./components/HostsDialog.vue";
-import CompareDialog from "./components/CompareDialog.vue";
-import ApplyDialog from "./components/ApplyDialog.vue";
-import LiveDialog from "./components/LiveDialog.vue";
-import RollbackDialog from "./components/RollbackDialog.vue";
 import {
   ENV_TYPE_LABEL,
   ENV_TYPE_TAG,
@@ -41,6 +41,29 @@ import {
 } from "./utils";
 
 defineOptions({ name: "Level1VirtualServiceDetail" });
+
+// 弹窗按需加载:对比、下发、查看现状、回退里有 Monaco,不放进首屏
+const RouteDialog = defineAsyncComponent(
+  () => import("./components/RouteDialog.vue")
+);
+const VSDialog = defineAsyncComponent(
+  () => import("./components/VSDialog.vue")
+);
+const HostsDialog = defineAsyncComponent(
+  () => import("./components/HostsDialog.vue")
+);
+const CompareDialog = defineAsyncComponent(
+  () => import("./components/CompareDialog.vue")
+);
+const ApplyDialog = defineAsyncComponent(
+  () => import("./components/ApplyDialog.vue")
+);
+const LiveDialog = defineAsyncComponent(
+  () => import("./components/LiveDialog.vue")
+);
+const RollbackDialog = defineAsyncComponent(
+  () => import("./components/RollbackDialog.vue")
+);
 
 const route = useRoute();
 const router = useRouter();
@@ -127,8 +150,27 @@ function missingClusters(r: IstioRoute) {
     .map(c => c.k8s_name);
 }
 
+/**
+ * 弹窗第一次打开时才挂载(组件和其中的 Monaco 跟着按需加载),之后保持挂载,关闭动画和里面的状态照旧。
+ * 弹窗都在 watch(visible, …, { immediate: true }) 里初始化,挂载时已经是打开状态也会照常加载;
+ * 查看现状、回退沿用原来的 v-if="xxx.cluster"(第一次打开时才有 cluster)
+ */
+const opened = reactive({
+  route: false,
+  vs: false,
+  hosts: false,
+  compare: false,
+  apply: false
+});
+
 // ---------------------------------------------------------------- 规则
 const routeDialog = ref({ visible: false, route: null as IstioRoute | null });
+
+/** 新增(route 为 null)或编辑规则 */
+function openRoute(r: IstioRoute | null) {
+  opened.route = true;
+  routeDialog.value = { visible: true, route: r };
+}
 
 async function removeRoute(r: IstioRoute) {
   await ElMessageBox.confirm(
@@ -158,7 +200,13 @@ const rollbackState = ref({
   cluster: null as VSClusterRow | null
 });
 
+function openVSDialog() {
+  opened.vs = true;
+  vsDialog.value = true;
+}
+
 function openCompare(c: VSClusterRow) {
+  opened.compare = true;
   compare.value = {
     visible: true,
     left: c.bound ? `standard@${c.k8s_name}` : "standard",
@@ -171,6 +219,7 @@ function openApply(clusters: VSClusterRow[]) {
     message("还没有纳入任何集群", { type: "info" });
     return;
   }
+  opened.apply = true;
   applyState.value = {
     visible: true,
     items: clusters.map(c => ({ vs_id: vsId.value, k8s_name: c.k8s_name }))
@@ -178,6 +227,7 @@ function openApply(clusters: VSClusterRow[]) {
 }
 
 function openHosts(c: VSClusterRow) {
+  opened.hosts = true;
   hostsState.value = { visible: true, k8sName: c.k8s_name };
 }
 
@@ -357,9 +407,12 @@ onMounted(load);
         <el-table :data="vs.clusters" border size="small">
           <el-table-column label="集群" min-width="200">
             <template #default="{ row }">
-              <el-tag size="small" :type="ENV_TYPE_TAG[row.env_type]">{{
-                ENV_TYPE_LABEL[row.env_type]
-              }}</el-tag>
+              <el-tag
+                size="small"
+                :type="ENV_TYPE_TAG[row.env_type]"
+                disable-transitions
+                >{{ ENV_TYPE_LABEL[row.env_type] }}</el-tag
+              >
               <b class="ml-1">{{ row.k8s_name }}</b>
               <span v-if="row.remark" class="sub ml-1">{{ row.remark }}</span>
             </template>
@@ -373,11 +426,16 @@ onMounted(load);
                     · {{ item }}
                   </div>
                 </template>
-                <el-tag size="small" :type="STATUS_META[row.status].type">{{
-                  row.status === "none"
-                    ? "不部署"
-                    : STATUS_META[row.status].label
-                }}</el-tag>
+                <el-tag
+                  size="small"
+                  :type="STATUS_META[row.status].type"
+                  disable-transitions
+                  >{{
+                    row.status === "none"
+                      ? "不部署"
+                      : STATUS_META[row.status].label
+                  }}</el-tag
+                >
               </el-tooltip>
             </template>
           </el-table-column>
@@ -462,6 +520,7 @@ onMounted(load);
                 "
                 trigger="click"
                 class="op"
+                :persistent="false"
               >
                 <el-button link type="info">更多</el-button>
                 <template #dropdown>
@@ -503,7 +562,7 @@ onMounted(load);
               v-if="canManage"
               size="small"
               :icon="Edit"
-              @click="vsDialog = true"
+              @click="openVSDialog"
               >编辑</el-button
             >
           </div>
@@ -515,6 +574,7 @@ onMounted(load);
               :key="g"
               size="small"
               class="mr-1"
+              disable-transitions
               >{{ g }}</el-tag
             >
             <span v-if="!vs.gateways.length" class="sub">无</span>
@@ -549,7 +609,7 @@ onMounted(load);
                 size="small"
                 type="primary"
                 :icon="Plus"
-                @click="routeDialog = { visible: true, route: null }"
+                @click="openRoute(null)"
                 >新增规则</el-button
               >
             </template>
@@ -588,12 +648,19 @@ onMounted(load);
                           :key="d.value"
                           size="small"
                           class="mr-1"
+                          disable-transitions
                           >{{ formatDomain(d) }}</el-tag
                         >
                         <span v-if="!block.length" class="sub">无</span>
                       </span>
                     </template>
-                    <el-tag v-else size="small" type="danger">未设置</el-tag>
+                    <el-tag
+                      v-else
+                      size="small"
+                      type="danger"
+                      disable-transitions
+                      >未设置</el-tag
+                    >
                   </div>
                 </template>
                 <div v-else class="sub">没有域名条件,各集群的匹配条件相同</div>
@@ -627,6 +694,7 @@ onMounted(load);
                 size="small"
                 type="danger"
                 class="ml-1"
+                disable-transitions
                 >缺少 {{ missingClusters(row).join("、") }} 的域名</el-tag
               >
             </template>
@@ -646,7 +714,7 @@ onMounted(load);
                 <template #content>
                   <pre class="tip-yaml">{{ toYaml(row.extra) }}</pre>
                 </template>
-                <el-tag size="small" type="info">有</el-tag>
+                <el-tag size="small" type="info" disable-transitions>有</el-tag>
               </el-tooltip>
               <span v-else class="sub">-</span>
             </template>
@@ -658,10 +726,7 @@ onMounted(load);
             fixed="right"
           >
             <template #default="{ row }">
-              <el-button
-                link
-                type="primary"
-                @click="routeDialog = { visible: true, route: row }"
+              <el-button link type="primary" @click="openRoute(row)"
                 >编辑</el-button
               >
               <el-button link type="danger" @click="removeRoute(row)"
@@ -672,7 +737,9 @@ onMounted(load);
         </el-table>
       </el-card>
 
+      <!-- 弹窗第一次打开时才挂载,见 opened -->
       <RouteDialog
+        v-if="opened.route"
         v-model="routeDialog.visible"
         :vs-id="vs.id"
         :route="routeDialog.route"
@@ -682,6 +749,7 @@ onMounted(load);
         @saved="load"
       />
       <VSDialog
+        v-if="opened.vs"
         v-model="vsDialog"
         :group-id="vs.group_id"
         :clusters="vs.clusters"
@@ -690,6 +758,7 @@ onMounted(load);
         @saved="load"
       />
       <HostsDialog
+        v-if="opened.hosts"
         v-model="hostsState.visible"
         :vs-id="vs.id"
         :k8s-name="hostsState.k8sName"
@@ -716,6 +785,7 @@ onMounted(load);
         @done="load"
       />
       <CompareDialog
+        v-if="opened.compare"
         v-model="compare.visible"
         :group-id="vs.group_id"
         :namespace="vs.namespace"
@@ -732,6 +802,7 @@ onMounted(load);
         "
       />
       <ApplyDialog
+        v-if="opened.apply"
         v-model="applyState.visible"
         :items="applyState.items"
         :clusters="vs.clusters"

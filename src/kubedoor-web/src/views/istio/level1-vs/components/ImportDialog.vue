@@ -136,7 +136,13 @@ function resultOf(item: Item) {
               :content="`也在${conflictText(row.row.conflicts)}里`"
               placement="top"
             >
-              <el-tag size="small" type="danger" effect="dark">冲突</el-tag>
+              <el-tag
+                size="small"
+                type="danger"
+                effect="dark"
+                disable-transitions
+                >冲突</el-tag
+              >
             </el-tooltip>
           </div>
           <div class="sub">{{ row.row.namespace }}</div>
@@ -154,6 +160,7 @@ function resultOf(item: Item) {
               size="small"
               :type="row.row.versions.length > 1 ? 'warning' : 'success'"
               class="mr-1"
+              disable-transitions
               >{{ v.label }} × {{ v.clusters.length }}</el-tag
             >
           </el-tooltip>
@@ -188,11 +195,17 @@ function resultOf(item: Item) {
       <el-table-column v-if="results.length" label="结果" width="180">
         <template #default="{ row }">
           <template v-if="resultOf(row)">
-            <el-tag v-if="resultOf(row)?.success" type="success" size="small"
+            <el-tag
+              v-if="resultOf(row)?.success"
+              type="success"
+              size="small"
+              disable-transitions
               >已纳管</el-tag
             >
             <el-tooltip v-else :content="resultOf(row)?.error" placement="top">
-              <el-tag type="danger" size="small">失败</el-tag>
+              <el-tag type="danger" size="small" disable-transitions
+                >失败</el-tag
+              >
             </el-tooltip>
           </template>
         </template>

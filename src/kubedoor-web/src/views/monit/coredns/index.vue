@@ -76,7 +76,7 @@
             type="primary"
             :icon="EditPen"
             :disabled="!configmap"
-            @click="advancedVisible = true"
+            @click="openAdvanced"
           >
             高级编辑
           </el-button>
@@ -204,9 +204,14 @@
                     size="small"
                     type="success"
                     effect="dark"
+                    disable-transitions
                     >新增</el-tag
                   >
-                  <el-tag v-else-if="isChanged(row)" size="small" type="warning"
+                  <el-tag
+                    v-else-if="isChanged(row)"
+                    size="small"
+                    type="warning"
+                    disable-transitions
                     >已修改</el-tag
                   >
                 </div>
@@ -229,7 +234,12 @@
                   size="small"
                   :disabled="!canEdit"
                 />
-                <el-tag v-else size="small" type="info" effect="plain"
+                <el-tag
+                  v-else
+                  size="small"
+                  type="info"
+                  effect="plain"
+                  disable-transitions
                   >注释</el-tag
                 >
               </template>
@@ -482,7 +492,9 @@
       :mode="netMode"
       :can-tcp="can('network.tcp', env)"
     />
+    <!-- 第一次点「高级编辑」才挂载(连同 Monaco 一起按需加载),之后一直保留 -->
     <AdvancedEditDialog
+      v-if="advancedOpened"
       v-model="advancedVisible"
       :env="env"
       :configmap="configmap"
@@ -497,6 +509,7 @@
 <script setup lang="ts">
 import {
   computed,
+  defineAsyncComponent,
   markRaw,
   nextTick,
   onBeforeUnmount,
@@ -554,7 +567,11 @@ import {
 import { alertErrors, confirmChange } from "./confirm";
 import CheckDialog from "./components/CheckDialog.vue";
 import NetToolsDialog from "./components/NetToolsDialog.vue";
-import AdvancedEditDialog from "./components/AdvancedEditDialog.vue";
+
+// 高级编辑要用 Monaco:用到时才加载,不拖慢页面首次打开
+const AdvancedEditDialog = defineAsyncComponent(
+  () => import("./components/AdvancedEditDialog.vue")
+);
 
 defineOptions({ name: "CoreDnsManager" });
 
@@ -581,6 +598,8 @@ const checkTarget = ref<CheckTarget | null>(null);
 const netVisible = ref(false);
 const netMode = ref<"dns" | "tcp">("dns");
 const advancedVisible = ref(false);
+// 高级编辑框打开过一次后才挂载,之后保留(关闭时由它自己清理编辑框)
+const advancedOpened = ref(false);
 let seq = 0;
 const nextId = () => ++seq;
 
@@ -1212,6 +1231,11 @@ async function saveAll() {
   ) {
     ElMessage.success("已全部保存");
   }
+}
+
+function openAdvanced() {
+  advancedOpened.value = true;
+  advancedVisible.value = true;
 }
 
 // 高级编辑里保存 / 重新加载后,表格换成集群里最新的内容,没保存的修改尽量保留

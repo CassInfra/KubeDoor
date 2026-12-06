@@ -148,17 +148,14 @@
                   <span v-else class="value-text">{{
                     row.value === "" ? '""' : row.value
                   }}</span>
-                  <el-tooltip
-                    :content="isMasked(row) ? '显示这个值' : '复制这一行'"
-                    placement="top"
-                  >
-                    <el-button
-                      link
-                      class="value-action"
-                      :icon="isMasked(row) ? View : CopyDocument"
-                      @click="isMasked(row) ? toggleReveal(row) : copyRow(row)"
-                    />
-                  </el-tooltip>
+                  <!-- 每行一个按钮,提示用原生 title,不给每行挂一个 el-tooltip -->
+                  <el-button
+                    link
+                    class="value-action"
+                    :icon="isMasked(row) ? View : CopyDocument"
+                    :title="isMasked(row) ? '显示这个值' : '复制这一行'"
+                    @click="isMasked(row) ? toggleReveal(row) : copyRow(row)"
+                  />
                 </template>
                 <span v-else class="value-ref">
                   <el-icon><Lock /></el-icon>

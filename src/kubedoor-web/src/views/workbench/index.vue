@@ -112,6 +112,7 @@
                       :key="alias"
                       size="small"
                       effect="plain"
+                      disable-transitions
                     >
                       {{ alias }}
                     </el-tag>
@@ -144,6 +145,7 @@
                   <el-tag
                     size="small"
                     :type="scope.row.online == true ? 'success' : 'danger'"
+                    disable-transitions
                   >
                     {{ scope.row.online == true ? "在线" : "离线" }}
                   </el-tag>
@@ -165,8 +167,10 @@
               sortable
             >
               <template #default="scope">
+                <!-- 每行一个下拉 / 弹层:不预渲染内容(persistent 默认 true 时行多了很卡),点开时才渲染 -->
                 <el-dropdown
                   trigger="click"
+                  :persistent="false"
                   @command="command => handleAgentCommand(command, scope.row)"
                 >
                   <el-button link type="primary" class="version-trigger">
@@ -243,6 +247,7 @@
                   placement="bottom"
                   :width="430"
                   trigger="click"
+                  :persistent="false"
                   @show="loadComponents(scope.row.key)"
                 >
                   <template #reference>
@@ -309,6 +314,7 @@
                           <el-tag
                             :type="healthTagType(row.status)"
                             size="small"
+                            disable-transitions
                           >
                             {{ componentStatusText(row.status) }}
                           </el-tag>
@@ -403,6 +409,7 @@
                           : 'info'
                       "
                       effect="plain"
+                      disable-transitions
                     >
                       {{ connectionLabel(scope.row.key) }}
                     </el-tag>

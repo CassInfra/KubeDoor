@@ -270,11 +270,11 @@
     <!-- 事件数据表格展示区域 -->
     <div v-if="eventsData.length > 0" class="events-table">
       <el-table
+        v-loading="loading"
         :data="eventsData"
         stripe
         border
         style="width: 100%"
-        :loading="loading"
       >
         <el-table-column label="状态" align="center" width="80">
           <template #default="{ row }">
@@ -287,6 +287,7 @@
                     : 'warning'
               "
               size="small"
+              disable-transitions
             >
               {{
                 row[0] === "ADDED"
@@ -309,6 +310,7 @@
                     : 'primary'
               "
               effect="dark"
+              disable-transitions
             >
               {{ row[1] }}
             </el-tag>
@@ -332,7 +334,7 @@
           show-overflow-tooltip
         >
           <template #default="{ row }">
-            <el-tag size="small" type="success">
+            <el-tag size="small" type="success" disable-transitions>
               {{ row[3] || "-" }}
             </el-tag>
           </template>
@@ -424,6 +426,8 @@ const searchStore = useSearchStoreHook();
 const askAI = useAskAI();
 const route = useRoute();
 const router = useRouter();
+/** 本页的 path:离场动画期间 route 已经是新页面的,这时不再按 query 查询、不再改地址栏 */
+const selfPath = route.path;
 
 const getDefaultDateRange = (): [string, string] => {
   const now = new Date();
@@ -552,6 +556,8 @@ let agentNamesCache: string[] | null = null;
 let agentNamesPromise: ReturnType<typeof getAgentNames> | null = null;
 
 const syncRouteQueryFromFilters = () => {
+  // 已经离开本页:不能把筛选条件写进新页面的地址栏
+  if (route.path !== selfPath) return;
   const serializedQuery = buildRouteQueryFromFilters();
   const keys = new Set([
     ...Object.keys(route.query),
@@ -1223,6 +1229,10 @@ watch(
 watch(
   () => route.query,
   () => {
+    // 离场动画期间 route 已经是新页面的:不按新页面的 query 重置筛选、查询
+    if (route.path !== selfPath) {
+      return;
+    }
     if (!routeWatcherReady) {
       return;
     }
@@ -1245,6 +1255,10 @@ watch(
 // 组件挂载时加载数据
 onMounted(async () => {
   await loadK8sList();
+  // 等集群列表期间已经离开本页:不再读新页面的 query、不再查询
+  if (route.path !== selfPath) {
+    return;
+  }
   applyingRouteToFilters = true;
   applyRouteQueryToFilters();
   applyingRouteToFilters = false;

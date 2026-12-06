@@ -332,16 +332,25 @@ export function useResource(tableRef: Ref, searchStore: any) {
     }
   ];
 
+  /** 取该集群的命名空间和最近最大资源使用日(两者互不依赖,同时请求) */
+  async function loadEnvMeta(val: string) {
+    const [namespaceRes, maxDayRes] = await Promise.all([
+      getNamespace(val),
+      getMaxDay(val)
+    ]);
+    namespaceList.value = namespaceRes.data;
+    maxDay.value = maxDayRes.data[0];
+  }
+
   async function onEnvChange(val: string) {
     console.log(val);
     searchStore.setEnv(val);
-    const namespaceRes = await getNamespace(val);
-    namespaceList.value = namespaceRes.data;
+    await loadEnvMeta(val);
+    // 列表不依赖最大资源使用日,但要等命名空间、Deployment 筛选清空后再查;
+    // 「新增」保存后会紧接着改命名空间,清空的时机保持在拿到命名空间之后
     queryForm.namespace = "";
     queryForm.deployment = "";
     deploymentList.value = [];
-    const { data: maxDayData } = await getMaxDay(val);
-    maxDay.value = maxDayData[0];
     onSearch();
   }
 
@@ -371,18 +380,22 @@ export function useResource(tableRef: Ref, searchStore: any) {
 
   async function onSearch() {
     loading.value = true;
-    const { data, meta } = await getResourceList(queryForm);
-    dataList.value = data.map((item, rowIndex) => {
-      let obj: any = {};
-      for (let index = 0; index < meta.length; index++) {
-        const key = meta[index].name;
-        obj[key] = item[index];
-      }
-      // 为每行创建唯一标识符
-      obj.row_id = `${obj.env || ""}_${obj.namespace || ""}_${obj.deployment || ""}_${rowIndex}`;
-      return obj;
-    });
-    loading.value = false;
+    try {
+      const { data, meta } = await getResourceList(queryForm);
+      dataList.value = data.map((item, rowIndex) => {
+        let obj: any = {};
+        for (let index = 0; index < meta.length; index++) {
+          const key = meta[index].name;
+          obj[key] = item[index];
+        }
+        // 为每行创建唯一标识符
+        obj.row_id = `${obj.env || ""}_${obj.namespace || ""}_${obj.deployment || ""}_${rowIndex}`;
+        return obj;
+      });
+    } finally {
+      // 请求失败也要结束加载状态
+      loading.value = false;
+    }
   }
 
   function resetForm() {
@@ -403,11 +416,7 @@ export function useResource(tableRef: Ref, searchStore: any) {
     return { sync_env: targetEnv };
   }
 
-  function showSaveResult(
-    result: any,
-    successKey: string,
-    showSuccess = true
-  ) {
+  function showSaveResult(result: any, successKey: string, showSuccess = true) {
     if (result?.sync_env) {
       if (result.sync_target_found === false) {
         message(transformI18n("resource.message.syncTargetMissing"), {
@@ -896,7 +905,8 @@ export function useResource(tableRef: Ref, searchStore: any) {
     if (envResult.status !== "fulfilled") throw envResult.reason;
     envList.value = envResult.value.data;
     syncEnvList.value =
-      agentResult.status === "fulfilled" && Array.isArray(agentResult.value.data)
+      agentResult.status === "fulfilled" &&
+      Array.isArray(agentResult.value.data)
         ? agentResult.value.data.map(String)
         : [];
     if (
@@ -907,13 +917,10 @@ export function useResource(tableRef: Ref, searchStore: any) {
     } else if (envList.value.length > 0) {
       queryForm.env = envList.value[0][0];
     }
-    // 默认选择第一个env选项
-    const namespaceRes = await getNamespace(queryForm.env);
-    namespaceList.value = namespaceRes.data;
-    onEnvChange(queryForm.env);
-    const { data: maxDayData } = await getMaxDay(queryForm.env);
-    maxDay.value = maxDayData[0];
-    onSearch();
+    // 默认选择第一个env选项。首屏命名空间、最大资源使用日、列表各查一次,同时发出:
+    // 这时命名空间、Deployment 筛选本来就是空的,列表不用等前两个(切集群时见 onEnvChange)
+    searchStore.setEnv(queryForm.env);
+    await Promise.all([loadEnvMeta(queryForm.env), onSearch()]);
   });
 
   return {

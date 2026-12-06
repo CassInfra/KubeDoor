@@ -143,7 +143,12 @@ async function unignore(items: IgnoredVS[]) {
       <el-table-column label="VirtualService" min-width="220">
         <template #default="{ row }">
           <span class="sub">{{ row.namespace }}/</span><b>{{ row.name }}</b>
-          <el-tag v-if="row.vs_id" size="small" type="info" class="ml-1"
+          <el-tag
+            v-if="row.vs_id"
+            size="small"
+            type="info"
+            class="ml-1"
+            disable-transitions
             >已纳管</el-tag
           >
         </template>
@@ -154,6 +159,7 @@ async function unignore(items: IgnoredVS[]) {
             size="small"
             :type="row.reason === 'manual' ? 'warning' : 'info'"
             effect="plain"
+            disable-transitions
             >{{ row.reason === "manual" ? "手动忽略" : "规则排除" }}</el-tag
           >
           <span v-if="row.reason !== 'manual'" class="sub ml-1">{{

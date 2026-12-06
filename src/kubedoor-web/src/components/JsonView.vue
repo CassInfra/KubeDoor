@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import * as monaco from "monaco-editor";
+import { ElMessage } from "element-plus";
+import type * as Monaco from "monaco-editor";
+import { loadMonaco, type MonacoApi } from "@/utils/monaco";
 
 defineOptions({ name: "JsonView" });
 
@@ -22,20 +24,25 @@ const props = withDefaults(
 // 主题和 istio 的 MonacoView 同名同内容(谁先定义都一样)。Monaco 的主题是全局的:
 // 创建时切到黑底,销毁时换回其他编辑器(对比、YAML 编辑)用的 vs-dark
 const THEME = "kubedoor-black";
-monaco.editor.defineTheme(THEME, {
-  base: "vs-dark",
-  inherit: true,
-  rules: [],
-  colors: {
-    "editor.background": "#000000",
-    "editorGutter.background": "#000000"
-  }
-});
 
 // 不用 Monaco 自带的 json:它的折叠、校验、悬浮提示都要 web worker,项目里没配 MonacoEnvironment,会一直报错。
 // 这里注册一个只负责着色的语言;折叠按缩进,JSON.stringify 缩进过的文本按缩进折叠就是按层级折叠
 const LANGUAGE = "kubedoor-json";
-if (!monaco.languages.getLanguages().some(item => item.id === LANGUAGE)) {
+
+/** Monaco 按需加载:拿到之后再定义主题、注册着色(语言只注册一次) */
+function setupLanguage(monaco: MonacoApi) {
+  monaco.editor.defineTheme(THEME, {
+    base: "vs-dark",
+    inherit: true,
+    rules: [],
+    colors: {
+      "editor.background": "#000000",
+      "editorGutter.background": "#000000"
+    }
+  });
+  if (monaco.languages.getLanguages().some(item => item.id === LANGUAGE)) {
+    return;
+  }
   monaco.languages.register({ id: LANGUAGE });
   monaco.languages.setLanguageConfiguration(LANGUAGE, {
     brackets: [
@@ -66,11 +73,25 @@ if (!monaco.languages.getLanguages().some(item => item.id === LANGUAGE)) {
 }
 
 const container = ref<HTMLElement>();
-let editor: monaco.editor.IStandaloneCodeEditor | null = null;
+// 等 Monaco 下载时显示加载中;已经下载过时几乎立刻就能拿到
+const loading = ref(true);
+let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
+// 建编辑器时拿到的 Monaco,卸载时换回主题用
+let monaco: MonacoApi | null = null;
+let unmounted = false;
 
-onMounted(() => {
-  if (!container.value) return;
-  editor = monaco.editor.create(container.value, {
+onMounted(async () => {
+  const api = await loadMonaco().catch(error => {
+    console.error("Monaco 编辑器加载失败:", error);
+    if (!unmounted) ElMessage.error("编辑器加载失败,请检查网络后重试");
+    return null;
+  });
+  loading.value = false;
+  // 下载失败,或等待期间组件已卸载(弹窗关了):不再创建
+  if (!api || unmounted || !container.value) return;
+  setupLanguage(api);
+  monaco = api;
+  editor = api.editor.create(container.value, {
     value: props.value,
     language: LANGUAGE,
     theme: THEME,
@@ -136,14 +157,22 @@ async function find() {
 defineExpose({ expandAll, collapseAll, find });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   editor?.dispose();
   editor = null;
-  monaco.editor.setTheme("vs-dark");
+  // 没建过编辑器时主题也没切过
+  monaco?.editor.setTheme("vs-dark");
 });
 </script>
 
 <template>
-  <div ref="container" class="json-view" :style="{ height }" />
+  <div
+    ref="container"
+    v-loading="loading"
+    element-loading-background="rgba(0, 0, 0, 0.8)"
+    class="json-view"
+    :style="{ height }"
+  />
 </template>
 
 <style scoped>

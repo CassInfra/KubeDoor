@@ -16,7 +16,9 @@ export default {
       name: "Level1VirtualService",
       component: () => import("@/views/istio/level1-vs/index.vue"),
       meta: {
-        title: $t("menus.istioManagement")
+        title: $t("menus.istioManagement"),
+        // 切换组只改 ?group=,按 path 复用页面不重建;地址栏变化在页面里 watch 处理
+        usePathKey: true
       }
     },
     {

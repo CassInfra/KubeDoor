@@ -3,6 +3,7 @@ import {
   computed,
   nextTick,
   onBeforeUnmount,
+  onMounted,
   reactive,
   ref,
   shallowRef,
@@ -11,7 +12,9 @@ import {
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { RefreshRight } from "@element-plus/icons-vue";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import type { MonacoApi } from "@/utils/monaco";
+import { useMonacoLoader } from "../../utils/useMonacoLoader";
 import {
   getCoreDns,
   isOldAgent,
@@ -67,10 +70,13 @@ const filesBox = ref<HTMLElement>();
 const saving = ref(false);
 const reloading = ref(false);
 
-const models = new Map<string, monaco.editor.ITextModel>();
-const editors = new Map<string, monaco.editor.IStandaloneCodeEditor>();
+const models = new Map<string, Monaco.editor.ITextModel>();
+const editors = new Map<string, Monaco.editor.IStandaloneCodeEditor>();
 const containers = new Map<string, HTMLElement>();
 let observer: ResizeObserver | null = null;
+// Monaco 第一次打开时才下载,拿到后留着给本组件用(建模型、建编辑框、关闭时换回主题)
+let monaco: MonacoApi | null = null;
+const { loading: monacoLoading, load: loadEditorMonaco } = useMonacoLoader();
 
 const resourceVersion = computed(
   () => base.value?.metadata?.resourceVersion || ""
@@ -92,12 +98,14 @@ function disposeAll() {
 }
 
 function load(configmap: CoreDnsConfigMap, keep = "") {
+  const api = monaco;
+  if (!api) return;
   disposeAll();
   base.value = configmap;
   const data = configmap.data || {};
   const items: FileItem[] = [];
   for (const name of Object.keys(data).sort(order)) {
-    const model = monaco.editor.createModel(data[name] ?? "", languageOf(name));
+    const model = api.editor.createModel(data[name] ?? "", languageOf(name));
     const item = {
       name,
       original: data[name] ?? "",
@@ -128,10 +136,11 @@ function setContainer(
 
 function ensureEditor(name: string) {
   if (!name || editors.has(name)) return editors.get(name);
+  const api = monaco;
   const el = containers.get(name);
   const model = models.get(name);
-  if (!el || !model) return undefined;
-  const editor = monaco.editor.create(el, {
+  if (!api || !el || !model) return undefined;
+  const editor = api.editor.create(el, {
     model,
     theme: BLACK_THEME,
     automaticLayout: true,
@@ -140,7 +149,7 @@ function ensureEditor(name: string) {
     fontSize: 14,
     readOnly: props.readonly
   });
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
+  editor.addCommand(api.KeyMod.CtrlCmd | api.KeyCode.KeyS, () => save());
   editors.set(name, editor);
   return editor;
 }
@@ -169,7 +178,11 @@ async function showActive(focus = true) {
 
 async function open() {
   if (!props.configmap) return;
-  setupMonaco();
+  const api = await loadEditorMonaco();
+  // 等待下载期间弹窗已关闭、又打开了一次(交给最后那次)或组件已卸载:不再建模型和编辑框
+  if (!api || !props.modelValue || !props.configmap) return;
+  monaco = api;
+  setupMonaco(api);
   load(props.configmap, COREFILE_KEY);
   await nextTick();
   if (filesBox.value && !observer) {
@@ -187,7 +200,8 @@ function cleanup() {
   files.value = [];
   containers.clear();
   base.value = null;
-  monaco.editor.setTheme("vs-dark");
+  // 还没拿到 Monaco 时没建过编辑框,主题也没切过
+  monaco?.editor.setTheme("vs-dark");
 }
 
 watch(
@@ -196,6 +210,10 @@ watch(
     if (value) open();
   }
 );
+// 页面第一次点「高级编辑」时才挂载本组件,挂载时已经是打开的,上面的 watch 不会触发
+onMounted(() => {
+  if (props.modelValue) open();
+});
 watch(active, name => {
   if (name) showActive();
 });
@@ -349,12 +367,18 @@ async function save() {
         class="adv-alert"
         :title="`表格里还有 ${pending} 处修改没有保存:这里编辑的是集群里已保存的内容,在这里保存后会尽量保留表格里的修改`"
       />
-      <div ref="filesBox" class="adv-files">
+      <div ref="filesBox" v-loading="monacoLoading" class="adv-files">
+        <!-- 载入过 ConfigMap(base 有值)才判断有没有 data:Monaco 还在下载或下载失败时不提示 -->
         <el-empty
-          v-if="!files.length"
+          v-if="base && !files.length"
           description="ConfigMap coredns 里没有 data"
         />
-        <el-collapse v-else v-model="active" accordion class="adv-collapse">
+        <el-collapse
+          v-else-if="files.length"
+          v-model="active"
+          accordion
+          class="adv-collapse"
+        >
           <el-collapse-item
             v-for="file in files"
             :key="file.name"
@@ -392,7 +416,12 @@ async function save() {
           注释或取消注释选中的行。保存前会检查 Corefile
           并展示改动,同时确认打开之后没有被别人改过
         </span>
-        <el-button :icon="RefreshRight" :loading="reloading" @click="reload"
+        <!-- 还没载入(Monaco 下载中或下载失败)时不能重新加载,关掉重开会重新下载 -->
+        <el-button
+          :icon="RefreshRight"
+          :loading="reloading"
+          :disabled="!base"
+          @click="reload"
           >重新加载</el-button
         >
         <el-button @click="requestClose">关闭</el-button>

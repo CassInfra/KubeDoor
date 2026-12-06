@@ -107,7 +107,11 @@
                   >
                     {{ stat[0] }}
                   </div>
-                  <el-tag :type="getSeverityType(stat[4])" size="small">
+                  <el-tag
+                    :type="getSeverityType(stat[4])"
+                    size="small"
+                    disable-transitions
+                  >
                     {{ getSeverityText(stat[4]) }}
                   </el-tag>
                 </div>
@@ -306,8 +310,10 @@ const handleHideZeroChange = (val: boolean) => {
 
 // 页面初始化时获取数据
 onMounted(async () => {
+  const envBefore = queryParams.env;
   await getEnvOptions();
-  if (queryParams.env) {
+  // getEnvOptions 换了集群时,上面监听集群变化的 watch 会查一次,这里不再重复查;没换才在这里查
+  if (queryParams.env && queryParams.env === envBefore) {
     getAlarmData();
   }
 });

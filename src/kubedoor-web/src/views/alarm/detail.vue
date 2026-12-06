@@ -257,6 +257,7 @@
                   size="small"
                   effect="plain"
                   class="silenced-tag"
+                  disable-transitions
                   @click="goSilenceRule(scope.row)"
                 >
                   <el-icon><MuteNotification /></el-icon>
@@ -281,6 +282,7 @@
                 :type="
                   scope.row.alert_status === 'firing' ? 'danger' : 'success'
                 "
+                disable-transitions
               >
                 {{ scope.row.alert_status === "firing" ? "告警" : "恢复" }}
               </el-tag>
@@ -404,7 +406,8 @@
           <!-- 操作栏 -->
           <el-table-column label="操作" width="90" align="center">
             <template #default="scope">
-              <el-dropdown>
+              <!-- 不预渲染菜单(persistent 默认 true 时行多了很卡),展开时才渲染 -->
+              <el-dropdown :persistent="false">
                 <el-button type="primary" plain size="small">
                   操作
                   <el-icon class="el-icon--right"><arrow-down /></el-icon>
@@ -550,6 +553,8 @@ import { usePermission } from "@/utils/usePermission";
 
 const route = useRoute();
 const router = useRouter();
+/** 本页的 path:离场动画期间 route 已经是新页面的,这时不再按 query 查询、不再改地址栏 */
+const selfPath = route.path;
 const searchStore = useSearchStoreHook();
 const askAI = useAskAI();
 // 没有权限的操作置灰(按「权限与审批」的配置,后端同样校验)
@@ -749,6 +754,8 @@ const isQueryValueEqual = (
 let pendingRouteSyncs = 0;
 
 const syncRouteQueryFromSearchForm = () => {
+  // 已经离开本页:不能把筛选条件写进新页面的地址栏
+  if (route.path !== selfPath) return;
   const serialized = buildQueryFromSearchForm();
   const nextQuery: LocationQueryRaw = { ...route.query };
   let changed = false;
@@ -1002,6 +1009,8 @@ watch(
 watch(
   () => route.query,
   newQuery => {
+    // 离场动画期间 route 已经是新页面的:不按新页面的 query 重置筛选、查询
+    if (route.path !== selfPath) return;
     const nextNamespace = getOptionalQueryString(newQuery.namespace);
     const nextPod = getOptionalQueryString(newQuery.pod);
     const namespaceChanged = namespaceFilter.value !== nextNamespace;

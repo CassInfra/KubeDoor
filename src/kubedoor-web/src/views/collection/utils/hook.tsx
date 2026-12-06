@@ -125,16 +125,20 @@ export function useCollection(searchStore: any) {
       return;
     }
     loading.value = true;
-    const { data, meta } = await getCollection(queryForm.date, queryForm.env);
-    dataList.value = data.map(item => {
-      let obj = {};
-      for (let index = 0; index < meta.length; index++) {
-        const key = meta[index].name;
-        obj[key] = item[index];
-      }
-      return obj;
-    });
-    loading.value = false;
+    try {
+      const { data, meta } = await getCollection(queryForm.date, queryForm.env);
+      dataList.value = data.map(item => {
+        let obj = {};
+        for (let index = 0; index < meta.length; index++) {
+          const key = meta[index].name;
+          obj[key] = item[index];
+        }
+        return obj;
+      });
+    } finally {
+      // 请求失败也要结束加载状态
+      loading.value = false;
+    }
   }
 
   function resetForm() {

@@ -209,7 +209,13 @@ async function submit() {
               :content="`也在${conflictText(row.row.conflicts)}里:先在不该管它的组里忽略它`"
               placement="top"
             >
-              <el-tag size="small" type="danger" effect="dark">冲突</el-tag>
+              <el-tag
+                size="small"
+                type="danger"
+                effect="dark"
+                disable-transitions
+                >冲突</el-tag
+              >
             </el-tooltip>
           </div>
           <div class="sub">{{ row.row.namespace }}</div>
@@ -219,15 +225,22 @@ async function submit() {
         <template #default="{ row }">
           <div class="cluster">
             <span>{{ row.cluster.k8s_name }}</span>
-            <el-tag size="small" :type="ENV_TYPE_TAG[row.cluster.env_type]">{{
-              ENV_TYPE_LABEL[row.cluster.env_type]
-            }}</el-tag>
+            <el-tag
+              size="small"
+              :type="ENV_TYPE_TAG[row.cluster.env_type]"
+              disable-transitions
+              >{{ ENV_TYPE_LABEL[row.cluster.env_type] }}</el-tag
+            >
           </div>
         </template>
       </el-table-column>
       <el-table-column label="规则" width="130">
         <template #default="{ row }">
-          <el-tag v-if="row.same" size="small" type="success"
+          <el-tag
+            v-if="row.same"
+            size="small"
+            type="success"
+            disable-transitions
             >和组标准一致</el-tag
           >
           <el-tooltip
@@ -235,7 +248,9 @@ async function submit() {
             content="纳入后「待下发」:下发会用组标准覆盖集群里的内容,下发前先「对比」看差异"
             placement="top"
           >
-            <el-tag size="small" type="warning">和组标准不同</el-tag>
+            <el-tag size="small" type="warning" disable-transitions
+              >和组标准不同</el-tag
+            >
           </el-tooltip>
         </template>
       </el-table-column>
@@ -265,9 +280,12 @@ async function submit() {
             :content="resultTags[row.key].tip"
             placement="top"
           >
-            <el-tag size="small" :type="resultTags[row.key].type">{{
-              resultTags[row.key].label
-            }}</el-tag>
+            <el-tag
+              size="small"
+              :type="resultTags[row.key].type"
+              disable-transitions
+              >{{ resultTags[row.key].label }}</el-tag
+            >
           </el-tooltip>
         </template>
       </el-table-column>

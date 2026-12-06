@@ -226,6 +226,7 @@ async function submit() {
             size="small"
             :type="ENV_TYPE_TAG[envType(row.k8s_name)]"
             class="ml-1"
+            disable-transitions
             >{{ ENV_TYPE_LABEL[envType(row.k8s_name)] }}</el-tag
           >
         </template>
@@ -240,6 +241,7 @@ async function submit() {
             type="warning"
             effect="plain"
             class="mr-1"
+            disable-transitions
             >{{ item }}</el-tag
           >
           <!-- 下发后的域名冲突:这次下发带来的标红(不能下发),集群里原来就有的标灰 -->
@@ -248,6 +250,7 @@ async function submit() {
               size="small"
               :type="issue.new ? 'danger' : 'info'"
               effect="plain"
+              disable-transitions
               >{{ issue.new ? "这次下发带来" : "集群里原有" }}</el-tag
             >
             <span :class="{ 'dup-new': issue.new }">{{ issue.text }}</span>
@@ -261,9 +264,12 @@ async function submit() {
             :content="stateOf(row).tip"
             placement="top"
           >
-            <el-tag size="small" :type="stateOf(row).type">{{
-              stateOf(row).label
-            }}</el-tag>
+            <el-tag
+              size="small"
+              :type="stateOf(row).type"
+              disable-transitions
+              >{{ stateOf(row).label }}</el-tag
+            >
           </el-tooltip>
         </template>
       </el-table-column>

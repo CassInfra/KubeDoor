@@ -83,7 +83,11 @@
         <el-table-column prop="ip" label="来源 IP" width="140" />
         <el-table-column label="结果" width="80" align="center">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.success ? 'success' : 'danger'">
+            <el-tag
+              size="small"
+              :type="row.success ? 'success' : 'danger'"
+              disable-transitions
+            >
               {{ row.success ? "成功" : "失败" }}
             </el-tag>
           </template>

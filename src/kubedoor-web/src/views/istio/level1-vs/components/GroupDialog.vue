@@ -442,6 +442,7 @@ async function remove() {
                       size="small"
                       type="info"
                       class="ml-1"
+                      disable-transitions
                       >已纳管</el-tag
                     >
                   </template>
@@ -452,6 +453,7 @@ async function remove() {
                       size="small"
                       :type="row.visible ? 'success' : 'info'"
                       class="mr-1"
+                      disable-transitions
                       >{{ row.visible ? "本组" : "忽略" }}</el-tag
                     >
                     <span class="sub">{{ scopeText(row) }}</span>

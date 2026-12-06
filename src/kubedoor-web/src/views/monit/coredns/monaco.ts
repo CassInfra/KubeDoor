@@ -3,8 +3,10 @@
  *
  * Corefile 按 caddy v1 的写法着色:server 块地址、插件名(块里每行的第一个词)、注释、IP、域名、字符串;
  * hosts 格式(k3s 的 NodeHosts 这类)只有注释、IP 和主机名。两种都把 # 设成行注释,Ctrl+/ 可以注释 / 取消注释选中的行
+ *
+ * 这里只引 Monaco 的类型:编辑框拿到按需加载的 Monaco 后调用 setupMonaco(monaco) 注册一次
  */
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
 
 // Monaco 的主题是全局的:编辑框打开时切到黑底,关闭时换回其他页面编辑器用的 vs-dark
 export const BLACK_THEME = "kubedoor-black";
@@ -13,7 +15,7 @@ const IPV4 = /\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?/;
 const IPV6 =
   /(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[\w.]+)?(?:\/\d{1,3})?/;
 
-const COREFILE: monaco.languages.IMonarchLanguage = {
+const COREFILE: Monaco.languages.IMonarchLanguage = {
   defaultToken: "",
   tokenizer: {
     root: [
@@ -51,7 +53,7 @@ const COREFILE: monaco.languages.IMonarchLanguage = {
   }
 };
 
-const HOSTS: monaco.languages.IMonarchLanguage = {
+const HOSTS: Monaco.languages.IMonarchLanguage = {
   defaultToken: "",
   tokenizer: {
     root: [
@@ -66,7 +68,8 @@ const HOSTS: monaco.languages.IMonarchLanguage = {
 
 let ready = false;
 
-export function setupMonaco() {
+/** 注册黑底主题和 corefile / hosts 两种着色;多次调用只注册一次 */
+export function setupMonaco(monaco: typeof Monaco) {
   if (ready) return;
   ready = true;
   monaco.editor.defineTheme(BLACK_THEME, {

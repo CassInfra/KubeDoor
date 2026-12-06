@@ -221,7 +221,10 @@ async function rollback(b: VSBackup) {
           />
           <el-table-column label="备份的是" width="130">
             <template #default="{ row }">
-              <el-tag size="small" :type="BACKUP_ACTION_LABEL[row.action].type"
+              <el-tag
+                size="small"
+                :type="BACKUP_ACTION_LABEL[row.action].type"
+                disable-transitions
                 >{{ BACKUP_ACTION_LABEL[row.action].label }}的内容</el-tag
               >
             </template>
@@ -237,10 +240,16 @@ async function rollback(b: VSBackup) {
           <el-table-column label="和集群现状比" width="120" align="center">
             <template #default="{ row }">
               <span v-if="!live" class="sub">-</span>
-              <el-tag v-else-if="row.same" size="small" type="success"
+              <el-tag
+                v-else-if="row.same"
+                size="small"
+                type="success"
+                disable-transitions
                 >一样</el-tag
               >
-              <el-tag v-else size="small" type="warning">有差异</el-tag>
+              <el-tag v-else size="small" type="warning" disable-transitions
+                >有差异</el-tag
+              >
             </template>
           </el-table-column>
           <el-table-column label="操作" width="110" align="center">

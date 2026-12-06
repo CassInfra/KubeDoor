@@ -58,7 +58,8 @@ interface SortState {
   order: SortOrder;
 }
 
-const pageSizeOptions = [50, 100, 200, 500, 1000];
+// 每页最多 200 行:行数再多,表格渲染会卡住几秒
+const pageSizeOptions = [50, 100, 200];
 const defaultSort: { prop: string; order: Exclude<SortOrder, ""> } = {
   prop: "p95_pod_cpu_pct",
   order: "descending"
@@ -271,8 +272,7 @@ watch(
         <template v-slot="{ dynamicColumns }">
           <div
             v-if="selectedNum > 0"
-            v-motion-fade
-            class="bg-[var(--el-fill-color-light)] w-full h-[46px] mb-2 pl-4 flex items-center"
+            class="selection-bar bg-[var(--el-fill-color-light)] w-full h-[46px] mb-2 pl-4 flex items-center"
           >
             <div class="flex-auto">
               <span
@@ -391,6 +391,16 @@ watch(
 </template>
 
 <style scoped lang="scss">
+@keyframes selection-bar-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
 :deep(.el-dropdown-menu__item i) {
   margin: 0;
 }
@@ -413,5 +423,10 @@ watch(
   display: flex;
   justify-content: flex-end;
   padding: 16px 0;
+}
+
+/* 勾选后出现的操作条淡入(原来用 v-motion-fade) */
+.selection-bar {
+  animation: selection-bar-fade 0.2s ease-out;
 }
 </style>

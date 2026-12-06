@@ -126,6 +126,7 @@
                   :key="`${scope.row.name}-${key}-${index}`"
                   size="small"
                   effect="plain"
+                  disable-transitions
                 >
                   {{ key }}
                 </el-tag>
@@ -199,7 +200,11 @@
               提交
             </el-button>
           </div>
-          <div ref="yamlEditorRef" class="yaml-editor" />
+          <div
+            ref="yamlEditorRef"
+            v-loading="yamlEditorLoading"
+            class="yaml-editor"
+          />
         </div>
       </div>
     </el-dialog>
@@ -260,6 +265,7 @@
           </div>
           <div
             ref="createYamlEditorRef"
+            v-loading="createYamlEditorLoading"
             class="yaml-editor create-yaml-editor"
           />
         </div>
@@ -324,7 +330,8 @@ import {
 } from "@/api/service";
 import { useSearchStoreHook } from "@/store/modules/search";
 import { usePermission } from "@/utils/usePermission";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import { useMonacoLoader } from "../utils/useMonacoLoader";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 
@@ -359,7 +366,9 @@ const editDialogVisible = ref(false);
 const saveLoading = ref(false);
 const currentEditConfigMap = ref<any>(null);
 const yamlEditorRef = ref<HTMLElement | null>(null);
-let yamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let yamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: yamlEditorLoading, load: loadYamlEditorMonaco } =
+  useMonacoLoader();
 
 const updateMethodDialogVisible = ref(false);
 const selectedUpdateMethod = ref<"apply" | "replace">("apply");
@@ -367,7 +376,9 @@ const selectedUpdateMethod = ref<"apply" | "replace">("apply");
 const createDialogVisible = ref(false);
 const createSaveLoading = ref(false);
 const createYamlEditorRef = ref<HTMLElement | null>(null);
-let createYamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let createYamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: createYamlEditorLoading, load: loadCreateYamlEditorMonaco } =
+  useMonacoLoader();
 
 const createUpdateMethodDialogVisible = ref(false);
 const selectedCreateUpdateMethod = ref<"create" | "apply" | "replace">(
@@ -521,7 +532,8 @@ const handleEdit = async (row: any) => {
   editDialogVisible.value = true;
 
   await nextTick();
-  await initYamlEditor();
+  // 编辑器没建出来(等待 Monaco 期间弹窗关了、又点了一次)就不再取内容
+  if (!(await initYamlEditor())) return;
 
   try {
     const res = await getServiceContent(
@@ -539,12 +551,18 @@ const handleEdit = async (row: any) => {
   }
 };
 
-const initYamlEditor = async () => {
-  if (!yamlEditorRef.value) return;
+const initYamlEditor = async (): Promise<boolean> => {
+  const el = yamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (!monaco || !editDialogVisible.value || yamlEditorRef.value !== el) {
+    return false;
+  }
   if (yamlEditor) {
     yamlEditor.dispose();
   }
-  yamlEditor = monaco.editor.create(yamlEditorRef.value, {
+  yamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -560,14 +578,25 @@ const initYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
-const initCreateYamlEditor = async () => {
-  if (!createYamlEditorRef.value) return;
+const initCreateYamlEditor = async (): Promise<boolean> => {
+  const el = createYamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadCreateYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (
+    !monaco ||
+    !createDialogVisible.value ||
+    createYamlEditorRef.value !== el
+  ) {
+    return false;
+  }
   if (createYamlEditor) {
     createYamlEditor.dispose();
   }
-  createYamlEditor = monaco.editor.create(createYamlEditorRef.value, {
+  createYamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -583,6 +612,7 @@ const initCreateYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 const handleSave = async () => {
@@ -691,7 +721,7 @@ const openCreateDialog = async () => {
 
   createDialogVisible.value = true;
   await nextTick();
-  await initCreateYamlEditor();
+  if (!(await initCreateYamlEditor())) return;
   if (createYamlEditor) {
     createYamlEditor.setValue("");
   }
@@ -784,7 +814,9 @@ watch(createDialogVisible, visible => {
 
 onMounted(async () => {
   await getEnvOptions();
-  if (searchForm.env) {
+  // 拿到命名空间时 getNsOptions 已经查过列表,不再重复查;
+  // 集群没有命名空间(不带命名空间查)、或命名空间没加载出来(用上次选的)时照旧查一次
+  if (!nsOptions.value.length && searchForm.env) {
     await handleSearch();
   }
 });

@@ -145,6 +145,7 @@
                             ? 'success'
                             : 'danger'
                         "
+                        disable-transitions
                       >
                         {{ podScope.row.status }}
                       </el-tag>
@@ -159,6 +160,7 @@
                     <template #default="podScope">
                       <el-tag
                         :type="podScope.row.ready ? 'success' : 'warning'"
+                        disable-transitions
                       >
                         {{ podScope.row.ready ? "是" : "否" }}
                       </el-tag>
@@ -268,7 +270,8 @@
                     fixed="right"
                   >
                     <template #default="podScope">
-                      <el-dropdown>
+                      <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
+                      <el-dropdown :persistent="false">
                         <el-button type="primary" size="small">
                           操作
                         </el-button>
@@ -385,7 +388,8 @@
             fixed="right"
           >
             <template #default="scope">
-              <el-dropdown>
+              <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
+              <el-dropdown :persistent="false">
                 <el-button type="primary" size="small">
                   操作
                   <el-icon class="el-icon--right"><arrow-down /></el-icon>
@@ -436,6 +440,7 @@
           </div>
           <div
             ref="createYamlEditorRef"
+            v-loading="createYamlEditorLoading"
             class="yaml-editor create-yaml-editor"
           />
         </div>
@@ -505,7 +510,11 @@
               提交
             </el-button>
           </div>
-          <div ref="yamlEditorRef" class="yaml-editor" />
+          <div
+            ref="yamlEditorRef"
+            v-loading="yamlEditorLoading"
+            class="yaml-editor"
+          />
         </div>
       </div>
     </el-dialog>
@@ -696,7 +705,8 @@ import {
 } from "@/api/service";
 import { useSearchStoreHook } from "@/store/modules/search";
 import { usePermission } from "@/utils/usePermission";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import { useMonacoLoader } from "../utils/useMonacoLoader";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 import { AnsiUp } from "ansi_up";
@@ -740,7 +750,9 @@ const currentPodInfo = ref({
 const createDialogVisible = ref(false);
 const createSaveLoading = ref(false);
 const createYamlEditorRef = ref<HTMLElement | null>(null);
-let createYamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let createYamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: createYamlEditorLoading, load: loadCreateYamlEditorMonaco } =
+  useMonacoLoader();
 const createUpdateMethodDialogVisible = ref(false);
 const selectedCreateUpdateMethod = ref<"create" | "apply" | "replace">(
   "create"
@@ -751,7 +763,9 @@ const updateMethodDialogVisible = ref(false);
 const selectedUpdateMethod = ref<"apply" | "replace">("apply");
 const saveLoading = ref(false);
 const yamlEditorRef = ref<HTMLElement | null>(null);
-let yamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let yamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: yamlEditorLoading, load: loadYamlEditorMonaco } =
+  useMonacoLoader();
 const currentEditResource = ref<any>(null);
 
 const filteredTableData = computed(() => {
@@ -905,12 +919,22 @@ const handleRefresh = () => {
   handleSearch();
 };
 
-const initCreateYamlEditor = async () => {
-  if (!createYamlEditorRef.value) return;
+const initCreateYamlEditor = async (): Promise<boolean> => {
+  const el = createYamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadCreateYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (
+    !monaco ||
+    !createDialogVisible.value ||
+    createYamlEditorRef.value !== el
+  ) {
+    return false;
+  }
   if (createYamlEditor) {
     createYamlEditor.dispose();
   }
-  createYamlEditor = monaco.editor.create(createYamlEditorRef.value, {
+  createYamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -926,6 +950,7 @@ const initCreateYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 const openCreateDialog = async () => {
@@ -935,7 +960,7 @@ const openCreateDialog = async () => {
   }
   createDialogVisible.value = true;
   await nextTick();
-  await initCreateYamlEditor();
+  if (!(await initCreateYamlEditor())) return;
   if (createYamlEditor) {
     createYamlEditor.setValue("");
   }
@@ -1062,7 +1087,8 @@ const handleEdit = async (row: any) => {
   currentEditResource.value = row;
   editDialogVisible.value = true;
   await nextTick();
-  initYamlEditor();
+  // 编辑器没建出来(等待 Monaco 期间弹窗关了、又点了一次)就不再取内容
+  if (!(await initYamlEditor())) return;
   try {
     const res = await getServiceContent(
       row.env,
@@ -1081,12 +1107,18 @@ const handleEdit = async (row: any) => {
   }
 };
 
-const initYamlEditor = () => {
-  if (!yamlEditorRef.value) return;
+const initYamlEditor = async (): Promise<boolean> => {
+  const el = yamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (!monaco || !editDialogVisible.value || yamlEditorRef.value !== el) {
+    return false;
+  }
   if (yamlEditor) {
     yamlEditor.dispose();
   }
-  yamlEditor = monaco.editor.create(yamlEditorRef.value, {
+  yamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -1102,6 +1134,7 @@ const initYamlEditor = () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 const handleSave = async () => {
@@ -1582,7 +1615,9 @@ watch(editDialogVisible, visible => {
 
 onMounted(async () => {
   await getEnvOptions();
-  if (searchForm.env && searchForm.ns) {
+  // 拿到命名空间时 getNsOptions 已经查过列表,不再重复查;
+  // 命名空间没加载出来(接口失败)时,用上次选的集群和命名空间兜底查一次
+  if (!nsOptions.value.length && searchForm.env && searchForm.ns) {
     await handleSearch();
   }
 });

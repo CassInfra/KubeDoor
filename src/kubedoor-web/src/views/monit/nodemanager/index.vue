@@ -99,6 +99,7 @@
                 :type="scope.row.schedulable ? 'success' : 'warning'"
                 size="large"
                 style="font-size: 16px"
+                disable-transitions
               >
                 {{ scope.row.schedulable ? "可调度" : "禁止调度" }}
               </el-tag>
@@ -255,12 +256,17 @@
                   :type="condition === 'Ready' ? 'success' : 'warning'"
                   size="large"
                   style="margin: 2px; font-size: 16px"
+                  disable-transitions
                 >
                   {{ getConditionText(condition) }}
                 </el-tag>
               </div>
               <div v-else>
-                <el-tag type="info" size="large" style="font-size: 16px"
+                <el-tag
+                  type="info"
+                  size="large"
+                  style="font-size: 16px"
+                  disable-transitions
                   >未知</el-tag
                 >
               </div>
@@ -324,7 +330,8 @@
             fixed="right"
           >
             <template #default="scope">
-              <el-dropdown>
+              <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
+              <el-dropdown :persistent="false">
                 <el-button type="primary" size="small">
                   操作
                   <el-icon class="el-icon--right"><arrow-down /></el-icon>
@@ -381,7 +388,11 @@
               提交
             </el-button>
           </div>
-          <div ref="yamlEditorRef" class="yaml-editor" />
+          <div
+            ref="yamlEditorRef"
+            v-loading="yamlEditorLoading"
+            class="yaml-editor"
+          />
         </div>
       </div>
     </el-dialog>
@@ -433,7 +444,8 @@ import { useSearchStoreHook } from "@/store/modules/search";
 import { usePermission } from "@/utils/usePermission";
 import { openNodeShell } from "@/utils/podShell";
 import { getServiceContent, updateServiceContent } from "@/api/service";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import { useMonacoLoader } from "../utils/useMonacoLoader";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 
@@ -452,7 +464,9 @@ const selectedUpdateMethod = ref<"apply" | "replace">("apply");
 const saveLoading = ref(false);
 const currentEditNode = ref<any>(null);
 const yamlEditorRef = ref<HTMLElement | null>(null);
-let yamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let yamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: yamlEditorLoading, load: loadYamlEditorMonaco } =
+  useMonacoLoader();
 const DEFAULT_NAMESPACE = "default";
 
 // 搜索表单
@@ -707,7 +721,8 @@ const handleEdit = async (row: any) => {
   selectedUpdateMethod.value = "apply";
 
   await nextTick();
-  await initYamlEditor();
+  // 编辑器没建出来(等待 Monaco 期间弹窗关了、又点了一次)就不再取内容
+  if (!(await initYamlEditor())) return;
 
   try {
     const namespace = row?.namespace || DEFAULT_NAMESPACE;
@@ -726,14 +741,20 @@ const handleEdit = async (row: any) => {
   }
 };
 
-const initYamlEditor = async () => {
-  if (!yamlEditorRef.value) return;
+const initYamlEditor = async (): Promise<boolean> => {
+  const el = yamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (!monaco || !editDialogVisible.value || yamlEditorRef.value !== el) {
+    return false;
+  }
 
   if (yamlEditor) {
     yamlEditor.dispose();
   }
 
-  yamlEditor = monaco.editor.create(yamlEditorRef.value, {
+  yamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -749,6 +770,7 @@ const initYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 const handleSave = async () => {

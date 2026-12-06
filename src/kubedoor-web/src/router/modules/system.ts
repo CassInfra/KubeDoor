@@ -72,7 +72,9 @@ export default {
       component: () => import("@/views/system/ai-assistant/index.vue"),
       meta: {
         title: "AI助手",
-        roles: ["admin"]
+        roles: ["admin"],
+        // 切页签只改 ?tab=,按 path 复用页面不重建(不丢其他页签里没保存的修改);地址栏变化在页面里 watch 处理
+        usePathKey: true
       }
     },
     {

@@ -95,6 +95,7 @@
                 :type="STATUS_META[row.status].tagType"
                 :effect="row.status === 'active' ? 'dark' : 'plain'"
                 size="small"
+                disable-transitions
               >
                 {{ STATUS_META[row.status].label }}
               </el-tag>
@@ -113,6 +114,7 @@
                 :type="isRegexOp(matcher.op) ? 'warning' : 'info'"
                 effect="plain"
                 class="matcher-tag"
+                disable-transitions
               >
                 <span class="mt-key">{{ matcher.key }}</span>
                 <span class="mt-op">{{ matcher.op }}</span>
@@ -143,7 +145,13 @@
               <div class="period-end">
                 至
                 <span v-if="row.ends_at">{{ formatTime(row.ends_at) }}</span>
-                <el-tag v-else type="warning" size="small" effect="plain">
+                <el-tag
+                  v-else
+                  type="warning"
+                  size="small"
+                  effect="plain"
+                  disable-transitions
+                >
                   长期
                 </el-tag>
               </div>
@@ -230,8 +238,10 @@
               重新启用
             </el-button>
 
+            <!-- 不预渲染菜单(persistent 默认 true 时行多了很卡),点开时才渲染 -->
             <el-dropdown
               trigger="click"
+              :persistent="false"
               @command="cmd => handleCommand(cmd, row)"
             >
               <el-button link type="primary" size="small">

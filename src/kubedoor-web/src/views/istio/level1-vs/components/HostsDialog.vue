@@ -299,18 +299,21 @@ async function save() {
                     v-if="sources[row.route.id] === 'live'"
                     size="small"
                     type="info"
+                    disable-transitions
                     >取自集群现状</el-tag
                   >
                   <el-tag
                     v-else-if="sources[row.route.id] === 'copied'"
                     size="small"
                     type="warning"
+                    disable-transitions
                     >复制来的,请核对</el-tag
                   >
                   <el-tag
                     v-else-if="sources[row.route.id] === 'none'"
                     size="small"
                     type="danger"
+                    disable-transitions
                     >未设置</el-tag
                   >
                 </div>

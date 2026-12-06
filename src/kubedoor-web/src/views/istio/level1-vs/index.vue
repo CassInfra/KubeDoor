@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { computed, h as vnode, onMounted, ref } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  h as vnode,
+  onMounted,
+  reactive,
+  ref,
+  watch
+} from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
 import {
@@ -26,15 +34,6 @@ import {
   removeIstioVSCluster,
   resetIstioVS
 } from "@/api/istio";
-import GroupDialog from "./components/GroupDialog.vue";
-import CompareDialog from "./components/CompareDialog.vue";
-import ImportDialog from "./components/ImportDialog.vue";
-import BindDialog from "./components/BindDialog.vue";
-import ApplyDialog from "./components/ApplyDialog.vue";
-import HostsDialog from "./components/HostsDialog.vue";
-import VSDialog from "./components/VSDialog.vue";
-import IgnoredDialog from "./components/IgnoredDialog.vue";
-import LiveDialog from "./components/LiveDialog.vue";
 import {
   COVERAGE_LABEL,
   ENV_TYPE_LABEL,
@@ -54,8 +53,39 @@ import {
 
 defineOptions({ name: "Level1VirtualService" });
 
+// 弹窗按需加载:对比、下发、查看现状里有 Monaco,不放进首屏
+const GroupDialog = defineAsyncComponent(
+  () => import("./components/GroupDialog.vue")
+);
+const CompareDialog = defineAsyncComponent(
+  () => import("./components/CompareDialog.vue")
+);
+const ImportDialog = defineAsyncComponent(
+  () => import("./components/ImportDialog.vue")
+);
+const BindDialog = defineAsyncComponent(
+  () => import("./components/BindDialog.vue")
+);
+const ApplyDialog = defineAsyncComponent(
+  () => import("./components/ApplyDialog.vue")
+);
+const HostsDialog = defineAsyncComponent(
+  () => import("./components/HostsDialog.vue")
+);
+const VSDialog = defineAsyncComponent(
+  () => import("./components/VSDialog.vue")
+);
+const IgnoredDialog = defineAsyncComponent(
+  () => import("./components/IgnoredDialog.vue")
+);
+const LiveDialog = defineAsyncComponent(
+  () => import("./components/LiveDialog.vue")
+);
+
 const route = useRoute();
 const router = useRouter();
+/** 本页的 path:离场动画期间 route 已经是新页面的,这时不再改地址栏、不再按 query 切换组 */
+const selfPath = route.path;
 const { clusterCan, groupCan } = useIstioPermission();
 
 const GROUP_KEY = "kubedoor-istio-group";
@@ -233,9 +263,13 @@ async function selectGroup(id: number | null) {
   groupId.value = id;
   if (id !== null) {
     localStorage.setItem(GROUP_KEY, String(id));
-    router.replace({ query: { ...route.query, group: String(id) } });
+    if (route.path === selfPath) {
+      router.replace({ query: { ...route.query, group: String(id) } });
+    }
   }
   matrix.value = null;
+  // 表格跟着矩阵一起重建,原来的勾选已经不在了,记下的勾选也清掉(以前切组会重建整个页面)
+  selectedKeys.value = [];
   await loadMatrix();
 }
 
@@ -279,6 +313,38 @@ async function collect() {
 // ---------------------------------------------------------------- 对话框
 const groupDialog = ref(false);
 const vsDialog = ref(false);
+const ignoredDialog = ref(false);
+
+/**
+ * 弹窗第一次打开时才挂载(组件和其中的 Monaco 跟着按需加载),之后保持挂载,关闭动画和里面的状态照旧。
+ * 弹窗都在 watch(visible, …, { immediate: true }) 里初始化,挂载时已经是打开状态也会照常加载;
+ * 对比弹窗沿用原来的 v-if="compare.row"(第一次打开时才有 row)
+ */
+const opened = reactive({
+  group: false,
+  vs: false,
+  ignored: false,
+  import: false,
+  bind: false,
+  apply: false,
+  hosts: false,
+  live: false
+});
+
+function openGroupDialog() {
+  opened.group = true;
+  groupDialog.value = true;
+}
+
+function openVSDialog() {
+  opened.vs = true;
+  vsDialog.value = true;
+}
+
+function openIgnored() {
+  opened.ignored = true;
+  ignoredDialog.value = true;
+}
 
 const compare = ref({
   visible: false,
@@ -323,6 +389,7 @@ function onCompareImport(base: string) {
 
 const importState = ref({ visible: false, rows: [] as MatrixRow[], base: "" });
 function openImport(rowsToImport: MatrixRow[], base = "") {
+  opened.import = true;
   importState.value = { visible: true, rows: rowsToImport, base };
 }
 
@@ -336,6 +403,7 @@ function hasUnbound(row: MatrixRow) {
 
 const bindState = ref({ visible: false, rows: [] as MatrixRow[] });
 function openBind(rowsToBind: MatrixRow[]) {
+  opened.bind = true;
   bindState.value = { visible: true, rows: rowsToBind.filter(hasUnbound) };
 }
 
@@ -347,6 +415,7 @@ function openApply(items: ApplyItem[]) {
     });
     return;
   }
+  opened.apply = true;
   applyState.value = { visible: true, items };
 }
 
@@ -386,6 +455,7 @@ const hostsState = ref({
   k8sName: ""
 });
 function openHosts(row: MatrixRow, k8s: string) {
+  opened.hosts = true;
   hostsState.value = { visible: true, vsId: row.vs_id, k8sName: k8s };
 }
 
@@ -395,6 +465,7 @@ const liveEnvType = computed(
     clusters.value.find(c => c.k8s_name === liveState.value.k8sName)?.env_type
 );
 function openLive(row: MatrixRow, k8s: string) {
+  opened.live = true;
   liveState.value = {
     visible: true,
     k8sName: k8s,
@@ -428,12 +499,10 @@ async function unbind(row: MatrixRow, k8s: string) {
 }
 
 // ---------------------------------------------------------------- 忽略 / 删除集群里的 VS
-const ignoredDialog = ref(false);
-
 /** 从「查看忽略」去改组的包含 / 忽略规则 */
 function editRules() {
   ignoredDialog.value = false;
-  groupDialog.value = true;
+  openGroupDialog();
 }
 
 async function ignoreRows(targets: MatrixRow[]) {
@@ -547,10 +616,31 @@ function rowKey(row: MatrixRow) {
   return `${row.namespace}/${row.name}`;
 }
 
+let initialized = false;
+
 onMounted(async () => {
-  await loadGroups();
-  await selectGroup(groupId.value);
+  try {
+    await loadGroups();
+    await selectGroup(groupId.value);
+  } finally {
+    initialized = true;
+  }
 });
+
+// 路由按 path 复用本页(meta.usePathKey):浏览器前进后退、外部链接、点菜单只改了 ?group= 时页面不再重建,
+// 在这里切换组。组列表也重新取一次(可能是别处新建的组);取不到这个组时和打开页面一样,
+// 退回上次选的组 / 第一个组,并把地址栏改回去
+watch(
+  () => route.query.group,
+  async group => {
+    // 首次加载由 onMounted 处理;离场动画期间 route 已经是新页面的,不处理
+    if (!initialized || route.path !== selfPath) return;
+    // 本页自己写进地址栏的(selectGroup)
+    if (groupId.value !== null && group === String(groupId.value)) return;
+    await loadGroups(Number(group) || null);
+    await selectGroup(groupId.value);
+  }
+);
 </script>
 
 <template>
@@ -569,10 +659,7 @@ onMounted(async () => {
           :value="g.id"
         />
       </el-select>
-      <el-button
-        v-if="canGroupAdmin"
-        :icon="Setting"
-        @click="groupDialog = true"
+      <el-button v-if="canGroupAdmin" :icon="Setting" @click="openGroupDialog"
         >组管理</el-button
       >
       <el-input
@@ -608,7 +695,7 @@ onMounted(async () => {
       <el-button :icon="Refresh" :loading="loading" @click="loadMatrix"
         >刷新</el-button
       >
-      <el-button v-if="group" :icon="Hide" @click="ignoredDialog = true"
+      <el-button v-if="group" :icon="Hide" @click="openIgnored"
         >查看忽略({{ summary.ignored }})</el-button
       >
       <template v-if="group">
@@ -620,7 +707,7 @@ onMounted(async () => {
           >刷新现状</el-button
         >
         <template v-if="canManage">
-          <el-button type="primary" :icon="Plus" @click="vsDialog = true"
+          <el-button type="primary" :icon="Plus" @click="openVSDialog"
             >新建 VS</el-button
           >
           <el-button
@@ -664,7 +751,7 @@ onMounted(async () => {
           : '没有可以查看的 Istio 组'
       "
     >
-      <el-button v-if="canGroupAdmin" type="primary" @click="groupDialog = true"
+      <el-button v-if="canGroupAdmin" type="primary" @click="openGroupDialog"
         >创建 Istio 组</el-button
       >
     </el-empty>
@@ -672,9 +759,12 @@ onMounted(async () => {
     <template v-else-if="group">
       <div class="cluster-strip">
         <div v-for="c in clusters" :key="c.k8s_name" class="cluster-chip">
-          <el-tag size="small" :type="ENV_TYPE_TAG[c.env_type]">{{
-            ENV_TYPE_LABEL[c.env_type]
-          }}</el-tag>
+          <el-tag
+            size="small"
+            :type="ENV_TYPE_TAG[c.env_type]"
+            disable-transitions
+            >{{ ENV_TYPE_LABEL[c.env_type] }}</el-tag
+          >
           <b>{{ c.k8s_name }}</b>
           <span v-if="c.remark" class="sub">{{ c.remark }}</span>
           <span class="sub">
@@ -700,7 +790,7 @@ onMounted(async () => {
           type="info"
           :underline="false"
           class="ignored-link"
-          @click="ignoredDialog = true"
+          @click="openIgnored"
           >忽略 {{ summary.ignored }} 个</el-link
         >
         <span class="legend">
@@ -715,6 +805,7 @@ onMounted(async () => {
               size="small"
               :type="meta.type"
               effect="plain"
+              disable-transitions
               >{{ meta.label }}</el-tag
             >
           </el-tooltip>
@@ -748,7 +839,11 @@ onMounted(async () => {
                 >{{ row.name }}</el-link
               >
               <span v-else>{{ row.name }}</span>
-              <el-tag v-if="row.vs_id === null" size="small" type="info"
+              <el-tag
+                v-if="row.vs_id === null"
+                size="small"
+                type="info"
+                disable-transitions
                 >未纳管</el-tag
               >
               <el-tooltip v-if="row.conflicts.length" placement="top">
@@ -759,14 +854,24 @@ onMounted(async () => {
                     只能属于一个组:请在不该管它的组里忽略它,之后才能纳管和下发
                   </div>
                 </template>
-                <el-tag size="small" type="danger" effect="dark">冲突</el-tag>
+                <el-tag
+                  size="small"
+                  type="danger"
+                  effect="dark"
+                  disable-transitions
+                  >冲突</el-tag
+                >
               </el-tooltip>
               <el-tooltip
                 v-if="row.included"
                 content="被组规则排除、单独纳入本组的(不受包含 / 忽略规则影响);点「忽略」可以撤销"
                 placement="top"
               >
-                <el-tag size="small" type="info" effect="plain"
+                <el-tag
+                  size="small"
+                  type="info"
+                  effect="plain"
+                  disable-transitions
                   >单独纳入</el-tag
                 >
               </el-tooltip>
@@ -795,7 +900,11 @@ onMounted(async () => {
                     · {{ item }}
                   </div>
                 </template>
-                <el-tag size="small" type="warning" class="domain-tag"
+                <el-tag
+                  size="small"
+                  type="warning"
+                  class="domain-tag"
+                  disable-transitions
                   >域名冲突</el-tag
                 >
               </el-tooltip>
@@ -812,6 +921,7 @@ onMounted(async () => {
               size="small"
               type="warning"
               effect="plain"
+              disable-transitions
               >{{ COVERAGE_LABEL[row.coverage] }}</el-tag
             >
             <!-- 搜索时规则内容里命中的地方 -->
@@ -859,6 +969,7 @@ onMounted(async () => {
                     : 'warning'
                 "
                 class="mr-1"
+                disable-transitions
                 >{{ v.label
                 }}{{ row.standard_version === v.label ? "★" : "" }}</el-tag
               >
@@ -873,15 +984,20 @@ onMounted(async () => {
           <template #header>
             <div class="col-head">
               <span>{{ c.k8s_name }}</span>
-              <el-tag size="small" :type="ENV_TYPE_TAG[c.env_type]">{{
-                ENV_TYPE_LABEL[c.env_type]
-              }}</el-tag>
+              <el-tag
+                size="small"
+                :type="ENV_TYPE_TAG[c.env_type]"
+                disable-transitions
+                >{{ ENV_TYPE_LABEL[c.env_type] }}</el-tag
+              >
             </div>
           </template>
           <template #default="{ row }">
+            <!-- 每个格子一个下拉:不预渲染菜单(persistent 默认 true 时行多了很卡),点开时才渲染 -->
             <el-dropdown
               trigger="click"
               class="cell-dropdown"
+              :persistent="false"
               @command="cmd => onCellCommand(row, c.k8s_name, cmd)"
             >
               <div :class="['cell', `cell-${row.cells[c.k8s_name].status}`]">
@@ -916,6 +1032,7 @@ onMounted(async () => {
                     <el-tag
                       size="small"
                       :type="STATUS_META[row.cells[c.k8s_name].status].type"
+                      disable-transitions
                       >{{
                         STATUS_META[row.cells[c.k8s_name].status].label
                       }}</el-tag
@@ -939,6 +1056,7 @@ onMounted(async () => {
                         ? 'success'
                         : 'warning'
                     "
+                    disable-transitions
                     >版本 {{ row.cells[c.k8s_name].version }}</el-tag
                   >
                 </div>
@@ -1073,7 +1191,9 @@ onMounted(async () => {
       </el-table>
     </template>
 
+    <!-- 弹窗第一次打开时才挂载,见 opened -->
     <GroupDialog
+      v-if="opened.group"
       v-model="groupDialog"
       :groups="groupList.groups"
       :clusters="groupList.clusters ?? []"
@@ -1082,6 +1202,7 @@ onMounted(async () => {
     />
     <template v-if="group">
       <IgnoredDialog
+        v-if="opened.ignored"
         v-model="ignoredDialog"
         :group-id="group.id"
         :group-name="group.name"
@@ -1123,6 +1244,7 @@ onMounted(async () => {
         @import="onCompareImport"
       />
       <ImportDialog
+        v-if="opened.import"
         v-model="importState.visible"
         :group-id="group.id"
         :rows="importState.rows"
@@ -1131,6 +1253,7 @@ onMounted(async () => {
         @done="loadMatrix"
       />
       <BindDialog
+        v-if="opened.bind"
         v-model="bindState.visible"
         :group-id="group.id"
         :rows="bindState.rows"
@@ -1138,18 +1261,21 @@ onMounted(async () => {
         @done="loadMatrix"
       />
       <ApplyDialog
+        v-if="opened.apply"
         v-model="applyState.visible"
         :items="applyState.items"
         :clusters="clusters"
         @done="loadMatrix"
       />
       <HostsDialog
+        v-if="opened.hosts"
         v-model="hostsState.visible"
         :vs-id="hostsState.vsId"
         :k8s-name="hostsState.k8sName"
         @saved="loadMatrix"
       />
       <LiveDialog
+        v-if="opened.live"
         v-model="liveState.visible"
         :group-id="group.id"
         :k8s-name="liveState.k8sName"
@@ -1158,6 +1284,7 @@ onMounted(async () => {
         :name="liveState.name"
       />
       <VSDialog
+        v-if="opened.vs"
         v-model="vsDialog"
         :group-id="group.id"
         :clusters="clusters"

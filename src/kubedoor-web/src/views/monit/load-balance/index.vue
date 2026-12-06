@@ -170,10 +170,13 @@
                     v-if="scope.row.status"
                     :type="getStatusTagType(scope.row.status)"
                     size="small"
+                    disable-transitions
                   >
                     {{ getStatusText(scope.row.status) }}
                   </el-tag>
-                  <el-tag v-else type="info" size="small">待执行</el-tag>
+                  <el-tag v-else type="info" size="small" disable-transitions
+                    >待执行</el-tag
+                  >
                 </template>
               </el-table-column>
             </el-table>
@@ -234,6 +237,7 @@
                         :type="getIterationLogType(log.result)"
                         size="small"
                         class="mr-2"
+                        disable-transitions
                       >
                         迭代 {{ log.iteration }}
                       </el-tag>
@@ -461,9 +465,12 @@
           <div class="log-container">
             <div v-for="(log, index) in logs" :key="index" class="log-item">
               <span class="log-time">{{ formatTime(log.timestamp) }}</span>
-              <el-tag :type="getLogTagType(log.action)" size="small">{{
-                log.action
-              }}</el-tag>
+              <el-tag
+                :type="getLogTagType(log.action)"
+                size="small"
+                disable-transitions
+                >{{ log.action }}</el-tag
+              >
               <span class="log-message">{{ log.message }}</span>
             </div>
             <div v-if="logs.length === 0" class="empty-state-small">

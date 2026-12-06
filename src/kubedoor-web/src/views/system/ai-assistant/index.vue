@@ -33,19 +33,26 @@ type TabName = (typeof TABS)[number];
 
 const route = useRoute();
 const router = useRouter();
-const requested = TABS.find(item => item === route.query.tab) ?? "bots";
-const activeTab = ref<TabName>(requested);
+/** 本页的 path:离场动画期间 route 已经是新页面的,这时不再同步页签和地址栏 */
+const selfPath = route.path;
+/** 地址栏里的页签;没带或不认识的用第一个页签 */
+const tabOf = (value: unknown): TabName =>
+  TABS.find(item => item === value) ?? "bots";
+const activeTab = ref<TabName>(tabOf(route.query.tab));
 
 // 切 tab 时把 tab 写进地址栏，刷新 / 分享链接能回到同一个页签
 watch(activeTab, value => {
+  if (route.path !== selfPath) return;
   void router.replace({ query: { ...route.query, tab: value } });
 });
 
-// 浏览器前进 / 后退或外部链接改了 ?tab= 时同步页签
+// 路由按 path 复用本页(meta.usePathKey):浏览器前进 / 后退、外部链接、点菜单只改了 ?tab= 时页面不再重建,
+// 在这里切页签(其他页签里没保存的修改还在);没带 tab 的回到第一个页签,和直接打开这个地址一样
 watch(
   () => route.query.tab,
   value => {
-    if (TABS.includes(value as TabName)) activeTab.value = value as TabName;
+    if (route.path !== selfPath) return;
+    activeTab.value = tabOf(value);
   }
 );
 </script>

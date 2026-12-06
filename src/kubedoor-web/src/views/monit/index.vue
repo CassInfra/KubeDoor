@@ -207,7 +207,11 @@
               提交
             </el-button>
           </div>
-          <div ref="yamlEditorRef" class="yaml-editor" />
+          <div
+            ref="yamlEditorRef"
+            v-loading="yamlEditorLoading"
+            class="yaml-editor"
+          />
         </div>
       </div>
     </el-dialog>
@@ -269,6 +273,7 @@
           </div>
           <div
             ref="createYamlEditorRef"
+            v-loading="createYamlEditorLoading"
             class="yaml-editor create-yaml-editor"
           />
         </div>
@@ -388,6 +393,7 @@
                     size="small"
                     effect="plain"
                     class="pod-live-tag"
+                    disable-transitions
                   >
                     {{ liveTag(scope.row.live).text }}
                   </el-tag>
@@ -454,7 +460,10 @@
                     align="center"
                   >
                     <template #default="podScope">
-                      <el-tag :type="podStatusType(podScope.row)">
+                      <el-tag
+                        :type="podStatusType(podScope.row)"
+                        disable-transitions
+                      >
                         {{ podScope.row.status }}
                       </el-tag>
                     </template>
@@ -468,6 +477,7 @@
                     <template #default="podScope">
                       <el-tag
                         :type="podScope.row.ready ? 'success' : 'warning'"
+                        disable-transitions
                       >
                         {{ podScope.row.ready ? "是" : "否" }}
                       </el-tag>
@@ -586,7 +596,8 @@
                     fixed="right"
                   >
                     <template #default="podScope">
-                      <el-dropdown>
+                      <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
+                      <el-dropdown :persistent="false">
                         <el-button type="primary" size="small">
                           操作
                         </el-button>
@@ -821,7 +832,8 @@
           </el-table-column>
           <el-table-column label="操作" min-width="80" align="center">
             <template #default="scope">
-              <el-dropdown>
+              <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
+              <el-dropdown :persistent="false">
                 <el-button type="primary" size="small" plain>
                   操作
                   <el-icon class="el-icon--right"><arrow-down /></el-icon>
@@ -989,7 +1001,8 @@ import PodLogViewer from "@/views/monit/components/PodLogViewer.vue";
 import CodeInfoDialog from "@/views/monit/components/CodeInfoDialog.vue";
 import RuntimeConfigDialog from "@/views/monit/components/RuntimeConfigDialog.vue";
 import EnvDialog from "@/views/monit/components/EnvDialog.vue";
-import * as monaco from "monaco-editor";
+import type * as Monaco from "monaco-editor";
+import { useMonacoLoader } from "./utils/useMonacoLoader";
 import * as yaml from "js-yaml";
 import {
   getServiceContent,
@@ -1019,7 +1032,8 @@ const nsRefreshing = ref(false);
 // 表格数据
 const tableData = ref<any[]>([]);
 const tableRef = ref<TableInstance>();
-const pageSizeOptions = [50, 100, 200, 500, 1000];
+// 每页最多 200 行:行多了表格渲染会卡住页面
+const pageSizeOptions = [50, 100, 200];
 const pageSize = ref<number>(pageSizeOptions[0]);
 const currentPage = ref(1);
 const appliedKeyword = ref("");
@@ -1418,7 +1432,9 @@ const editDialogVisible = ref(false);
 const saveLoading = ref(false);
 const currentEditDeployment = ref<any>(null);
 const yamlEditorRef = ref<HTMLElement | null>(null);
-let yamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let yamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: yamlEditorLoading, load: loadYamlEditorMonaco } =
+  useMonacoLoader();
 
 const updateMethodDialogVisible = ref(false);
 const selectedUpdateMethod = ref<"apply" | "replace">("apply");
@@ -1468,7 +1484,8 @@ const handleEdit = async (row: any) => {
   editDialogVisible.value = true;
 
   await nextTick();
-  await initYamlEditor();
+  // 编辑器没建出来(等待 Monaco 期间弹窗关了、又点了一次)就不再取内容
+  if (!(await initYamlEditor())) return;
 
   try {
     const res = await getServiceContent(
@@ -1524,14 +1541,20 @@ const handleDeleteDeployment = async (row: any) => {
   }
 };
 
-const initYamlEditor = async () => {
-  if (!yamlEditorRef.value) return;
+const initYamlEditor = async (): Promise<boolean> => {
+  const el = yamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (!monaco || !editDialogVisible.value || yamlEditorRef.value !== el) {
+    return false;
+  }
 
   if (yamlEditor) {
     yamlEditor.dispose();
   }
 
-  yamlEditor = monaco.editor.create(yamlEditorRef.value, {
+  yamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -1547,6 +1570,7 @@ const initYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 const handleSave = async () => {
@@ -1878,7 +1902,9 @@ const currentPodInfo = ref({
 const createDialogVisible = ref(false);
 const createSaveLoading = ref(false);
 const createYamlEditorRef = ref<HTMLElement | null>(null);
-let createYamlEditor: monaco.editor.IStandaloneCodeEditor | null = null;
+let createYamlEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+const { loading: createYamlEditorLoading, load: loadCreateYamlEditorMonaco } =
+  useMonacoLoader();
 
 // 新建更新方式选择弹框相关
 const createUpdateMethodDialogVisible = ref(false);
@@ -1887,12 +1913,22 @@ const selectedCreateUpdateMethod = ref<"create" | "apply" | "replace">(
 );
 
 // 初始化新建的YAML编辑器
-const initCreateYamlEditor = async () => {
-  if (!createYamlEditorRef.value) return;
+const initCreateYamlEditor = async (): Promise<boolean> => {
+  const el = createYamlEditorRef.value;
+  if (!el) return false;
+  const monaco = await loadCreateYamlEditorMonaco();
+  // 等待下载期间弹窗已关闭,或容器已换成新的(关了又开):不再创建
+  if (
+    !monaco ||
+    !createDialogVisible.value ||
+    createYamlEditorRef.value !== el
+  ) {
+    return false;
+  }
   if (createYamlEditor) {
     createYamlEditor.dispose();
   }
-  createYamlEditor = monaco.editor.create(createYamlEditorRef.value, {
+  createYamlEditor = monaco.editor.create(el, {
     value: "",
     language: "yaml",
     theme: "vs-dark",
@@ -1908,6 +1944,7 @@ const initCreateYamlEditor = async () => {
     readOnly: false,
     cursorStyle: "line"
   });
+  return true;
 };
 
 // 打开新建对话框
@@ -1918,7 +1955,7 @@ const openCreateDialog = async () => {
   }
   createDialogVisible.value = true;
   await nextTick();
-  await initCreateYamlEditor();
+  if (!(await initCreateYamlEditor())) return;
   if (createYamlEditor) {
     createYamlEditor.setValue("");
   }

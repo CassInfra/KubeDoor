@@ -630,9 +630,12 @@ async function save() {
                     class="domain-row"
                   >
                     <span class="domain-cluster" :title="c.k8s_name">
-                      <el-tag size="small" :type="ENV_TYPE_TAG[c.env_type]">{{
-                        ENV_TYPE_LABEL[c.env_type]
-                      }}</el-tag>
+                      <el-tag
+                        size="small"
+                        :type="ENV_TYPE_TAG[c.env_type]"
+                        disable-transitions
+                        >{{ ENV_TYPE_LABEL[c.env_type] }}</el-tag
+                      >
                       {{ c.k8s_name }}
                     </span>
                     <el-select
