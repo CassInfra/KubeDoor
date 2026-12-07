@@ -51,6 +51,7 @@ from k8s_event import rules_api as event_rules_api
 from k8s_event.event_query_api import query_k8s_events_handler, get_k8s_events_menu_options
 from promql import deployment_node
 from load_balance import get_service as get_lb_service
+from load_balance.runs import registry as lb_runs  # 节点均衡执行的按集群互斥(同一集群同一时间只允许一个迁移)
 
 logger.remove()
 
@@ -734,9 +735,15 @@ async def lb_update_config_handler(request):
 
 
 async def lb_get_status_handler(request):
-    """获取负载均衡状态"""
+    """获取负载均衡状态。带 env 时 data 里多一个 run:这个集群正在进行的迁移
+    {user, started_at, batch_running}(只有一批在执行、没有会话时 user / started_at 为 null),没有为 null"""
     lb_service = get_lb_service()
-    return web.json_response({"success": True, "data": lb_service.get_status()})
+    data = lb_service.get_status()
+    env = request.query.get("env")
+    if env:
+        # 这个接口只要求全局只读:对这个集群没有读权限的,不告诉他谁在迁移
+        data["run"] = lb_runs.current(env) if principal_of(request).can_read(env) else None
+    return web.json_response({"success": True, "data": data})
 
 
 async def lb_get_plan_handler(request):
@@ -812,7 +819,10 @@ async def lb_analyze_handler(request):
 
 
 async def lb_execute_handler(request):
-    """执行迁移计划，转发到Agent"""
+    """执行一批迁移，转发到Agent。
+
+    同一集群同一时间只允许一个迁移在执行(load_balance/runs.py):body 可带 run_id(前端一次「执行」的标识,各批相同,
+    不带是旧用法,不建立会话);这个集群上别的迁移还在执行、或者有一批正在执行时回 409 {"success": false, "error": 原因}"""
     env = request.query.get("env")
     if not env:
         return web.json_response({"error": "缺少 env 参数"}, status=400)
@@ -822,9 +832,21 @@ async def lb_execute_handler(request):
     try:
         body = await request.json()
         migrations = body.get("migrations", [])
-        if not migrations:
-            return web.json_response({"error": "迁移列表为空"}, status=400)
+    except Exception as e:
+        logger.error(f"❌ 执行迁移失败: {e}")
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+    if not migrations:
+        return web.json_response({"error": "迁移列表为空"}, status=400)
 
+    run_id = body.get("run_id")
+    username = principal_of(request).username
+    # 检查和占用在 begin_batch 里一次完成(同步,中间没有 await):两个请求同时到达也只有一个能占用
+    busy = lb_runs.begin_batch(env, run_id, username)
+    if busy:
+        logger.warning(f"节点均衡:{username} 在集群 {env} 执行迁移被拒绝: {busy.message}")
+        return web.json_response({"success": False, "error": busy.message}, status=409)
+
+    try:
         lb_service = get_lb_service()
         lb_service.log_execute_start(len(migrations))
 
@@ -832,7 +854,7 @@ async def lb_execute_handler(request):
         exclude_nodes = lb_service.config.get("exclude_nodes", [])
 
         # 转发请求到Agent
-        request_id = str(time.time())
+        request_id = uuid.uuid4().hex  # 时间戳在并发时会撞,用 uuid
         message = {
             "type": "request",
             "request_id": request_id,
@@ -841,21 +863,17 @@ async def lb_execute_handler(request):
             "query": {},
             "body": {"migrations": migrations, "exclude_nodes": exclude_nodes},
         }
-        await clients[env]["ws"].send_json(message)
-
-        # 等待响应
-        if "response_queue" not in clients[env]:
-            clients[env]["response_queue"] = {}
-        if "response_events" not in clients[env]:
-            clients[env]["response_events"] = {}
-
+        response_queue = clients[env].setdefault("response_queue", {})
+        response_events = clients[env].setdefault("response_events", {})
+        # 先注册等待再发送:agent 的快速响应不能早于等待器创建;agent 断开时 fail_pending_requests 也要能找到它
         response_event = asyncio.Event()
-        clients[env]["response_events"][request_id] = response_event
+        response_events[request_id] = response_event
 
         try:
+            await clients[env]["ws"].send_json(message)
             await asyncio.wait_for(response_event.wait(), timeout=300)  # 执行可能需要更长时间
-            if request_id in clients[env]["response_queue"]:
-                response = clients[env]["response_queue"].pop(request_id)
+            if request_id in response_queue:
+                response = response_queue.pop(request_id)
                 if response.get("success"):
                     result = response.get("data", {})
                     lb_service.log_execute_done(result)
@@ -866,11 +884,16 @@ async def lb_execute_handler(request):
         except asyncio.TimeoutError:
             return web.json_response({"error": "Agent响应超时"}, status=504)
         finally:
-            clients[env]["response_events"].pop(request_id, None)
+            response_events.pop(request_id, None)
+            response_queue.pop(request_id, None)
 
     except Exception as e:
         logger.error(f"❌ 执行迁移失败: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
+    finally:
+        # 成功、失败、超时、agent 断开都要清除「批次进行中」,否则这个集群再也不能执行;
+        # 会话保留(刷新最后活动时间),前端接着等 Pod Ready、执行下一批
+        lb_runs.end_batch(env, run_id)
 
     return web.json_response({"error": "未知错误"}, status=500)
 
@@ -1035,6 +1058,8 @@ async def lb_check_pods_handler(request):
     try:
         body = await request.json()
         pods = body.get("pods", [])
+        # 带了这次执行的 run_id:批次之间等 Pod Ready 也算这次执行还在进行,刷新它的最后活动时间
+        lb_runs.touch(env, body.get("run_id"), principal_of(request).username)
 
         # 转发请求到Agent
         request_id = str(time.time())
@@ -1072,6 +1097,22 @@ async def lb_check_pods_handler(request):
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
     return web.json_response({"error": "未知错误"}, status=500)
+
+
+async def lb_end_handler(request):
+    """结束一次执行(前端执行完成 / 停止 / 离开页面时调用,body {"run_id": "..."}):释放这个集群的执行会话,
+    别人马上可以开始。run_id 对不上(已过期、已被别人接替、不是自己的)也返回成功;agent 不在线也能调。
+    一批还在 agent 上执行时只释放会话,那一批结束前别人仍然不能开始。"""
+    env = request.query.get("env")
+    if not env:
+        return web.json_response({"error": "缺少 env 参数"}, status=400)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    lb_runs.end_run(env, run_id, principal_of(request).username)
+    return web.json_response({"success": True})
 
 
 app = web.Application(client_max_size=2 * 1024 * 1024)
@@ -1148,6 +1189,7 @@ app.router.add_get("/api/load-balance/isolated", lb_isolated_handler)
 app.router.add_post("/api/load-balance/cleanup", lb_cleanup_handler)
 app.router.add_get("/api/load-balance/nodes-cpu", lb_nodes_cpu_handler)
 app.router.add_post("/api/load-balance/check-pods", lb_check_pods_handler)
+app.router.add_post("/api/load-balance/end", lb_end_handler)  # 结束一次执行,释放这个集群的执行会话
 
 
 # ==================== 其它接口转发到各个agent ====================

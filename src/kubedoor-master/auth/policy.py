@@ -411,7 +411,8 @@ RULES = (
     _rule('GET', '/api/load-balance/(config|status|plan|logs)', 'global_read'),
     _rule('PUT', '/api/load-balance/config', 'custom', check=load_balance_config_check, write=True),
     _rule('POST', '/api/load-balance/check-pods', 'env_read', env='query.env'),
-    _rule('POST', '/api/load-balance/(analyze|execute|cleanup)', 'op', env='query.env', op='balance.run'),
+    # end:结束一次执行、释放这个集群的执行会话(前端执行完成 / 停止 / 离开页面时调用),和 execute 同一权限
+    _rule('POST', '/api/load-balance/(analyze|execute|cleanup|end)', 'op', env='query.env', op='balance.run'),
     # ---- 转发给 agent 的只读接口 ----
     _rule('GET', f'/api/({_AGENT_READ_PATHS})', 'env_read', env='query.env'),
     _rule('GET', '/api/agent/res/content', 'custom', check=res_content_check),

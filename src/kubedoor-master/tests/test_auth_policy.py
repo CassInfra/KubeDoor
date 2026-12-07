@@ -385,7 +385,7 @@ def test_pepper_protects_hashes_and_upgrades_old_ones(monkeypatch):
     ('GET', '/api/pod/auto_jfr', 'pod.jvm'), ('GET', '/api/pod/auto_jvm_mem', 'pod.jvm'),
     ('POST', '/api/nodes/cordon', 'node.cordon'), ('POST', '/api/nodes/uncordon', 'node.cordon'),
     ('POST', '/api/load-balance/analyze', 'balance.run'), ('POST', '/api/load-balance/execute', 'balance.run'),
-    ('POST', '/api/load-balance/cleanup', 'balance.run'),
+    ('POST', '/api/load-balance/cleanup', 'balance.run'), ('POST', '/api/load-balance/end', 'balance.run'),
     ('GET', '/api/init_peak_data', 'control.edit'),
     ('POST', '/api/agent/coredns/save', 'network.coredns'), ('GET', '/api/agent/net/tcp', 'network.tcp'),
 ])

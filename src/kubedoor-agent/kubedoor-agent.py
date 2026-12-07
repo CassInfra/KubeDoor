@@ -39,7 +39,9 @@ from func_manager import tls_certs
 from k8s_client_manager import OffloadApiClient, load_incluster_config
 from scaler.scale_service import ScaleService
 from scaler.cci_scaler import get_schedule_profile_info
-from load_balance import analyze_and_plan, execute_plan, get_isolated_pods, cleanup_pods
+from load_balance import (
+    MigrationBatchBusy, analyze_and_plan, execute_plan, get_isolated_pods, cleanup_pods, restore_cordoned_nodes,
+)
 
 
 # 配置日志
@@ -428,6 +430,10 @@ async def handle_load_balance_execute(request):
             return web.json_response({"success": False, "error": "迁移列表为空"}, status=400)
         result = await execute_plan(core_v1, v1, custom_api, migrations, exclude_nodes)
         return web.json_response({"success": True, "data": result})
+    except MigrationBatchBusy as e:
+        # 已有一批在执行:直接拒绝,不排队,没有碰任何节点
+        logger.warning(f"⛔ 拒绝执行迁移计划: {e}")
+        return web.json_response({"success": False, "error": str(e)}, status=409)
     except Exception as e:
         logger.error(f"❌ 负载均衡执行失败: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
@@ -804,6 +810,8 @@ async def main():
     workload_streamer.start()
     # 清理上次残留的节点终端临时 pod(agent 崩溃重启时可能有孤儿)
     asyncio.create_task(pod_exec_manager.cleanup_orphans())
+    # 上次节点均衡执行到一半 agent 退出(升级、OOM、被杀)时留下的不可调度节点,按注解恢复;失败只记日志
+    _spawn(restore_cordoned_nodes(core_v1))
     # 初始化全局 HTTP session
     timeout = aiohttp.ClientTimeout(total=120)
     http_session = ClientSession(timeout=timeout)

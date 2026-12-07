@@ -98,8 +98,17 @@ Content-Type: application/json
 获取负载均衡服务当前状态。
 
 ```bash
-GET /api/load-balance/status
+GET /api/load-balance/status[?env=<集群名称>]
 ```
+
+带 `env` 时 `data` 里多一个 `run`:这个集群正在进行的迁移,没有为 `null`(对这个集群没有读权限时也是 `null`):
+
+```json
+"run": {"user": "admin", "started_at": "2026-12-07T14:03:25", "batch_running": false}
+```
+
+- `user` / `started_at`:谁、几点开始的这次执行(master 本地时间,不带时区);只有一批在执行、没有执行会话时(例如停止后最后一批还没结束)为 `null`
+- `batch_running`:是否有一批正在 agent 上执行
 
 **响应示例：**
 ```json
@@ -238,6 +247,7 @@ Content-Type: application/json
 **参数：**
 - `env`: K8S集群名称（必填）
 - `migrations`: 要执行的迁移列表（可以是分析结果的子集）
+- `run_id`: 一次执行的标识(可选,字符串)。网页上点一次「执行」= 一次执行,分多批调用这个接口,各批带同一个 `run_id`,批次之间等 Pod Ready 的 `check-pods` 也带上;不带是旧用法,只受下面「批次进行中」的约束,不建立执行会话
 
 **响应示例：**
 ```json
@@ -276,6 +286,17 @@ Content-Type: application/json
   }
 }
 ```
+
+**同一集群同一时间只允许一个迁移在执行**(master `load_balance/runs.py`;两批在 agent 上重叠会让节点恢复不了可调度状态):
+- 有一批正在 agent 上执行时,任何人(包括同一次执行)都不能再开始一批
+- 一次执行进行中(最后一次活动 —— 开始一批、一批结束、`check-pods` —— 在 120 秒内),别的 `run_id` 或别的账号不能开始执行;执行结束时调「10. 结束一次执行」立即释放,页面关闭等情况 120 秒没有活动也自动结束
+- 被拒绝时返回 `409`,请求不会转给 agent:
+
+```json
+{"success": false, "error": "admin 于 14:03 开始的迁移还在执行,请等它结束后再执行"}
+```
+
+agent 自己也有一层进程内的锁(另一批正在执行时同样回 409),并在设为不可调度的节点上打注解 `kubedoor.io/load-balance-cordon`:agent 在一批中途重启时,启动后会把带这个注解的节点恢复为可调度。
 
 ---
 
@@ -391,6 +412,21 @@ GET /api/load-balance/logs?limit=50
 
 ---
 
+### 10. 结束一次执行
+
+一次执行结束(完成、停止、离开页面)时调用,释放这个集群的执行会话,别人马上可以开始。
+
+```bash
+POST /api/load-balance/end?env=<集群名称>
+Content-Type: application/json
+
+{"run_id": "9c37d7023c32002c9db06091"}
+```
+
+总是返回 `{"success": true}`(`run_id` 对不上、已经过期也一样);只有缺少 `env` 时返回 `400`。agent 不在线也能调。一批还在 agent 上执行时只释放会话,那一批结束前别人仍然不能开始。
+
+---
+
 ## 使用示例
 
 ### 完整操作流程（使用curl）
@@ -464,6 +500,7 @@ curl -s http://kubedoor-master/api/load-balance/status | jq
 常见错误：
 - `400`: 参数错误（如缺少必填参数）
 - `404`: 目标客户端不在线
+- `409`: 这个集群上别的迁移还在执行(执行迁移计划时)
 - `500`: 服务器内部错误
 - `504`: Agent响应超时
 
@@ -476,3 +513,5 @@ curl -s http://kubedoor-master/api/load-balance/status | jq
 3. **隔离Pod清理**：被隔离的Pod不会自动删除，需要手动清理
 4. **反亲和处理**：算法会自动考虑Pod反亲和策略，确保新Pod能够调度成功
 5. **黑名单**：可以将关键服务加入黑名单，避免被迁移
+6. **同一集群同一时间只允许一个迁移在执行**：别人(或别的标签页)正在执行时会被拒绝(409),页面状态标签会显示是谁、几点开始的
+7. **网页上执行中离开页面**：切换菜单前会先确认,确认后在当前这一批完成后停止,剩下的不再执行;刷新、关闭标签页同样只会执行完当前这一批

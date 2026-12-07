@@ -20,6 +20,7 @@ from loguru import logger
 
 import utils
 from auth import env_condition, principal_of
+from func_manager import online_index
 from jvm_config import normalize_rolling_update_value
 from db import pg_fetch, pg_fetchval, pg_execute, pg_execute_transaction
 
@@ -605,11 +606,39 @@ async def alert_envs(request):
     return _table_response(rows, ['env'])
 
 
+# alert_names 的递归写法要用的索引(master 启动后由 func_manager/online_index.py 在后台在线创建)
+ALERT_NAME_INDEX = 'idx_pod_alert_name_env'
+
+
 async def alert_names(request):
+    """告警里出现过的告警名(含空字符串),只看当前用户能看到的集群的告警。告警明细页每次打开都调。
+
+    SELECT DISTINCT alert_name 要全表扫(40 万行 60~70ms、200 万行 200~240ms)。有 (alert_name, env) 索引时
+    和 alert_envs 一样用递归 CTE 沿索引逐个跳到下一个告警名(每个告警名只读一条索引项),可见集群的条件放在
+    最外层的 EXISTS 里(按告警名 + 集群查索引;放进递归里,看不到的集群有多少行就要逐行跳过多少行),
+    结果和 SELECT DISTINCT 一样(本地 PG18 实测都 <1ms)。
+    这个索引是 master 启动后在后台建的:建好之前(或建失败时)递归的每一步都是一次全表扫描,告警名有几十个就是
+    几十次,比原来慢得多。所以只在索引确认可用时(online_index.index_ready,带缓存,不是每次都查库)才用递归写法,
+    否则退回原来的 SELECT DISTINCT。
+    """
     params = []
-    where = _visible_where(request, 'env', params)
-    rows = await pg_fetch(
-        f"SELECT DISTINCT alert_name FROM k8s_pod_alert_days{_where_sql(where)} ORDER BY alert_name", *params)
+    if await online_index.index_ready(ALERT_NAME_INDEX):
+        condition = env_condition(principal_of(request), 'b.env', params)
+        visible = (" AND EXISTS (SELECT 1 FROM k8s_pod_alert_days b"
+                   f" WHERE b.alert_name = names.alert_name AND {condition})") if condition else ""
+        sql = (
+            "WITH RECURSIVE names AS ("
+            " (SELECT alert_name FROM k8s_pod_alert_days ORDER BY alert_name LIMIT 1)"
+            " UNION ALL"
+            " SELECT (SELECT a.alert_name FROM k8s_pod_alert_days a"
+            " WHERE a.alert_name > names.alert_name ORDER BY a.alert_name LIMIT 1)"
+            " FROM names WHERE names.alert_name IS NOT NULL"
+            f") SELECT alert_name FROM names WHERE alert_name IS NOT NULL{visible} ORDER BY alert_name"
+        )
+    else:
+        where = _visible_where(request, 'env', params)
+        sql = f"SELECT DISTINCT alert_name FROM k8s_pod_alert_days{_where_sql(where)} ORDER BY alert_name"
+    rows = await pg_fetch(sql, *params)
     return _table_response(rows, ['alert_name'])
 
 

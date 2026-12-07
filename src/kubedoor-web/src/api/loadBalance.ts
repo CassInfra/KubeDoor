@@ -112,6 +112,16 @@ export interface LoadBalanceLog {
   details?: any;
 }
 
+// 这个集群上正在进行的一次迁移执行(同一集群同一时间只允许一次,master 按集群记录)
+export interface LoadBalanceRun {
+  /** 谁开始的;只有一批在执行、没有执行会话时(例如停止后最后一批还没结束)为 null */
+  user: string | null;
+  /** 开始时间(master 本地时间,不带时区);同上为 null */
+  started_at: string | null;
+  /** 有一批正在 agent 上执行 */
+  batch_running: boolean;
+}
+
 // 状态类型
 export interface LoadBalanceStatus {
   status: "idle" | "analyzing" | "executing";
@@ -119,6 +129,8 @@ export interface LoadBalanceStatus {
   last_check_time: string | null;
   has_pending_plan: boolean;
   pending_migrations_count: number;
+  /** 带 env 查询时才有:这个集群正在进行的迁移,没有为 null */
+  run?: LoadBalanceRun | null;
 }
 
 // 获取负载均衡配置
@@ -133,9 +145,13 @@ export const updateLoadBalanceConfig = (config: Partial<LoadBalanceConfig>) => {
   });
 };
 
-// 获取负载均衡状态
-export const getLoadBalanceStatus = () => {
-  return http.request<ResultTable>("get", "/api/load-balance/status");
+// 获取负载均衡状态;带 env 时一并返回这个集群正在进行的迁移(data.run)
+export const getLoadBalanceStatus = (env?: string) => {
+  return http.request<ResultTable>(
+    "get",
+    "/api/load-balance/status",
+    env ? { params: { env } } : undefined
+  );
 };
 
 // 获取待确认的迁移计划
@@ -160,16 +176,38 @@ export const analyzeLoadBalance = (env: string) => {
   );
 };
 
-// 执行迁移计划
+// 执行一批迁移。runId 标识这一次执行(页面上点一次「执行」= 一次执行,分多批):
+// 同一集群同一时间只允许一次执行,别的执行还在进行时 master 回 409,原因在 error 里。
+// silent:不走 http 封装的统一错误提示,由页面显示原因
 export const executeLoadBalance = (
   env: string,
-  migrations: MigrationItem[]
+  migrations: MigrationItem[],
+  runId: string
 ) => {
   return http.request<ResultTable>(
     "post",
     "/api/load-balance/execute",
-    { params: { env }, data: { migrations } },
-    { timeout: 300000 }
+    { params: { env }, data: { migrations, run_id: runId } },
+    { timeout: 300000, silent: true }
+  );
+};
+
+// 这次执行结束(完成、停止、离开页面):让别人可以开始执行。
+// 失败不提示:master 2 分钟没有收到这次执行的请求也会自动结束它
+export const endLoadBalanceRun = (env: string, runId: string) => {
+  return http.request<ResultTable>(
+    "post",
+    "/api/load-balance/end",
+    { params: { env }, data: { run_id: runId } },
+    { silent: true }
+  );
+};
+
+// 刷新、关闭标签页时结束这次执行:sendBeacon 在页面卸载后也会发出(同源请求,带登录 Cookie)
+export const endLoadBalanceRunOnUnload = (env: string, runId: string) => {
+  navigator.sendBeacon(
+    `/api/load-balance/end?env=${encodeURIComponent(env)}`,
+    new Blob([JSON.stringify({ run_id: runId })], { type: "application/json" })
   );
 };
 
@@ -235,15 +273,16 @@ export interface PodStatusResult {
   error?: string;
 }
 
-// 检查Pod Ready状态
+// 检查Pod Ready状态;runId 是这次执行的标识,master 据此知道这次执行还在进行(等 Pod Ready 也算)
 export const checkPodsStatus = (
   env: string,
-  pods: { namespace: string; pod_name: string }[]
+  pods: { namespace: string; pod_name: string }[],
+  runId?: string
 ) => {
   return http.request<ResultTable>(
     "post",
     "/api/load-balance/check-pods",
-    { params: { env }, data: { pods } },
+    { params: { env }, data: { pods, run_id: runId } },
     { timeout: 30000 }
   );
 };

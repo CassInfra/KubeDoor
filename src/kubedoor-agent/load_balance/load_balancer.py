@@ -4,11 +4,106 @@
 """
 
 import asyncio
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Optional
 from loguru import logger
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client.rest import ApiException
+
+from k8s_client_manager import list_all_raw
+
+# 一批迁移把节点设成不可调度时打这个注解(值是设置时的 UTC 时间),这批结束恢复时删掉。
+# agent 中途退出(升级、OOM、被杀)时 finally 不执行,节点会一直不可调度:下次启动时 restore_cordoned_nodes
+# 按注解找到它们恢复;下一批执行时带注解的节点也按"原本可调度"处理,结束时一起恢复
+CORDON_ANNOTATION = "kubedoor.io/load-balance-cordon"
+BATCH_BUSY_MESSAGE = "另一批迁移正在执行,请稍后再试"
+# 设成不可调度 / 放开目标节点后,等调度器感知的秒数
+CORDON_SETTLE_SECONDS = 1
+UNCORDON_SETTLE_SECONDS = 0.5
+# 恢复节点失败(apiserver 抖动、超时)时一共试几次、每次间隔几秒
+RESTORE_ATTEMPTS = 3
+RESTORE_RETRY_SECONDS = 1
+
+
+class MigrationBatchBusy(Exception):
+    """已有一批迁移在执行(或正在做启动恢复):新的一批直接拒绝,不排队、没有碰任何节点。HTTP 接口回 409"""
+
+    def __init__(self, message: str = BATCH_BUSY_MESSAGE):
+        super().__init__(message)
+
+
+# 同一个 agent 进程里同时只能有一批迁移(或启动恢复)在改节点的调度状态。两批交叠时,后一批读到的
+# "原本可调度"是前一批改过之后的状态,结束时不恢复,节点一直不可调度;新 Pod 也可能落到另一批放开的节点上。
+# 事件循环是单线程的,检查和置位之间没有 await,一个标志就够(不排队,不需要 asyncio.Lock)
+_batch_running = False
+
+
+@contextmanager
+def _exclusive_batch():
+    """占住"正在执行一批",退出时释放;已被占用时抛 MigrationBatchBusy"""
+    global _batch_running
+    if _batch_running:
+        raise MigrationBatchBusy()
+    _batch_running = True
+    try:
+        yield
+    finally:
+        _batch_running = False
+
+
+def _utc_now() -> str:
+    """注解值:当前 UTC 时间,RFC3339 格式(如 2026-12-07T03:04:05Z)"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _node_cordon_state(node: dict) -> tuple[str, bool, bool]:
+    """原始 JSON 的 Node → (节点名, 是否不可调度, 是否带 CORDON_ANNOTATION)。在 list 的解析线程里执行"""
+    meta = node.get("metadata") or {}
+    spec = node.get("spec") or {}
+    return meta.get("name") or "", bool(spec.get("unschedulable")), CORDON_ANNOTATION in (meta.get("annotations") or {})
+
+
+def _cordon_body(marked_at: Optional[str] = None) -> dict:
+    """设成不可调度;marked_at 有值时同一个 patch 里打上标记"""
+    body = {"spec": {"unschedulable": True}}
+    if marked_at:
+        body["metadata"] = {"annotations": {CORDON_ANNOTATION: marked_at}}
+    return body
+
+
+def _restore_body() -> dict:
+    """设回可调度并删掉标记。dict body 发出去是 strategic merge patch(kubernetes_asyncio 按 body 类型选的
+    Content-Type),注解值 None 序列化成 null,也就是删除这个注解"""
+    return {"metadata": {"annotations": {CORDON_ANNOTATION: None}}, "spec": {"unschedulable": False}}
+
+
+async def _restore_nodes(core_api, nodes: list[str]) -> list[str]:
+    """把节点设回可调度并删掉标记,返回最后仍没恢复成功的节点
+
+    失败(apiserver 抖动、超时)的隔 RESTORE_RETRY_SECONDS 秒再试,一共 RESTORE_ATTEMPTS 次;节点已经不在了(404)不算失败
+    """
+    pending = list(nodes)
+    for attempt in range(RESTORE_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(RESTORE_RETRY_SECONDS)
+        failed = []
+        for node in pending:
+            try:
+                await core_api.patch_node(node, _restore_body())
+            except ApiException as e:
+                if e.status == 404:
+                    logger.info(f"  ⏭️ 节点 {node} 已不存在，不用恢复")
+                    continue
+                logger.warning(f"  ⚠️ Uncordon {node} 失败(第 {attempt + 1} 次): {e}")
+                failed.append(node)
+            except Exception as e:
+                logger.warning(f"  ⚠️ Uncordon {node} 失败(第 {attempt + 1} 次): {type(e).__name__}: {e}")
+                failed.append(node)
+        pending = failed
+        if not pending:
+            break
+    return pending
 
 
 class LoadBalancer:
@@ -658,36 +753,6 @@ class LoadBalancer:
 
         return result
 
-    async def execute_migration(self, migration: dict, all_nodes: list[str]) -> dict:
-        """
-        🚀 执行单个Pod的迁移（独立模式，自己管理cordon/uncordon）
-        """
-        target_node = migration["target_node"]
-        cordoned_nodes = []
-
-        try:
-            # cordon其他节点
-            for node in all_nodes:
-                if node != target_node:
-                    try:
-                        body = {"spec": {"unschedulable": True}}
-                        await self.core_api.patch_node(node, body)
-                        cordoned_nodes.append(node)
-                    except ApiException as e:
-                        logger.warning(f"  ⚠️ Cordon {node} 失败: {e}")
-
-            # 执行迁移核心逻辑
-            return await self._do_migration(migration)
-
-        finally:
-            # uncordon所有节点
-            for node in cordoned_nodes:
-                try:
-                    body = {"spec": {"unschedulable": False}}
-                    await self.core_api.patch_node(node, body)
-                except ApiException as e:
-                    logger.warning(f"  ⚠️ Uncordon {node} 失败: {e}")
-
     async def _do_migration(self, migration: dict) -> dict:
         """
         🚀 执行迁移核心逻辑（隔离Pod并等待调度成功）
@@ -860,90 +925,104 @@ class LoadBalancer:
         logger.warning(f"  ⚠️ 等待Pod {pod_name} Ready超时")
         return False
 
-    async def execute_migrations_batch(self, migrations: list[dict], all_nodes: list[str],
+    async def execute_migrations_batch(self, migrations: list[dict], all_nodes: Optional[list[str]] = None,
                                        exclude_nodes: list[str] = None) -> dict:
         """
         🚀 批量执行迁移
-        流程：cordon所有节点 → 逐个迁移 → 恢复节点
+        流程：记录节点原始调度状态 → cordon所有节点 → 逐个迁移 → 恢复节点
+        all_nodes: 要cordon的节点，默认集群里的全部节点
         exclude_nodes: 排除节点列表，这些节点始终保持cordon状态
         注意：不等待Pod Ready，由前端轮询检查
+
+        同一个 agent 里同时只能执行一批:已有一批在执行时抛 MigrationBatchBusy,不排队、不碰任何节点。
+        原本可调度、这批结束时要恢复的节点,设成不可调度时在同一个 patch 里打 CORDON_ANNOTATION,
+        恢复时删掉;agent 中途退出时由 restore_cordoned_nodes 在下次启动时恢复
         """
-        logger.info(f"🚀 开始批量迁移，共 {len(migrations)} 个Pod...")
-        exclude_nodes = exclude_nodes or []
+        with _exclusive_batch():
+            return await self._run_migrations_batch(migrations, all_nodes, exclude_nodes or [])
 
-        # 0. 先获取所有节点的原始调度状态
-        logger.info(f"  📋 获取节点原始调度状态...")
-        originally_schedulable = set()  # 原本可调度的节点
+    async def _patch_node(self, node: str, body: dict, action: str) -> bool:
+        """patch 一个节点的调度状态;失败只记日志、不中断这批(超时、连接错误这类非 ApiException 也一样)"""
         try:
-            nodes = await self.core_api.list_node()
-            for node in nodes.items:
-                if not node.spec.unschedulable:
-                    originally_schedulable.add(node.metadata.name)
-            logger.info(f"  📋 原本可调度的节点: {len(originally_schedulable)} 个")
-        except ApiException as e:
-            logger.warning(f"  ⚠️ 获取节点状态失败: {e}")
+            await self.core_api.patch_node(node, body)
+            return True
+        except Exception as e:
+            logger.warning(f"  ⚠️ {action} {node} 失败: {e}")
+            return False
 
-        # 1. 先cordon所有节点
-        logger.info(f"  🔒 Cordon所有节点...")
-        cordoned_nodes = []
-        for node in all_nodes:
-            try:
-                body = {"spec": {"unschedulable": True}}
-                await self.core_api.patch_node(node, body)
-                cordoned_nodes.append(node)
-            except ApiException as e:
-                logger.warning(f"  ⚠️ Cordon {node} 失败: {e}")
+    async def _run_migrations_batch(self, migrations: list[dict], all_nodes: Optional[list[str]],
+                                    exclude_nodes: list[str]) -> dict:
+        """execute_migrations_batch 的实际流程(调用方已占住 _exclusive_batch)"""
+        logger.info(f"🚀 开始批量迁移，共 {len(migrations)} 个Pod...")
 
-        # 等待cordon生效（调度器需要时间感知）
-        await asyncio.sleep(1)
+        # 0. 先获取所有节点的原始调度状态。读不到就不执行:不知道哪些节点原本可调度,结束时就没法恢复
+        #    (以前读失败只记警告,照样把全部节点设成不可调度,结束时一个都不恢复)
+        logger.info(f"  📋 获取节点原始调度状态...")
+        states = await list_all_raw(self.core_api.list_node, transform=_node_cordon_state)
+        # 原本可调度:现在可调度,或者带标记(之前某一批设成不可调度后没来得及恢复的)
+        originally_schedulable = {name for name, unschedulable, marked in states if not unschedulable or marked}
+        leftover = sorted(name for name, unschedulable, marked in states if unschedulable and marked)
+        if leftover:
+            logger.warning(f"  ⚠️ 节点 {', '.join(leftover)} 是之前的节点均衡设成不可调度后没恢复的，"
+                           f"按原本可调度处理，这批结束时一起恢复")
+        logger.info(f"  📋 原本可调度的节点: {len(originally_schedulable)} 个")
+        if all_nodes is None:
+            all_nodes = [name for name, _, _ in states]
+        # 这批结束时要恢复的节点:原本可调度、不在排除列表里。只给它们打标记
+        restore_nodes = [node for node in all_nodes if node in originally_schedulable and node not in exclude_nodes]
 
         results = []
         try:
+            # 1. 先cordon所有节点。原本不可调度的(人工cordon的,或不认识的节点)不动,结束时也不恢复
+            logger.info(f"  🔒 Cordon所有节点...")
+            untouched = [node for node in all_nodes if node not in originally_schedulable]
+            if untouched:
+                logger.info(f"  ⏭️ 原本不可调度的节点保持不动: {', '.join(untouched)}")
+            marked_at = _utc_now()
+            for node in all_nodes:
+                if node not in originally_schedulable:
+                    continue
+                # 排除节点设成不可调度、结束时不恢复(原有行为),不打标记
+                await self._patch_node(node, _cordon_body(None if node in exclude_nodes else marked_at), "Cordon")
+
+            # 等待cordon生效（调度器需要时间感知）
+            await asyncio.sleep(CORDON_SETTLE_SECONDS)
+
             # 2. 逐个执行迁移（隔离+等待调度）
             for i, migration in enumerate(migrations):
                 target_node = migration["target_node"]
                 logger.info(f"📦 [{i+1}/{len(migrations)}] 处理 {migration['namespace']}/{migration['pod_name']}")
 
-                # uncordon目标节点（排除节点不uncordon）
-                if target_node not in exclude_nodes:
+                # uncordon目标节点（排除节点不uncordon）;只改 spec,标记留着,这批结束时统一恢复并删除
+                opened = target_node not in exclude_nodes
+                if opened:
                     logger.info(f"  🔓 Uncordon目标节点 {target_node}...")
-                    try:
-                        body = {"spec": {"unschedulable": False}}
-                        await self.core_api.patch_node(target_node, body)
+                    if await self._patch_node(target_node, {"spec": {"unschedulable": False}}, "Uncordon"):
                         # 等待uncordon生效
-                        await asyncio.sleep(0.5)
-                    except ApiException as e:
-                        logger.warning(f"  ⚠️ Uncordon {target_node} 失败: {e}")
+                        await asyncio.sleep(UNCORDON_SETTLE_SECONDS)
 
-                # 执行迁移
-                result = await self._do_migration(migration)
+                try:
+                    # 执行迁移
+                    result = await self._do_migration(migration)
+                finally:
+                    # cordon回目标节点（为下一个迁移准备）。迁移抛异常时也设回:原本不可调度的目标节点不会被留成可调度
+                    if opened:
+                        logger.info(f"  🔒 Cordon回目标节点 {target_node}...")
+                        await self._patch_node(target_node, {"spec": {"unschedulable": True}}, "Cordon")
                 result["migration"] = migration
                 results.append(result)
 
-                # cordon回目标节点（为下一个迁移准备）
-                if target_node not in exclude_nodes:
-                    logger.info(f"  🔒 Cordon回目标节点 {target_node}...")
-                    try:
-                        body = {"spec": {"unschedulable": True}}
-                        await self.core_api.patch_node(target_node, body)
-                    except ApiException as e:
-                        logger.warning(f"  ⚠️ Cordon {target_node} 失败: {e}")
-
         finally:
-            # 3. 恢复节点调度状态（调度完成后立即恢复，不等Ready）
+            # 3. 恢复节点调度状态（调度完成后立即恢复，不等Ready）。中途出错也恢复;cordon 没成功的也发一次
+            #    (请求超时但 apiserver 已经改了的情况),对本来就可调度的节点没有影响
             logger.info(f"  🔓 恢复节点调度状态...")
-            for node in cordoned_nodes:
-                if node in exclude_nodes:
+            for node in all_nodes:
+                if node in exclude_nodes and node in originally_schedulable:
                     logger.info(f"  ⏭️ 跳过排除节点 {node}，保持cordon状态")
-                    continue
-                if node not in originally_schedulable:
-                    logger.info(f"  ⏭️ 跳过原本不可调度的节点 {node}，保持cordon状态")
-                    continue
-                try:
-                    body = {"spec": {"unschedulable": False}}
-                    await self.core_api.patch_node(node, body)
-                except ApiException as e:
-                    logger.warning(f"  ⚠️ Uncordon {node} 失败: {e}")
+            failed = await _restore_nodes(self.core_api, restore_nodes)
+            if failed:
+                logger.error(f"  ❌ 节点 {', '.join(failed)} 没能恢复为可调度，仍带注解 {CORDON_ANNOTATION}："
+                             f"agent 重启或下一批迁移结束时会自动恢复，也可以手动 kubectl uncordon")
 
         success_count = sum(1 for r in results if r.get("success"))
         logger.info(f"🚀 批量迁移完成: {success_count}/{len(migrations)} 调度成功")
@@ -953,7 +1032,7 @@ class LoadBalancer:
             "success": success_count,
             "failed": len(migrations) - success_count,
             "results": results,
-            "originally_schedulable": list(originally_schedulable)  # 返回原本可调度的节点列表
+            "originally_schedulable": sorted(originally_schedulable)  # 返回原本可调度的节点列表
         }
 
     async def check_pods_status(self, pods: list[dict]) -> list[dict]:
@@ -1211,6 +1290,7 @@ async def execute_plan(core_api: client.CoreV1Api, apps_api: client.AppsV1Api,
     支持部分执行：只执行传入的migrations列表
     使用优化的批量执行方法，减少cordon/uncordon操作
     exclude_nodes: 排除节点列表，这些节点始终保持cordon状态
+    已有一批在执行时抛 MigrationBatchBusy(HTTP 接口回 409),不碰任何节点
     """
     logger.info("=" * 60)
     logger.info(f"🚀 开始执行迁移计划，共 {len(migrations)} 个Pod...")
@@ -1218,18 +1298,51 @@ async def execute_plan(core_api: client.CoreV1Api, apps_api: client.AppsV1Api,
 
     lb = LoadBalancer(core_api, apps_api, custom_api)
 
-    # 获取所有节点名称
-    nodes = await core_api.list_node()
-    all_nodes = [n.metadata.name for n in nodes.items]
-
-    # 使用优化的批量执行方法
-    result = await lb.execute_migrations_batch(migrations, all_nodes, exclude_nodes)
+    # 使用优化的批量执行方法;节点列表和原始调度状态在里面一起取(互斥范围内,被拒绝时连 list 都不做)
+    result = await lb.execute_migrations_batch(migrations, exclude_nodes=exclude_nodes)
 
     logger.info("=" * 60)
     logger.info(f"🚀 迁移计划执行完成: {result['success']}/{result['total']} 成功")
     logger.info("=" * 60)
 
     return result
+
+
+async def restore_cordoned_nodes(core_api: client.CoreV1Api) -> list[str]:
+    """
+    🔓 恢复上次节点均衡中途退出时留下的不可调度节点（agent 启动时在后台调用）
+    一批迁移执行到一半 agent 退出(升级、OOM、被杀)时 finally 不执行,节点停在不可调度状态。
+    带 CORDON_ANNOTATION 的节点设回可调度并删掉注解;不带的(人工 cordon 的)不动。
+    和执行迁移互斥:已有一批在执行时跳过(带注解的节点按原本可调度处理,那一批结束时会恢复)。
+    出错只记日志、不抛异常,不影响 agent 启动。返回处理了的节点名
+    """
+    try:
+        with _exclusive_batch():
+            states = await list_all_raw(core_api.list_node, transform=_node_cordon_state)
+            marked = [name for name, _, has_mark in states if has_mark]
+            if not marked:
+                return []
+            cordoned = {name for name, unschedulable, has_mark in states if has_mark and unschedulable}
+            failed = await _restore_nodes(core_api, marked)
+    except MigrationBatchBusy:
+        logger.info("🔓 有一批迁移正在执行，跳过启动恢复：带注解的节点在这批结束时一起恢复")
+        return []
+    except Exception as e:
+        logger.error(f"❌ 恢复上次节点均衡留下的不可调度节点失败: {type(e).__name__}: {e}")
+        return []
+
+    restored = [name for name in marked if name not in failed]
+    reopened = [name for name in restored if name in cordoned]
+    if reopened:
+        logger.warning(f"🔓 上次节点均衡中途退出，已恢复节点 {', '.join(reopened)} 为可调度")
+    cleaned = [name for name in restored if name not in cordoned]
+    if cleaned:
+        # 中途退出时正被放开的目标节点:已经可调度,只删注解
+        logger.info(f"🔓 节点 {', '.join(cleaned)} 已是可调度状态，删除了上次节点均衡留下的注解")
+    if failed:
+        logger.error(f"❌ 上次节点均衡中途退出，节点 {', '.join(failed)} 恢复失败、仍不可调度："
+                     f"请手动 kubectl uncordon 并删除注解 {CORDON_ANNOTATION}，或重启 agent 再试")
+    return restored
 
 
 async def get_isolated_pods(core_api: client.CoreV1Api, apps_api: client.AppsV1Api,

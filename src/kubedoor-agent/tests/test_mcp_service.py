@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from kubernetes_asyncio.client.rest import ApiException
 
 from test_workload_cache import FakeResp, make_deployment
 from test_workload_status import make_pod
@@ -133,26 +134,64 @@ async def test_events_are_rendered_from_raw_json(service):
     assert kwargs["field_selector"] == "involvedObject.namespace=ns" and kwargs["_preload_content"] is False
 
 
+def node_obj(name):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name),
+        status=SimpleNamespace(
+            addresses=[SimpleNamespace(type="InternalIP", address="10.0.0.1")],
+            node_info=SimpleNamespace(container_runtime_version="containerd://2.0", os_image="Ubuntu",
+                                      kernel_version="6.8", kubelet_version="v1.34.0"),
+            conditions=[SimpleNamespace(type="Ready", status="True")],
+            allocatable={"cpu": "4", "memory": "8Gi", "pods": "110"},
+        ),
+    )
+
+
+NODE_KEYS = ["name", "ip", "os_image", "container_runtime", "kubelet_version", "conditions", "allocatable_cpu",
+             "current_cpu", "allocatable_memory", "current_memory", "max_pods", "current_pods"]
+
+
 @pytest.mark.asyncio
-async def test_nodes_info_counts_pods_from_raw_json(service):
-    svc, _, _ = service
-
-    def node(name):
-        return SimpleNamespace(
-            metadata=SimpleNamespace(name=name),
-            status=SimpleNamespace(
-                addresses=[SimpleNamespace(type="InternalIP", address="10.0.0.1")],
-                node_info=SimpleNamespace(container_runtime_version="containerd://2.0", os_image="Ubuntu",
-                                          kernel_version="6.8", kubelet_version="v1.34.0"),
-                conditions=[SimpleNamespace(type="Ready", status="True")],
-                allocatable={"cpu": "4", "memory": "8Gi", "pods": "110"},
-            ),
-        )
-
-    svc.core_v1.list_node = AsyncMock(return_value=SimpleNamespace(items=[node("node-1"), node("node-2")]))
+async def test_nodes_info_counts_pods_from_raw_json(service, utils_module, monkeypatch):
+    svc, _, mcp_module = service
+    monkeypatch.setattr(mcp_module, "utils", utils_module)  # 数值换算用真实的 utils.parse_cpu / parse_memory
+    svc.core_v1.list_node = AsyncMock(return_value=SimpleNamespace(items=[node_obj("node-1"), node_obj("node-2")]))
     pods = [{"spec": {"nodeName": "node-1"}}, {"spec": {"nodeName": "node-1"}}, {"spec": {"nodeName": "node-2"}}, {"spec": {}}]
     svc.core_v1.list_pod_for_all_namespaces = AsyncMock(side_effect=[FakeResp(body={"items": pods, "metadata": {}})])
-    svc.custom_api.get_cluster_custom_object = AsyncMock(return_value={"usage": {"cpu": "1", "memory": "1Gi"}})
+    svc.custom_api.get_cluster_custom_object = AsyncMock()
+    svc.custom_api.list_cluster_custom_object = AsyncMock(return_value={"items": [
+        {"metadata": {"name": "node-1"}, "usage": {"cpu": "1500m", "memory": "2Gi"}},
+        {"metadata": {"name": "node-9"}, "usage": {"cpu": "1", "memory": "1Gi"}},  # 已经不在节点列表里
+    ]})
+
     data = body(await svc.get_nodes_info(request()))
-    assert [(n["name"], n["current_pods"], n["max_pods"]) for n in data["nodes"]] == [("node-1", 2, 110), ("node-2", 1, 110)]
+
+    assert [(n["name"], n["current_pods"], n["max_pods"], n["current_cpu"], n["current_memory"]) for n in data["nodes"]] == [
+        ("node-1", 2, 110, 1500, 2048),
+        ("node-2", 1, 110, 0, 0),  # 没有指标的节点按 0
+    ]
+    assert list(data["nodes"][0]) == NODE_KEYS
+    assert (data["nodes"][0]["allocatable_cpu"], data["nodes"][0]["allocatable_memory"]) == (4000, 8192)
+    # 全部节点的实时用量一次 list,不再逐个节点 GET
+    svc.custom_api.list_cluster_custom_object.assert_awaited_once_with(group="metrics.k8s.io", version="v1beta1", plural="nodes")
+    svc.custom_api.get_cluster_custom_object.assert_not_awaited()
     assert svc.core_v1.list_pod_for_all_namespaces.await_args.kwargs["_preload_content"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metrics", [
+    AsyncMock(side_effect=ApiException(status=404, reason="Not Found")),  # 没装 metrics-server
+    AsyncMock(return_value={"items": [{"metadata": {"name": "node-1"}, "usage": None}]}),  # 解析不了
+])
+async def test_nodes_info_without_usable_metrics_reports_zero(service, utils_module, monkeypatch, metrics):
+    svc, _, mcp_module = service
+    monkeypatch.setattr(mcp_module, "utils", utils_module)
+    svc.core_v1.list_node = AsyncMock(return_value=SimpleNamespace(items=[node_obj("node-1")]))
+    svc.core_v1.list_pod_for_all_namespaces = AsyncMock(side_effect=[FakeResp(body={"items": [], "metadata": {}})])
+    svc.custom_api.list_cluster_custom_object = metrics
+
+    resp = await svc.get_nodes_info(request())
+
+    assert resp.status == 200
+    [n] = body(resp)["nodes"]
+    assert (n["current_cpu"], n["current_memory"], n["current_pods"], n["allocatable_cpu"]) == (0, 0, 0, 4000)

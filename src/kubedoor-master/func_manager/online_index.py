@@ -10,6 +10,8 @@
   - 多个 master 副本:pg_try_advisory_lock 抢到的那个建,其他副本跳过(锁是会话级的,连接关掉就释放)
   - 失败只记日志,下次启动再试;没有索引时查询结果照样正确,只是走全表扫描
   - master 关闭时任务被取消,PG 那边的建索引跟着取消,可能留下 INVALID 索引,下次启动清理重建
+有的查询写法离开索引反而更慢(例如递归 CTE 跳着取不同值:没有索引时每一步都是一次全表扫描),这类查询先
+await index_ready(索引名) 确认索引已经可用再用,否则退回普通写法(见 func_manager/db_api.py 的 alert_names)。
 """
 
 import asyncio
@@ -32,7 +34,36 @@ INDEXES = (
     # 持续多天的告警一直在开始那天的行上更新 end_time,不能用 start_time 的索引代替
     ('idx_pod_alert_end_time',
      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pod_alert_end_time ON k8s_pod_alert_days (end_time)'),
+    # 告警明细页的告警名下拉框(func_manager/db_api.py 的 alert_names):沿它逐个跳到下一个告警名(递归 CTE),
+    # 带上 env 列,「当前用户看得到的集群里有没有这个告警名」也只读索引。没建好时 alert_names 用原来的 SELECT DISTINCT
+    ('idx_pod_alert_name_env',
+     'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pod_alert_name_env ON k8s_pod_alert_days (alert_name, env)'),
 )
+
+# index_ready 的缓存:{索引名: (是否可用, 记下的时间)}。本副本 ensure_indexes 建好 / 确认有效后直接记为可用(马上生效);
+# 其他情况(别的副本抢到锁建好的、还在建、建失败、被手动删掉)最多每 READY_TTL 秒查一次 pg_index,不是每次请求都查
+READY_TTL = 60
+_ready = {}
+_clock = time.monotonic
+
+
+def _mark_ready(name, ready):
+    _ready[name] = (ready, _clock())
+
+
+async def index_ready(name, ttl=READY_TTL):
+    """索引能不能用:存在且有效(pg_index.indisvalid)才算。CONCURRENTLY 正在创建、上次没建完(INVALID)、
+    不存在都算不能用。查询出错按不能用处理,不缓存(下次请求再查)。"""
+    cached = _ready.get(name)
+    if cached is not None and _clock() - cached[1] < ttl:
+        return cached[0]
+    try:
+        valid = await db.pg_fetchval('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', name)
+    except Exception as exc:
+        logger.warning(f'查询索引 {name} 是否可用失败,本次按不可用处理: {exc}')
+        return False
+    _mark_ready(name, bool(valid))
+    return bool(valid)
 
 
 async def index_state(conn, name):
@@ -56,11 +87,13 @@ async def _drop_invalid(conn, name):
 
 
 async def ensure_index(conn, name, ddl):
-    """返回 skipped / created / failed"""
+    """返回 skipped / created / failed。顺带把结果记进 index_ready 的缓存"""
     state = await index_state(conn, name)
     if state:
         logger.info(f'在线建索引:{name} 已存在且有效,跳过')
+        _mark_ready(name, True)
         return 'skipped'
+    _mark_ready(name, False)
     if state is False:
         if await _building_elsewhere(conn, name):
             logger.info(f'在线建索引:{name} 正由其他会话创建,跳过')
@@ -83,6 +116,7 @@ async def ensure_index(conn, name, ddl):
             logger.warning(f'在线建索引:清理没建完的 {name} 失败(下次启动再清理): {cleanup_exc}')
         return 'failed'
     logger.info(f'在线建索引:{name} 创建完成,用时 {time.monotonic() - started:.1f} 秒')
+    _mark_ready(name, True)
     return 'created'
 
 

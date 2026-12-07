@@ -161,9 +161,10 @@ CREATE INDEX IF NOT EXISTS idx_pod_alert_fingerprint
 CREATE INDEX IF NOT EXISTS idx_pod_alert_silenced
     ON k8s_pod_alert_days (silenced, start_time DESC) WHERE silenced;
 
--- end_time 上的索引 idx_pod_alert_end_time(概览页「Pod 告警 TOP10」用)不写在这里:本脚本整份在一个事务里执行,
+-- end_time 上的索引 idx_pod_alert_end_time(概览页「Pod 告警 TOP10」用)、(alert_name, env) 上的 idx_pod_alert_name_env
+-- (告警明细页的告警名下拉框用)不写在这里:本脚本整份在一个事务里执行,
 -- 不能 CREATE INDEX CONCURRENTLY,已有大表上普通建索引会锁写、还可能超时导致 master 起不来。
--- 它由 master 启动后在后台在线创建,见 func_manager/online_index.py;以后给已有大表补索引也放那里。
+-- 它们由 master 启动后在后台在线创建,见 func_manager/online_index.py;以后给已有大表补索引也放那里。
 
 -- =============================================================================
 -- 5. k8s_events —— K8S 事件(数据量最大的一张表)

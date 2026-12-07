@@ -18,6 +18,22 @@ METRICS_TTL = 10
 METRICS_TIMEOUT = 3
 EVENT_LOOKUP_LIMIT = 20
 EVENT_LOOKUP_CONCURRENCY = 5
+NO_NODE_USAGE = {"cpu": 0, "memory": 0}
+
+
+def _node_usage(metrics):
+    """一个节点的 NodeMetrics(metrics.k8s.io 原始 JSON)→ {"cpu": 毫核, "memory": MB},换算和原来逐个节点取时一样"""
+    cpu_usage = 0
+    memory_usage = 0
+    if "usage" in metrics:
+        cpu_usage = utils.parse_cpu(str(metrics["usage"].get("cpu", "0")))
+        memory_usage = utils.parse_memory(str(metrics["usage"].get("memory", "0")))
+    return {"cpu": round(cpu_usage, 2), "memory": round(memory_usage, 2)}
+
+
+def _pod_node_name(pod):
+    """原始 JSON 的 Pod → 所在节点名(在 list 的解析线程里执行,整页 Pod 解析完就丢掉)"""
+    return (pod.get("spec") or {}).get("nodeName")
 
 
 def _isoformat(value):
@@ -98,10 +114,14 @@ class MCPService:
         try:
             logger.info("开始获取K8S节点信息...")
 
-            nodes = await self.core_v1.list_node()
-            # 只数每个节点上的 Pod 数,用原始 JSON,不反序列化全集群的 Pod 模型对象
-            pods = await list_all_raw(self.core_v1.list_pod_for_all_namespaces)
-            pods_per_node = Counter((pod.get("spec") or {}).get("nodeName") for pod in pods)
+            nodes, pod_nodes, usage_by_node = await asyncio.gather(
+                self.core_v1.list_node(),
+                # 只数每个节点上的 Pod 数,用原始 JSON 只留 nodeName,不反序列化全集群的 Pod 模型对象
+                list_all_raw(self.core_v1.list_pod_for_all_namespaces, transform=_pod_node_name),
+                # 全部节点的实时用量一次取完(原来每个节点单独 GET 一次)
+                self._node_usage_map(),
+            )
+            pods_per_node = Counter(pod_nodes)
 
             node_list = []
 
@@ -142,7 +162,7 @@ class MCPService:
 
                 current_pods = pods_per_node[node_name]
 
-                metrics = await self._get_node_metrics(node_name)
+                metrics = usage_by_node.get(node_name, NO_NODE_USAGE)
                 current_cpu = metrics["cpu"]
                 current_memory = metrics["memory"]
 
@@ -264,37 +284,28 @@ class MCPService:
 
         await asyncio.gather(*(fill(rec, view) for rec, view in targets))
 
-    async def _get_node_metrics(self, node_name):
-        """获取节点的资源使用情况"""
+    async def _node_usage_map(self):
+        """一次 list 全部节点的实时用量 {节点名: {"cpu": 毫核, "memory": MB}}(原来每个节点单独 GET 一次)
+
+        metrics-server 没装 / 没权限时返回 {};取不到或解析不了的节点按 0(和原来单个节点取失败时一样)
+        """
         try:
-            metrics = await self.custom_api.get_cluster_custom_object(
-                group="metrics.k8s.io", version="v1beta1", plural="nodes", name=node_name
+            metrics = await self.custom_api.list_cluster_custom_object(
+                group="metrics.k8s.io", version="v1beta1", plural="nodes"
             )
-
-            cpu_usage = 0
-            memory_usage = 0
-
-            if metrics and "usage" in metrics:
-                cpu = metrics["usage"].get("cpu", "0")
-                memory = metrics["usage"].get("memory", "0")
-
-                if isinstance(cpu, str):
-                    cpu_usage = utils.parse_cpu(cpu)
-                else:
-                    cpu_usage = utils.parse_cpu(str(cpu))
-
-                if isinstance(memory, str):
-                    memory_usage = utils.parse_memory(memory)
-                else:
-                    memory_usage = utils.parse_memory(str(memory))
-
-            return {
-                "cpu": round(cpu_usage, 2),
-                "memory": round(memory_usage, 2),
-            }
         except Exception as exc:
-            logger.error(f"获取节点 {node_name} 资源使用情况失败: {exc}")
-            return {"cpu": 0, "memory": 0}
+            logger.warning(f"获取节点资源使用情况失败: {exc}")
+            return {}
+        usage = {}
+        for item in (metrics or {}).get("items") or []:
+            node_name = (item.get("metadata") or {}).get("name")
+            if not node_name:
+                continue
+            try:
+                usage[node_name] = _node_usage(item)
+            except Exception as exc:
+                logger.error(f"获取节点 {node_name} 资源使用情况失败: {exc}")
+        return usage
 
     async def _get_pod_events(self, namespace, pod_name):
         """获取指定Pod的事件信息"""

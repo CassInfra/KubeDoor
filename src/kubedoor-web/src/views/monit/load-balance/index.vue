@@ -9,11 +9,13 @@
         style="margin-bottom: -18px"
       >
         <el-form-item label="K8S">
+          <!-- 执行中不能换集群:一次执行固定在开始时的集群上 -->
           <el-select
             v-model="searchForm.env"
             placeholder="请选择K8S环境"
             class="!w-[220px]"
             filterable
+            :disabled="executing"
             @change="handleEnvChange"
           >
             <el-option
@@ -654,7 +656,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from "vue";
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { Refresh, Setting, QuestionFilled } from "@element-plus/icons-vue";
 import { getAgentNames } from "@/api/istio";
@@ -667,6 +670,8 @@ import {
   getLoadBalanceLogs,
   analyzeLoadBalance,
   executeLoadBalance,
+  endLoadBalanceRun,
+  endLoadBalanceRunOnUnload,
   getIsolatedPods,
   cleanupIsolatedPods,
   getNodesCpu,
@@ -733,19 +738,90 @@ const configForm = reactive<LoadBalanceConfig>({
 const migrationTableRef = ref();
 const isolatedTableRef = ref();
 const stopRequested = ref(false); // 停止执行标志
+// 执行中离开了页面(按「离开即停」处理):当前这一批完成后停止,之后不再在别的页面上弹进度提示
+let leaving = false;
+// 正在进行的这次执行(集群 + 标识),刷新、关闭标签页时通知 master 结束它
+let activeRun: { env: string; runId: string } | null = null;
+
+/** 进度和结果提示;离开页面后不再弹 */
+const notify = (
+  type: "success" | "warning" | "info" | "error",
+  text: string
+) => {
+  if (!leaving) ElMessage({ type, message: text });
+};
+
+/** 这次执行的标识:随机字符串(crypto.randomUUID 只能在 HTTPS 下用,getRandomValues 没有这个限制) */
+const newRunId = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(12)), b =>
+    b.toString(16).padStart(2, "0")
+  ).join("");
+
+/** 等 ms 毫秒;点了「停止」或离开页面时立即返回 */
+const waitOrStop = async (ms: number) => {
+  const end = Date.now() + ms;
+  while (!stopRequested.value && Date.now() < end) {
+    await new Promise(resolve =>
+      setTimeout(resolve, Math.min(200, end - Date.now()))
+    );
+  }
+};
+
+/** 接口返回的出错原因(master 的 409 说明谁在执行) */
+const errorReason = (error: any) => {
+  const data = error?.response?.data;
+  if (typeof data === "string" && data) return data;
+  return (
+    data?.message ||
+    data?.error ||
+    (error?.response?.status === 504 ? "请求超时(504)" : "") ||
+    error?.message ||
+    "网络异常"
+  );
+};
+
+/** 时间显示成 HH:mm(和操作日志一样按浏览器本地时间解析) */
+const formatClock = (value: string) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+};
+
+// 别人(或别的标签页)正在这个集群上进行的迁移(本页自己在执行时不算)
+const otherRun = computed(() =>
+  executing.value ? null : status.value?.run || null
+);
 
 // 计算属性
+// 全局状态里的「执行中」:master 按集群返回了执行信息(run)时以它为准,不看全局状态
+// (全局状态不分集群,执行失败、超时后还可能一直停在 executing)
+const globalExecuting = computed(
+  () => status.value?.status === "executing" && status.value.run === undefined
+);
+
 const statusTagType = computed(() => {
   if (!status.value) return "info";
+  if (executing.value || otherRun.value || globalExecuting.value)
+    return "danger";
   if (status.value.status === "analyzing") return "warning";
-  if (status.value.status === "executing") return "danger";
   return status.value.enabled ? "success" : "info";
 });
 
 const statusText = computed(() => {
   if (!status.value) return "未知";
+  if (executing.value) return "执行中...";
+  if (otherRun.value) {
+    const { user, started_at } = otherRun.value;
+    // 停止或离开页面后,最后一批还在 agent 上执行时,只知道有一批在执行
+    return user && started_at
+      ? `执行中(${user} ${formatClock(started_at)} 开始)`
+      : "执行中(还有一批迁移没执行完)";
+  }
   if (status.value.status === "analyzing") return "分析中...";
-  if (status.value.status === "executing") return "执行中...";
+  if (globalExecuting.value) return "执行中...";
   return status.value.enabled ? "已启用" : "已禁用";
 });
 
@@ -861,10 +937,10 @@ const loadConfig = async () => {
   }
 };
 
-// 加载状态
+// 加载状态(带集群:一并取回这个集群正在进行的迁移)
 const loadStatus = async () => {
   try {
-    const res = await getLoadBalanceStatus();
+    const res = await getLoadBalanceStatus(searchForm.env || undefined);
     if (res.success && res.data) {
       status.value = res.data;
     }
@@ -1000,6 +1076,8 @@ const handleMigrationSelectionChange = (selection: MigrationItem[]) => {
 
 // 轮询检查Pod Ready状态
 const pollPodsReady = async (
+  env: string,
+  runId: string,
   podMapping: Map<string, { namespace: string; pod_name: string }>,
   maxAttempts: number = 120 // 5秒间隔，120次 = 10分钟
 ): Promise<boolean> => {
@@ -1020,7 +1098,7 @@ const pollPodsReady = async (
     }
 
     try {
-      const res = await checkPodsStatus(searchForm.env, pendingPods);
+      const res = await checkPodsStatus(env, pendingPods, runId);
       if (res.success && res.data) {
         const results = res.data as PodStatusResult[];
 
@@ -1056,14 +1134,33 @@ const pollPodsReady = async (
       console.error("检查Pod状态失败:", error);
     }
 
-    // 等待5秒后重试（缩短间隔，更快响应）
-    await new Promise(resolve => setTimeout(resolve, 5000));
+    // 等 5 秒后重试;点「停止」或离开页面时不再等
+    await waitOrStop(5000);
   }
   return readyPods.size === allPodNames.size;
 };
 
-// 分批执行迁移的核心逻辑
+// 一次执行(页面上点一次「执行」):固定在开始时的集群上,各批带同一个标识。
+// 同一集群同一时间只允许一次执行,结束(完成、停止、离开页面、出错)时通知 master,别人才能开始
 const executeBatches = async (migrations: MigrationItem[]) => {
+  const env = searchForm.env;
+  const runId = newRunId();
+  activeRun = { env, runId };
+  try {
+    return await runBatches(env, runId, migrations);
+  } finally {
+    activeRun = null;
+    // 失败也没关系:master 2 分钟没收到这次执行的请求会自动结束它
+    endLoadBalanceRun(env, runId).catch(() => undefined);
+  }
+};
+
+// 分批执行迁移的核心逻辑
+const runBatches = async (
+  env: string,
+  runId: string,
+  migrations: MigrationItem[]
+) => {
   const batchSize = configForm.batch_size || 4;
   const batches: MigrationItem[][] = [];
 
@@ -1075,6 +1172,8 @@ const executeBatches = async (migrations: MigrationItem[]) => {
   let totalSuccess = 0;
   let totalReady = 0;
   let totalFailed = 0;
+  // 被挡住了:这个集群上别的迁移还在执行(409),一批都没执行
+  let blocked = false;
 
   // 初始化所有为pending状态
   if (migrationPlan.value) {
@@ -1094,7 +1193,7 @@ const executeBatches = async (migrations: MigrationItem[]) => {
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
     // 检查是否请求停止
     if (stopRequested.value) {
-      ElMessage.warning("已停止执行");
+      notify("warning", "已停止执行");
       break;
     }
 
@@ -1112,12 +1211,13 @@ const executeBatches = async (migrations: MigrationItem[]) => {
       });
     }
 
-    ElMessage.info(
+    notify(
+      "info",
       `正在执行第 ${batchIndex + 1}/${batches.length} 批 (${batch.length} 个Pod)`
     );
 
     try {
-      const res = await executeLoadBalance(searchForm.env, batch);
+      const res = await executeLoadBalance(env, batch, runId);
 
       if (res.success && res.data) {
         totalSuccess += res.data.success || 0;
@@ -1163,8 +1263,8 @@ const executeBatches = async (migrations: MigrationItem[]) => {
 
         // 轮询检查Pod Ready状态（即使有失败的也要检查成功的Pod）
         if (batchNewPods.size > 0) {
-          ElMessage.info(`等待第 ${batchIndex + 1} 批 Pod Ready...`);
-          const allReady = await pollPodsReady(batchNewPods);
+          notify("info", `等待第 ${batchIndex + 1} 批 Pod Ready...`);
+          const allReady = await pollPodsReady(env, runId, batchNewPods);
 
           if (stopRequested.value) {
             break;
@@ -1172,15 +1272,16 @@ const executeBatches = async (migrations: MigrationItem[]) => {
 
           if (allReady) {
             totalReady += batchNewPods.size;
-            ElMessage.success(`第 ${batchIndex + 1} 批全部 Ready`);
+            notify("success", `第 ${batchIndex + 1} 批全部 Ready`);
           } else {
-            ElMessage.warning(`第 ${batchIndex + 1} 批部分Pod未Ready`);
+            notify("warning", `第 ${batchIndex + 1} 批部分Pod未Ready`);
           }
         }
 
         // 如果本批有失败的，停止执行
         if (res.data.failed > 0) {
-          ElMessage.error(
+          notify(
+            "error",
             `第 ${batchIndex + 1} 批有 ${res.data.failed} 个失败，停止执行`
           );
           break;
@@ -1198,41 +1299,56 @@ const executeBatches = async (migrations: MigrationItem[]) => {
             }
           );
         }
-        ElMessage.error(
+        notify(
+          "error",
           `第 ${batchIndex + 1} 批执行失败: ${res.error || "未知错误"}，停止执行`
         );
         break;
       }
     } catch (error: any) {
-      // 捕获异常（如504超时），标记为失败并停止
-      totalFailed += batch.length;
+      // 409:这个集群上别的迁移还在执行,这一批没有执行,状态改回「待执行」;
+      // 其他异常(如 504 超时)标记为失败。都停止执行
+      const notRun = error?.response?.status === 409;
+      if (notRun) blocked = totalSuccess + totalFailed === 0;
+      else totalFailed += batch.length;
       if (migrationPlan.value) {
         migrationPlan.value.migrations = migrationPlan.value.migrations.map(
           m => {
             if (batchPodNames.has(m.pod_name) && m.status === "executing") {
-              return { ...m, status: "failed" as const };
+              return {
+                ...m,
+                status: notRun ? ("pending" as const) : ("failed" as const)
+              };
             }
             return m;
           }
         );
       }
-      const errMsg =
-        error?.response?.status === 504
-          ? "请求超时(504)"
-          : error?.message || "网络异常";
-      ElMessage.error(`第 ${batchIndex + 1} 批执行异常: ${errMsg}，停止执行`);
+      const reason = errorReason(error);
+      notify(
+        "error",
+        notRun
+          ? `第 ${batchIndex + 1} 批没有执行：${reason}`
+          : `第 ${batchIndex + 1} 批执行异常: ${reason}，停止执行`
+      );
       console.error(`第 ${batchIndex + 1} 批执行异常:`, error);
       break;
     }
   }
 
-  return { totalSuccess, totalReady, totalFailed, total: migrations.length };
+  return {
+    totalSuccess,
+    totalReady,
+    totalFailed,
+    total: migrations.length,
+    blocked
+  };
 };
 
 // 执行选中的迁移
 const handleExecute = async () => {
   if (selectedMigrations.value.length === 0) {
-    ElMessage.warning("请先选择要执行的迁移");
+    notify("warning", "请先选择要执行的迁移");
     return;
   }
 
@@ -1251,22 +1367,31 @@ const handleExecute = async () => {
 
     const result = await executeBatches([...selectedMigrations.value]);
 
+    if (result.blocked) {
+      // 原因已经提示过;刷新状态(显示谁在执行),保留勾选,稍后可以再执行
+      await loadStatus();
+      return;
+    }
     if (stopRequested.value) {
-      ElMessage.warning(
+      notify(
+        "warning",
         `已停止，共执行: ${result.totalSuccess}/${result.total} 调度成功, ${result.totalReady} 个Ready`
       );
     } else {
-      ElMessage.success(
+      notify(
+        "success",
         `执行完成: ${result.totalSuccess}/${result.total} 调度成功, ${result.totalReady} 个Ready`
       );
     }
 
     selectedMigrations.value = [];
-    await Promise.all([loadIsolatedPods(), loadLogs()]);
+    // 离开页面后不用再刷新
+    if (!leaving)
+      await Promise.all([loadIsolatedPods(), loadLogs(), loadStatus()]);
   } catch (error) {
     if (error !== "cancel") {
       console.error("执行失败:", error);
-      ElMessage.error("执行失败");
+      notify("error", "执行失败");
     }
   } finally {
     executing.value = false;
@@ -1285,7 +1410,7 @@ const handleExecuteAll = async () => {
     m => !m.status || m.status === "pending" || m.status === "failed"
   );
   if (pendingMigrations.length === 0) {
-    ElMessage.info("没有待执行的迁移");
+    notify("info", "没有待执行的迁移");
     return;
   }
 
@@ -1304,21 +1429,30 @@ const handleExecuteAll = async () => {
 
     const result = await executeBatches([...pendingMigrations]);
 
+    if (result.blocked) {
+      // 原因已经提示过;刷新状态(显示谁在执行),保留勾选,稍后可以再执行
+      await loadStatus();
+      return;
+    }
     if (stopRequested.value) {
-      ElMessage.warning(
+      notify(
+        "warning",
         `已停止，共执行: ${result.totalSuccess}/${result.total} 调度成功, ${result.totalReady} 个Ready`
       );
     } else {
-      ElMessage.success(
+      notify(
+        "success",
         `执行完成: ${result.totalSuccess}/${result.total} 调度成功, ${result.totalReady} 个Ready`
       );
     }
 
-    await Promise.all([loadIsolatedPods(), loadLogs()]);
+    // 离开页面后不用再刷新
+    if (!leaving)
+      await Promise.all([loadIsolatedPods(), loadLogs(), loadStatus()]);
   } catch (error) {
     if (error !== "cancel") {
       console.error("执行失败:", error);
-      ElMessage.error("执行失败");
+      notify("error", "执行失败");
     }
   } finally {
     executing.value = false;
@@ -1436,8 +1570,53 @@ const handleStop = () => {
   ElMessage.warning("已请求停止，将在当前批次完成后停止");
 };
 
+// 执行中离开页面:先确认;确认后在当前这一批完成后停止,剩下的迁移不再执行
+onBeforeRouteLeave(async to => {
+  if (!executing.value) return true;
+  // 登录失效被送回登录页时不拦
+  if (to.path !== "/login") {
+    try {
+      await ElMessageBox.confirm(
+        "迁移正在执行。离开后会在当前这一批完成后停止，剩下的迁移不再执行。确定离开吗？",
+        "迁移执行中",
+        {
+          confirmButtonText: "停止并离开",
+          cancelButtonText: "留在本页",
+          type: "warning"
+        }
+      );
+    } catch {
+      return false;
+    }
+  }
+  stopRequested.value = true;
+  leaving = true;
+  return true;
+});
+
+// 刷新、关闭标签页:浏览器自己的离开确认。agent 上正在执行的那一批会执行完,后面的批次不再执行
+const beforeUnload = (event: BeforeUnloadEvent) => {
+  if (!executing.value) return;
+  event.preventDefault();
+  event.returnValue = "";
+};
+// 确实离开了:通知 master 这次执行结束,别人不用再等 2 分钟
+const onPageHide = () => {
+  if (activeRun) endLoadBalanceRunOnUnload(activeRun.env, activeRun.runId);
+};
+
 onMounted(() => {
+  window.addEventListener("beforeunload", beforeUnload);
+  window.addEventListener("pagehide", onPageHide);
   getEnvList();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", beforeUnload);
+  window.removeEventListener("pagehide", onPageHide);
+  // 兜底:没经过上面的路由守卫就卸载时也停止
+  stopRequested.value = true;
+  leaving = true;
 });
 </script>
 

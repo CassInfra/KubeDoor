@@ -155,6 +155,14 @@ def configmap_module(monkeypatch, client_manager_module):
 
 
 @pytest.fixture
-def stateful_daemon_module():
+def stateful_daemon_module(monkeypatch, client_manager_module):
     """res_manager/stateful_daemon_manager.py(数量解析用 kubedoor_tools:PYTHONPATH=../kubedoor-tools)"""
+    monkeypatch.setitem(sys.modules, "k8s_client_manager", client_manager_module)
     return load_module("agent_test_stateful_daemon_manager", AGENT_ROOT / "res_manager" / "stateful_daemon_manager.py")
+
+
+@pytest.fixture
+def load_balancer_module(monkeypatch, client_manager_module):
+    """load_balance/load_balancer.py:每个用例单独加载一份,模块级的"正在执行一批"标志互不影响"""
+    monkeypatch.setitem(sys.modules, "k8s_client_manager", client_manager_module)
+    return load_module("agent_test_load_balancer", AGENT_ROOT / "load_balance" / "load_balancer.py")
