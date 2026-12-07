@@ -970,6 +970,7 @@ class LoadBalancer:
             all_nodes = [name for name, _, _ in states]
         # 这批结束时要恢复的节点:原本可调度、不在排除列表里。只给它们打标记
         restore_nodes = [node for node in all_nodes if node in originally_schedulable and node not in exclude_nodes]
+        marked_at = _utc_now()
 
         results = []
         try:
@@ -978,7 +979,6 @@ class LoadBalancer:
             untouched = [node for node in all_nodes if node not in originally_schedulable]
             if untouched:
                 logger.info(f"  ⏭️ 原本不可调度的节点保持不动: {', '.join(untouched)}")
-            marked_at = _utc_now()
             for node in all_nodes:
                 if node not in originally_schedulable:
                     continue
@@ -1005,10 +1005,13 @@ class LoadBalancer:
                     # 执行迁移
                     result = await self._do_migration(migration)
                 finally:
-                    # cordon回目标节点（为下一个迁移准备）。迁移抛异常时也设回:原本不可调度的目标节点不会被留成可调度
+                    # cordon回目标节点（为下一个迁移准备）。迁移抛异常时也设回:原本不可调度的目标节点不会被留成可调度。
+                    # 要恢复的目标节点同一个 patch 里再写一次标记(值不变):标记万一被删了(例如升级时新起的 agent
+                    # 做了启动恢复),设回不可调度的节点仍然带着标记,之后还能被恢复
                     if opened:
                         logger.info(f"  🔒 Cordon回目标节点 {target_node}...")
-                        await self._patch_node(target_node, {"spec": {"unschedulable": True}}, "Cordon")
+                        mark = marked_at if target_node in restore_nodes else None
+                        await self._patch_node(target_node, _cordon_body(mark), "Cordon")
                 result["migration"] = migration
                 results.append(result)
 

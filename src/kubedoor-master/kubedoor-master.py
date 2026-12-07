@@ -880,7 +880,10 @@ async def lb_execute_handler(request):
                     lb_service.clear_pending_plan()
                     return web.json_response({"success": True, "data": result})
                 else:
-                    return web.json_response(response, status=500)
+                    # agent 那边还有一批没执行完时(它进程内的互斥;例如 master 重启丢了执行记录、上一批在 master
+                    # 这边已经超时),agent 回 409、没有碰任何节点:原样回 409,页面按「这一批没有执行」处理
+                    status = 409 if response.get("status") == 409 else 500
+                    return web.json_response(response, status=status)
         except asyncio.TimeoutError:
             return web.json_response({"error": "Agent响应超时"}, status=504)
         finally:

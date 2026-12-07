@@ -207,6 +207,8 @@ def timeout_asyncio():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case,expected', [
     ('agent_failed', (500, {'success': False, 'error': 'drain 失败'})),
+    # agent 进程内的互斥拒绝(没有碰节点):原样回 409,页面按「这一批没有执行」处理
+    ('agent_busy', (409, {'success': False, 'status': 409, 'error': '另一批迁移正在执行,请稍后再试'})),
     ('send_error', (500, {'success': False, 'error': 'Cannot write to closing transport'})),
     ('timeout', (504, {'error': 'Agent响应超时'})),
     ('disconnect', (500, {'success': False, 'error': '与 agent 的连接已断开,请求未完成'})),
@@ -214,6 +216,10 @@ def timeout_asyncio():
 async def test_failed_batch_releases_the_cluster(master, case, expected):
     if case == 'agent_failed':
         master.agent.replies['/api/load-balance/execute'] = {'success': False, 'error': 'drain 失败'}
+        result = await execute(master)
+    elif case == 'agent_busy':
+        master.agent.replies['/api/load-balance/execute'] = {
+            'success': False, 'status': 409, 'error': '另一批迁移正在执行,请稍后再试'}
         result = await execute(master)
     elif case == 'send_error':
         master.agent.send_error = ConnectionResetError('Cannot write to closing transport')

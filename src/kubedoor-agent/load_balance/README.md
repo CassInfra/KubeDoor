@@ -150,17 +150,22 @@ if new_std < old_std:
 ### 执行阶段
 
 ```
-1. 记录所有节点的原始调度状态
-2. Cordon所有节点
+0. 同一个 agent 同时只执行一批：已有一批在执行时直接拒绝（HTTP 409「另一批迁移正在执行,请稍后再试」），不排队、不改任何节点
+1. 记录所有节点的原始调度状态（读不到就不执行）；可调度、或带注解 kubedoor.io/load-balance-cordon 的节点算原本可调度
+2. Cordon所有原本可调度的节点（原本不可调度的不动）；结束时要恢复的节点在同一个 patch 里打上注解
+   kubedoor.io/load-balance-cordon（值为设置时的 UTC 时间），排除节点不打
 3. 逐个执行迁移：
    a. Uncordon目标节点
    b. 获取Deployment的selector标签
    c. 修改Pod的selector标签（追加-ISOLATED后缀）
    d. 等待新Pod调度成功（最多60秒）
    e. Cordon回目标节点
-4. 恢复节点原始调度状态（排除节点除外）
+4. 恢复节点原始调度状态并删除注解（排除节点除外；中途出错也恢复，失败的重试）
 5. 返回执行结果（包含新Pod名称）
 ```
+
+agent 在执行中途退出（升级、OOM、被杀）时第 4 步不会执行：agent 下次启动时把带注解的节点恢复为可调度并删除注解；
+下一批迁移也会把带注解的节点当作原本可调度，结束时一起恢复。
 
 ### 分批执行
 
@@ -329,6 +334,8 @@ Body: {"migrations": [...]}
 - `failed`: 失败数
 - `results`: 详细结果
 
+agent 上已有一批在执行（或正在做启动恢复）时直接回 409：`{"success": false, "error": "另一批迁移正在执行,请稍后再试"}`。
+
 ### 获取隔离Pod
 
 ```
@@ -408,7 +415,9 @@ Body: {"pods": [{"namespace": "...", "pod_name": "..."}]}
 1. **节点一直处于cordon状态**
    - 检查是否在`exclude_nodes`列表中
    - 检查迁移执行是否正常完成
-   - 手动uncordon节点
+   - 带注解 `kubedoor.io/load-balance-cordon` 的节点是节点均衡设成不可调度后没来得及恢复的（agent 中途退出）：
+     agent 启动时会自动恢复，下一批迁移结束时也会一起恢复
+   - 手动恢复：`kubectl uncordon <节点>`，再 `kubectl annotate node <节点> kubedoor.io/load-balance-cordon-`
 
 ## 架构图
 

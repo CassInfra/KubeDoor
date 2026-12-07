@@ -3,7 +3,8 @@
 - 同一个 agent 里同时只能执行一批:已有一批在执行时新的一批直接拒绝(MigrationBatchBusy → HTTP 409),
   不排队、不碰任何节点(两批交叠时后一批读到的"原本可调度"是前一批改过的,结束时不恢复,节点一直不可调度)
 - 设成不可调度时给原本可调度、结束时要恢复的节点打注解 kubedoor.io/load-balance-cordon,恢复时删掉;
-  agent 中途退出时 finally 不执行,下次启动由 restore_cordoned_nodes 按注解恢复
+  agent 中途退出时 finally 不执行,下次启动由 restore_cordoned_nodes 按注解恢复。放开目标节点只改 spec,
+  设回时重写一次注解(值不变),注解被别的 agent 的启动恢复删掉后,设回不可调度的节点仍然带着注解
 - 排除节点(exclude_nodes)的行为不变:设成不可调度、不放开、结束时不恢复、不打注解
 
 K8S 客户端换成内存里的假节点(list_node 给原始 JSON,patch_node 按 strategic merge patch 应用并记下 body),
@@ -152,12 +153,12 @@ async def test_batch_marks_cordoned_nodes_and_restores_them(lb, monkeypatch):
 
     # 设成不可调度时同一个 patch 里打注解,值是设置时的 UTC 时间
     marked_at = core.patches[0][1]["metadata"]["annotations"][ANN]
-    assert core.patches[:4] == [(name, {"spec": {"unschedulable": True}, "metadata": {"annotations": {ANN: marked_at}}})
-                                for name in all_nodes]
+    cordon_marked = {"spec": {"unschedulable": True}, "metadata": {"annotations": {ANN: marked_at}}}
+    assert core.patches[:4] == [(name, cordon_marked) for name in all_nodes]
     stamp = datetime.strptime(marked_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     assert abs(datetime.now(timezone.utc) - stamp) < timedelta(minutes=1)
-    # 放开 / 设回目标节点只改 spec,注解不动
-    assert core.patches[4:8] == [("n2", UNCORDON), ("n2", CORDON), ("n3", UNCORDON), ("n3", CORDON)]
+    # 放开目标节点只改 spec,注解不动;设回时同一个 patch 里再写一次注解(值不变)
+    assert core.patches[4:8] == [("n2", UNCORDON), ("n2", cordon_marked), ("n3", UNCORDON), ("n3", cordon_marked)]
     # 结束时设回可调度并删除注解(注解设 None)
     assert core.patches[8:] == [(name, RESTORE) for name in all_nodes]
 
@@ -237,12 +238,51 @@ async def test_failure_midway_still_restores_nodes(lb, monkeypatch):
     assert core.schedulable() == ["n1", "n2", "n3"] and core.marked() == []
     assert core.nodes["n4"] == {"unschedulable": True, "annotations": {}}
     # 目标节点先设回不可调度,再随其他节点统一恢复;第二个迁移没开始
-    assert core.patched("n2")[1:] == [UNCORDON, CORDON, RESTORE]
+    cordon_marked = core.patched("n2")[0]
+    assert core.patched("n2")[1:] == [UNCORDON, cordon_marked, RESTORE]
     assert core.patched("n3")[1:] == [RESTORE]
     # 互斥标志已释放
     assert not lb._batch_running
     monkeypatch.setattr(lb.LoadBalancer, "_do_migration", fake_migration(core, []))
     assert (await lb.execute_plan(core, None, None, [mig("c", "n3")]))["success"] == 1
+
+
+@pytest.mark.asyncio
+async def test_target_cordoned_back_with_mark_even_if_mark_was_removed(lb, monkeypatch):
+    """升级时新旧 agent 会重叠(maxSurge=1),新起的 agent 做启动恢复会删掉注解:旧 agent 把目标节点设回不可调度时
+    重新带上注解,之后它被杀掉(finally 不执行)也还能被恢复,不会留下不可调度又没有注解的节点"""
+    core = FakeCore({name: {} for name in ("n1", "n2", "n3")})
+    seen = []
+
+    async def do_migration(self, migration):
+        if migration["pod_name"] == "a":
+            for state in core.nodes.values():  # 另一个 agent 的启动恢复:全部放开、删掉注解
+                state["unschedulable"] = False
+                state["annotations"].pop(ANN, None)
+        else:
+            seen.append(copy.deepcopy(core.nodes["n2"]))  # 第二个迁移开始时,第一个目标节点已经设回
+        return {"success": True}
+
+    monkeypatch.setattr(lb.LoadBalancer, "_do_migration", do_migration)
+    await lb.execute_plan(core, None, None, [mig("a", "n2"), mig("b", "n3")])
+
+    assert seen[0]["unschedulable"] is True and ANN in seen[0]["annotations"]
+    assert core.unschedulable() == [] and core.marked() == []
+
+
+@pytest.mark.asyncio
+async def test_originally_unschedulable_target_is_cordoned_back_without_mark(lb, monkeypatch):
+    # 生成计划之后目标节点被人工 cordon 了:照旧临时放开它迁移(原有行为),设回后不打注解,结束时不恢复
+    core = FakeCore({"n1": {}, "n2": {"unschedulable": True}})
+    log = []
+    monkeypatch.setattr(lb.LoadBalancer, "_do_migration", fake_migration(core, log))
+
+    await lb.execute_plan(core, None, None, [mig("a", "n2")])
+
+    assert log == [("a", "n2", ["n2"], ["n1"])]
+    assert core.patched("n2") == [UNCORDON, CORDON]
+    assert core.nodes["n2"] == {"unschedulable": True, "annotations": {}}
+    assert core.schedulable() == ["n1"] and core.marked() == []
 
 
 @pytest.mark.asyncio
@@ -477,6 +517,7 @@ async def test_real_client_sends_strategic_merge_patch(lb, apiserver, client_man
     cordon = json.loads(apiserver.patches[0][2])
     assert cordon["spec"] == {"unschedulable": True} and set(cordon["metadata"]["annotations"]) == {ANN}
     assert [name for name, _, _ in apiserver.patches] == ["n1", "n2", "n3", "n2", "n2", "n1", "n2", "n3"]
+    assert json.loads(apiserver.patches[3][2]) == UNCORDON and json.loads(apiserver.patches[4][2]) == cordon
     assert all(json.loads(text) == RESTORE for _, _, text in apiserver.patches[-3:])
     assert {name: state["unschedulable"] for name, state in apiserver.nodes.items()} == {
         "n1": False, "n2": False, "n3": False, "n4": True}
