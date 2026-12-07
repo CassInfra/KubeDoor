@@ -133,267 +133,195 @@
 
     <div class="mt-2">
       <el-card v-loading="loading" element-loading-text="加载中...">
-        <el-table
-          ref="tableRef"
-          :data="paginatedTableData"
-          :default-sort="tableDefaultSort"
-          style="width: 100%"
-          stripe
-          border
-          :row-key="getPodRowKey"
-          empty-text="请先选择查询条件并点击查询"
-          @selection-change="handleSelectionChange"
-          @sort-change="handleSortChange"
+        <!-- 虚拟表格:只渲染看得到的行,翻页、排序不用重建整张表。列宽规则见 table-layout.ts -->
+        <div
+          ref="tableWrapRef"
+          class="pod-table-wrap"
+          @mouseover="onTableMouseOver"
+          @mouseleave="hideTip"
         >
-          <el-table-column type="selection" width="48" align="center" />
-          <el-table-column
-            prop="namespace"
-            label="命名空间"
-            min-width="90"
-            show-overflow-tooltip
-            align="center"
-            sortable="custom"
+          <el-table-v2
+            v-if="tableWidth > 0"
+            ref="tableV2Ref"
+            class="pod-table"
+            fixed
+            row-key="podKey"
+            :columns="tableColumns"
+            :data="paginatedTableData"
+            :width="tableWidth"
+            :height="tableHeight"
+            :row-height="ROW_HEIGHT"
+            :header-height="ROW_HEIGHT"
+            :v-scrollbar-size="0"
+            :row-class="rowClass"
+            :sort-by="tableSortBy"
+            @column-sort="onColumnSort"
+            @scroll="onTableScroll"
           >
-            <template #default="scope">
-              <el-tag
-                v-if="scope.row.namespace"
-                type="primary"
-                effect="plain"
-                size="small"
-                disable-transitions
-              >
-                {{ scope.row.namespace }}
-              </el-tag>
-              <span v-else>-</span>
+            <template #header-cell="{ column }">
+              <el-checkbox
+                v-if="column.key === 'selection'"
+                :model-value="allSelected"
+                :indeterminate="partSelected"
+                :disabled="!paginatedTableData.length"
+                @change="toggleAll"
+              />
+              <template v-else>
+                <span>{{ column.title }}</span>
+                <span
+                  v-if="column.sortable"
+                  :class="[
+                    'caret-wrapper',
+                    sortField === column.key ? sortOrder : ''
+                  ]"
+                >
+                  <i
+                    class="sort-caret ascending"
+                    @click.stop="sortByCaret(column.key, 'ascending')"
+                  />
+                  <i
+                    class="sort-caret descending"
+                    @click.stop="sortByCaret(column.key, 'descending')"
+                  />
+                </span>
+              </template>
             </template>
-          </el-table-column>
-
-          <el-table-column
-            prop="name"
-            label="Pod名称"
-            min-width="250"
-            show-overflow-tooltip
-            align="center"
-            sortable="custom"
-          >
-            <template #default="podScope">
-              <div
-                style="
-                  overflow: hidden;
-                  text-align: left;
-                  text-overflow: ellipsis;
-                  white-space: nowrap;
-                  direction: rtl;
-                "
+            <template #cell="{ column, rowData, rowIndex }">
+              <el-checkbox
+                v-if="column.key === 'selection'"
+                :model-value="selectedKeys.has(rowData.podKey)"
+                @change="toggleRow(rowData, $event)"
+              />
+              <span
+                v-else-if="column.key === 'namespace'"
+                class="pod-cell-ellipsis"
+                data-tip="overflow"
               >
-                {{ podScope.row.name }}
-              </div>
-            </template>
-          </el-table-column>
-
-          <el-table-column
-            prop="status"
-            label="状态"
-            width="100"
-            align="center"
-            sortable="custom"
-          >
-            <template #default="scope">
-              <el-tooltip
-                v-if="
-                  scope.row.status !== 'Pending' &&
-                  scope.row.status !== 'Running' &&
-                  scope.row.status !== 'Succeeded'
-                "
-                effect="dark"
-                placement="top"
-                :show-after="0"
-              >
-                <template #content>
-                  <div class="status-tooltip">
-                    <div>
-                      status_reason: {{ scope.row.status_reason || "-" }}
-                    </div>
-                    <div>
-                      status_message: {{ scope.row.status_message || "-" }}
-                    </div>
-                  </div>
-                </template>
                 <el-tag
-                  size="small"
+                  v-if="rowData.namespace"
+                  type="primary"
                   effect="plain"
-                  :type="getStatusTagType(scope.row.status)"
+                  size="small"
                   disable-transitions
                 >
-                  {{ scope.row.status }}
+                  {{ rowData.namespace }}
                 </el-tag>
-              </el-tooltip>
-              <el-tag
-                v-else-if="scope.row.status"
-                size="small"
-                effect="plain"
-                :type="getStatusTagType(scope.row.status)"
-                disable-transitions
+                <template v-else>-</template>
+              </span>
+              <div
+                v-else-if="column.key === 'name'"
+                class="pod-name-cell"
+                data-tip="overflow"
               >
-                {{ scope.row.status }}
-              </el-tag>
-              <span v-else>-</span>
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="pod_ip"
-            label="Pod IP"
-            min-width="100"
-            align="center"
-            show-overflow-tooltip
-            sortable="custom"
-          >
-            <template #default="scope">
-              {{ scope.row.pod_ip || "-" }}
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="restart_count"
-            label="重启"
-            width="80"
-            align="center"
-            sortable="custom"
-          >
-            <template #default="scope">
+                {{ rowData.name }}
+              </div>
+              <template v-else-if="column.key === 'status'">
+                <el-tag
+                  v-if="rowData.status"
+                  size="small"
+                  effect="plain"
+                  :type="getStatusTagType(rowData.status)"
+                  disable-transitions
+                  :data-tip="
+                    NORMAL_STATUS.has(rowData.status) ? undefined : 'status'
+                  "
+                  :data-row="rowIndex"
+                >
+                  {{ rowData.status }}
+                </el-tag>
+                <span v-else>-</span>
+              </template>
               <span
+                v-else-if="column.key === 'pod_ip'"
+                class="pod-cell-ellipsis"
+                data-tip="overflow"
+              >
+                {{ rowData.pod_ip || "-" }}
+              </span>
+              <span
+                v-else-if="column.key === 'restart_count'"
                 :class="[
                   'numeric-cell',
-                  getRestartClass(scope.row.restart_count)
+                  getRestartClass(rowData.restart_count)
                 ]"
               >
-                {{ scope.row.restart_count }}
+                {{ rowData.restart_count }}
               </span>
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="containers"
-            label="容器状态"
-            width="110"
-            sortable="custom"
-          >
-            <template #default="scope">
-              <div class="containers-cell">
-                <template
-                  v-if="scope.row.containers && scope.row.containers.length"
-                >
-                  <div class="container-emojis">
-                    <el-tooltip
-                      v-for="container in scope.row.sortedContainers"
-                      :key="`${scope.row.name}-${container.name}`"
-                      effect="dark"
-                      placement="top"
-                      :show-after="0"
-                    >
-                      <template #content>
-                        <pre class="container-tooltip">{{
-                          formatContainerInfo(container)
-                        }}</pre>
-                      </template>
-                      <span class="container-status-emoji">
-                        {{ getContainerEmoji(container) }}
-                      </span>
-                    </el-tooltip>
-                  </div>
+              <div
+                v-else-if="column.key === 'containers'"
+                class="containers-cell"
+              >
+                <template v-if="rowData.sortedContainers.length">
+                  <span
+                    v-for="(container, index) in rowData.sortedContainers"
+                    :key="container.name"
+                    class="container-status-emoji"
+                    data-tip="container"
+                    :data-row="rowIndex"
+                    :data-index="index"
+                  >
+                    {{ getContainerEmoji(container) }}
+                  </span>
                 </template>
                 <span v-else class="text-disabled">-</span>
               </div>
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="current_cpu_cores"
-            label="CPU(核)"
-            width="110"
-            align="center"
-            sortable="custom"
-          >
-            <template #default="scope">
               <span
+                v-else-if="column.key === 'current_cpu_cores'"
                 :class="[
                   'numeric-cell',
-                  getCpuClass(scope.row.current_cpu_cores)
+                  getCpuClass(rowData.current_cpu_cores)
                 ]"
               >
-                {{ formatCpu(scope.row.current_cpu_cores) }}
+                {{ formatCpu(rowData.current_cpu_cores) }}
               </span>
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="current_memory_mb"
-            label="内存(MB)"
-            width="110"
-            align="center"
-            sortable="custom"
-          >
-            <template #default="scope">
               <span
+                v-else-if="column.key === 'current_memory_mb'"
                 :class="[
                   'numeric-cell',
-                  getMemoryClass(scope.row.current_memory_mb)
+                  getMemoryClass(rowData.current_memory_mb)
                 ]"
               >
-                {{ formatMemory(scope.row.current_memory_mb) }}
+                {{ formatMemory(rowData.current_memory_mb) }}
               </span>
-            </template>
-          </el-table-column>
-
-          <el-table-column
-            prop="node_name"
-            label="节点IP"
-            min-width="100"
-            show-overflow-tooltip
-            align="center"
-            sortable="custom"
-          />
-          <el-table-column
-            prop="controlled_by"
-            label="控制器"
-            min-width="100"
-            align="center"
-            show-overflow-tooltip
-            sortable="custom"
-          >
-            <template #default="scope">
-              <el-tag
-                v-if="scope.row.controlled_by"
-                size="small"
-                effect="plain"
-                disable-transitions
+              <span
+                v-else-if="column.key === 'node_name'"
+                class="pod-cell-ellipsis"
+                data-tip="overflow"
               >
-                {{ scope.row.controlled_by }}
-              </el-tag>
-              <span v-else>-</span>
-            </template>
-          </el-table-column>
-          <el-table-column
-            prop="creation_timestamp"
-            label="创建时间"
-            min-width="100"
-            align="center"
-            sortable="custom"
-          >
-            <template #default="scope">
-              {{ scope.row.creationText }}
-            </template>
-          </el-table-column>
-          <el-table-column
-            label="操作"
-            min-width="130"
-            align="center"
-            fixed="right"
-          >
-            <template #default="podScope">
-              <div class="operation-cell">
+                {{ rowData.node_name }}
+              </span>
+              <span
+                v-else-if="column.key === 'controlled_by'"
+                class="pod-cell-ellipsis"
+                data-tip="overflow"
+              >
+                <el-tag
+                  v-if="rowData.controlled_by"
+                  size="small"
+                  effect="plain"
+                  disable-transitions
+                >
+                  {{ rowData.controlled_by }}
+                </el-tag>
+                <template v-else>-</template>
+              </span>
+              <span
+                v-else-if="column.key === 'creation_timestamp'"
+                class="pod-cell-ellipsis"
+                data-tip="overflow"
+              >
+                {{ rowData.creationText }}
+              </span>
+              <div
+                v-else-if="column.key === 'operation'"
+                class="operation-cell"
+              >
                 <el-button
                   type="warning"
                   size="small"
                   :disabled="!searchForm.env"
                   plain
-                  @click="handleViewEvents(podScope.row)"
+                  @click="handleViewEvents(rowData)"
                 >
                   事件
                 </el-button>
@@ -402,157 +330,27 @@
                   size="small"
                   :disabled="!searchForm.env"
                   plain
-                  @click="handleViewAlarmDetail(podScope.row)"
+                  @click="handleViewAlarmDetail(rowData)"
                 >
                   告警
                 </el-button>
-                <!-- 菜单打开时才渲染:默认每行常驻一份,行多了首屏和刷新都慢 -->
-                <el-dropdown class="operation-dropdown" :persistent="false">
-                  <el-button type="primary" size="small"> 操作 </el-button>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item
-                        @click="
-                          askAI(
-                            podQuestion(
-                              searchForm.env,
-                              podScope.row.namespace,
-                              podScope.row.name,
-                              deploymentOfPod(
-                                podScope.row.name,
-                                podScope.row.controlled_by
-                              )
-                            )
-                          )
-                        "
-                        >问 AI</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.shell', searchForm.env)"
-                        @click="
-                          openPodShell({
-                            env: searchForm.env,
-                            namespace: podScope.row.namespace,
-                            pod: podScope.row.name
-                          })
-                        "
-                        >终端</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        @click="
-                          handleEditPod(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >编辑</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        @click="
-                          handleViewLogs(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name,
-                            deploymentOfPod(
-                              podScope.row.name,
-                              podScope.row.controlled_by
-                            ),
-                            podScope.row.containers
-                          )
-                        "
-                        >日志</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.isolate', searchForm.env)"
-                        @click="
-                          handleModifyPod(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name,
-                            deploymentOfPod(
-                              podScope.row.name,
-                              podScope.row.controlled_by
-                            ),
-                            podScope.row.controlled_by
-                          )
-                        "
-                        >隔离</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.delete', searchForm.env)"
-                        @click="
-                          handleDeletePod(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >删除</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.jvm', searchForm.env)"
-                        @click="
-                          handleAutoDump(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >Dump</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.jvm', searchForm.env)"
-                        @click="
-                          handleAutoJstack(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >Jstack</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.jvm', searchForm.env)"
-                        @click="
-                          handleAutoJfr(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >JFR</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('pod.jvm', searchForm.env)"
-                        @click="
-                          handleAutoJvmMem(
-                            searchForm.env,
-                            podScope.row.namespace,
-                            podScope.row.name
-                          )
-                        "
-                        >JVM</el-dropdown-item
-                      >
-                      <el-dropdown-item
-                        :disabled="!can('config.view', searchForm.env)"
-                        @click="
-                          runtimeConfigRef?.open({
-                            env: searchForm.env,
-                            namespace: podScope.row.namespace,
-                            pod: podScope.row.name,
-                            containers: podScope.row.containers
-                          })
-                        "
-                        >获取运行配置</el-dropdown-item
-                      >
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
+                <!-- 下拉菜单全表共用一个(见 openRowMenu) -->
+                <el-button
+                  type="primary"
+                  size="small"
+                  data-menu
+                  :data-row="rowIndex"
+                  @click="onRowMenuClick"
+                >
+                  操作
+                </el-button>
               </div>
             </template>
-          </el-table-column>
-        </el-table>
+            <template #empty>
+              <div class="pod-table-empty">请先选择查询条件并点击查询</div>
+            </template>
+          </el-table-v2>
+        </div>
         <div class="table-pagination">
           <el-pagination
             background
@@ -567,6 +365,88 @@
         </div>
       </el-card>
     </div>
+
+    <!-- 表格里共用的一个提示框:被截断的文字、异常状态的原因、容器详情(见 onTableMouseOver) -->
+    <el-tooltip
+      :visible="tip.visible"
+      :virtual-ref="tipTarget"
+      virtual-triggering
+      placement="top"
+      effect="dark"
+      :persistent="false"
+    >
+      <template #content>
+        <div @mouseenter="keepTip" @mouseleave="hideTip">
+          <div v-if="tip.kind === 'status'" class="status-tooltip">
+            <div>status_reason: {{ tip.row?.status_reason || "-" }}</div>
+            <div>status_message: {{ tip.row?.status_message || "-" }}</div>
+          </div>
+          <pre v-else-if="tip.kind === 'container'" class="container-tooltip">{{
+            tip.text
+          }}</pre>
+          <template v-else>{{ tip.text }}</template>
+        </div>
+      </template>
+    </el-tooltip>
+
+    <!-- 各行「操作」共用的下拉菜单:每行一个 el-dropdown 时滚动表格明显掉帧(见 openRowMenu) -->
+    <el-dropdown
+      ref="rowMenuRef"
+      class="pod-row-menu"
+      virtual-triggering
+      :virtual-ref="rowMenuTarget"
+      :persistent="false"
+      @command="runRowAction"
+      @visible-change="rowMenuVisible = $event"
+    >
+      <template #dropdown>
+        <el-dropdown-menu>
+          <el-dropdown-item command="ai">问 AI</el-dropdown-item>
+          <el-dropdown-item
+            command="shell"
+            :disabled="!can('pod.shell', searchForm.env)"
+            >终端</el-dropdown-item
+          >
+          <el-dropdown-item command="edit">编辑</el-dropdown-item>
+          <el-dropdown-item command="logs">日志</el-dropdown-item>
+          <el-dropdown-item
+            command="isolate"
+            :disabled="!can('pod.isolate', searchForm.env)"
+            >隔离</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="delete"
+            :disabled="!can('pod.delete', searchForm.env)"
+            >删除</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="dump"
+            :disabled="!can('pod.jvm', searchForm.env)"
+            >Dump</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="jstack"
+            :disabled="!can('pod.jvm', searchForm.env)"
+            >Jstack</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="jfr"
+            :disabled="!can('pod.jvm', searchForm.env)"
+            >JFR</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="jvm"
+            :disabled="!can('pod.jvm', searchForm.env)"
+            >JVM</el-dropdown-item
+          >
+          <el-dropdown-item
+            command="config"
+            :disabled="!can('config.view', searchForm.env)"
+            >获取运行配置</el-dropdown-item
+          >
+        </el-dropdown-menu>
+      </template>
+    </el-dropdown>
 
     <el-dialog
       v-model="createDialogVisible"
@@ -755,8 +635,15 @@ import {
   shallowRef,
   watch
 } from "vue";
-import { ElMessage, ElMessageBox } from "element-plus";
-import type { TableInstance } from "element-plus";
+import {
+  ElMessage,
+  ElMessageBox,
+  ElTableV2,
+  TableV2FixedDir,
+  TableV2SortOrder
+} from "element-plus";
+import type { CheckboxValueType } from "element-plus";
+import { useEventListener, useResizeObserver } from "@vueuse/core";
 import { Refresh } from "@element-plus/icons-vue";
 import dayjs from "dayjs";
 import { getAgentNames } from "@/api/istio";
@@ -792,6 +679,7 @@ import RuntimeConfigDialog from "@/views/monit/components/RuntimeConfigDialog.vu
 import type * as Monaco from "monaco-editor";
 import { useMonacoLoader } from "../utils/useMonacoLoader";
 import { usePageKeepAlive } from "../utils/usePageKeepAlive";
+import { layoutColumns, type PodColumnSpec } from "./table-layout";
 import * as yaml from "js-yaml";
 import { YAMLException } from "js-yaml";
 
@@ -809,6 +697,8 @@ interface SearchForm {
 // 载入时算好的派生字段:排序用的创建时间戳、显示用的创建时间、排好序的容器,
 // 不在比较函数 / 模板里每次重新 new Date、排序
 interface PodRow extends PodItem {
+  /** 表格的行 key:命名空间/名称 */
+  podKey: string;
   creationTime: number;
   creationText: string;
   sortedContainers: PodContainerStatus[];
@@ -832,8 +722,6 @@ const nsOptions = ref<string[]>([]);
 const nsRefreshing = ref(false);
 // 列表只整体替换、不改行里的字段:不做深层响应式(几千个 Pod 时过滤、排序都要逐个访问)
 const tableData = shallowRef<PodRow[]>([]);
-const tableRef = ref<TableInstance>();
-const selectedPods = ref<PodRow[]>([]);
 const batchDeleting = ref(false);
 const loading = ref(false);
 const appliedKeyword = ref("");
@@ -843,8 +731,6 @@ const lastFetchedNamespace = ref<string | null>(null);
 const pageSizeOptions = [50, 100, 200];
 const pageSize = ref<number>(pageSizeOptions[0]);
 const currentPage = ref(1);
-// 固定的 row-key 函数:写成模板里的箭头函数时,每次重新渲染都是新函数,表格会整表重算
-const getPodRowKey = (row: PodItem) => `${row.namespace}-${row.name}`;
 const resetPagination = () => {
   currentPage.value = 1;
 };
@@ -914,17 +800,6 @@ const filteredTableData = computed(() => {
     );
   });
 });
-
-const clearTableSelection = () => {
-  selectedPods.value = [];
-  nextTick(() => {
-    tableRef.value?.clearSelection();
-  });
-};
-
-const handleSelectionChange = (selection: PodRow[]) => {
-  selectedPods.value = selection;
-};
 
 const handleViewEvents = (pod: PodItem) => {
   if (!searchForm.env) {
@@ -1028,6 +903,7 @@ const getSortedContainers = (containers: PodContainerStatus[] = []) => {
 
 const toPodRow = (pod: PodItem): PodRow =>
   Object.assign(pod, {
+    podKey: `${pod.namespace}/${pod.name}`,
     creationTime: pod.creation_timestamp
       ? new Date(pod.creation_timestamp).getTime()
       : 0,
@@ -1068,11 +944,6 @@ type SortOrder = "ascending" | "descending" | null;
 
 const DEFAULT_SORT_FIELD = "creation_timestamp";
 const DEFAULT_SORT_ORDER: Exclude<SortOrder, null> = "descending";
-
-const tableDefaultSort = {
-  prop: DEFAULT_SORT_FIELD,
-  order: DEFAULT_SORT_ORDER
-};
 
 const sortField = ref<string>(DEFAULT_SORT_FIELD);
 const sortOrder = ref<SortOrder>(DEFAULT_SORT_ORDER);
@@ -1127,6 +998,333 @@ const paginatedTableData = computed(() => {
   return sortedTableData.value.slice(start, end);
 });
 
+// ---------------------------------------------------------------- 勾选
+// 只在当前页内有效:翻页、换每页条数、重新查询时清空(同原来的 el-table)
+const selectedKeys = shallowRef<Set<string>>(new Set());
+const selectedPods = computed(() =>
+  paginatedTableData.value.filter(row => selectedKeys.value.has(row.podKey))
+);
+const allSelected = computed(
+  () =>
+    paginatedTableData.value.length > 0 &&
+    selectedPods.value.length === paginatedTableData.value.length
+);
+const partSelected = computed(
+  () => selectedPods.value.length > 0 && !allSelected.value
+);
+
+const clearTableSelection = () => {
+  if (selectedKeys.value.size) selectedKeys.value = new Set();
+};
+
+const toggleRow = (row: PodRow, checked: CheckboxValueType) => {
+  const next = new Set(selectedKeys.value);
+  if (checked) next.add(row.podKey);
+  else next.delete(row.podKey);
+  selectedKeys.value = next;
+};
+
+const toggleAll = (checked: CheckboxValueType) => {
+  selectedKeys.value = checked
+    ? new Set(paginatedTableData.value.map(row => row.podKey))
+    : new Set();
+};
+
+// ---------------------------------------------------------------- 虚拟表格的列和宽高
+// 虚拟滚动按固定行高算位置:单元格内容都排成一行,列宽给创建时间、三个操作按钮留够
+const ROW_HEIGHT = 42;
+// 没有数据时提示文字那一栏的高度(同 el-table 的空状态)
+const EMPTY_HEIGHT = 60;
+// 横向滚动条的高度(table-v2 的 hScrollbarSize 默认值),要横向滚动时给它留出来
+const H_SCROLLBAR_SIZE = 6;
+// 表格下沿到窗口底部留的高度:分页(32)+ 分页上边距(12)+ 卡片下内边距(20)+ 页面底部留白
+const TABLE_BOTTOM_GAP = 80;
+// 窗口很矮时表格至少这么高
+const MIN_TABLE_HEIGHT = 300;
+
+const NORMAL_STATUS = new Set(["Pending", "Running", "Succeeded"]);
+
+// 1600 宽的屏幕上各列刚好排下(不用横向滚动);屏幕更宽时多出来的宽度大部分给 Pod 名称
+const POD_COLUMNS: (PodColumnSpec & {
+  title: string;
+  align?: "left" | "center";
+  sortable?: boolean;
+})[] = [
+  { key: "selection", title: "", width: 48 },
+  {
+    key: "namespace",
+    title: "命名空间",
+    minWidth: 100,
+    grow: 1,
+    sortable: true
+  },
+  { key: "name", title: "Pod名称", minWidth: 180, grow: 3, sortable: true },
+  { key: "status", title: "状态", width: 100, sortable: true },
+  { key: "pod_ip", title: "Pod IP", minWidth: 100, grow: 1, sortable: true },
+  { key: "restart_count", title: "重启", width: 80, sortable: true },
+  {
+    key: "containers",
+    title: "容器状态",
+    width: 110,
+    align: "left",
+    sortable: true
+  },
+  { key: "current_cpu_cores", title: "CPU(核)", width: 100, sortable: true },
+  { key: "current_memory_mb", title: "内存(MB)", width: 100, sortable: true },
+  { key: "node_name", title: "节点IP", minWidth: 100, grow: 1, sortable: true },
+  {
+    key: "controlled_by",
+    title: "控制器",
+    minWidth: 100,
+    grow: 1,
+    sortable: true
+  },
+  { key: "creation_timestamp", title: "创建时间", width: 125, sortable: true },
+  { key: "operation", title: "操作", width: 184 }
+];
+
+const tableWrapRef = ref<HTMLElement>();
+const tableV2Ref = ref<{ scrollToTop: (scrollTop: number) => void }>();
+const tableWidth = ref(0);
+const viewportHeight = ref(window.innerHeight);
+const tableTop = ref(0);
+
+// keep-alive 停用时页面是 display: none,量到的宽度是 0:不更新,回来时宽度没变就不用重排
+useResizeObserver(tableWrapRef, entries => {
+  const width = Math.floor(entries[0].contentRect.width);
+  if (width > 0) tableWidth.value = width;
+});
+
+/** 表格顶部在页面里的位置(按页面没有滚动时算),用来算表格最多能多高 */
+const measureTableTop = () => {
+  const el = tableWrapRef.value;
+  if (!el?.offsetParent) return;
+  const scroller = el.closest(".el-scrollbar__wrap");
+  tableTop.value = Math.round(
+    el.getBoundingClientRect().top + (scroller?.scrollTop ?? 0)
+  );
+};
+
+useEventListener(window, "resize", () => {
+  viewportHeight.value = window.innerHeight;
+  measureTableTop();
+});
+onMounted(() => nextTick(measureTableTop));
+
+const columnLayout = computed(() =>
+  layoutColumns(POD_COLUMNS, tableWidth.value)
+);
+
+const tableColumns = computed(() => {
+  const { widths, overflow } = columnLayout.value;
+  return POD_COLUMNS.map(column => ({
+    key: column.key,
+    title: column.title,
+    width: widths[column.key],
+    align: column.align ?? "center",
+    sortable: column.sortable,
+    // 要横向滚动时把操作列固定在右边
+    fixed:
+      overflow && column.key === "operation" ? TableV2FixedDir.RIGHT : undefined
+  }));
+});
+
+// 行少时按内容的高度;行多时最高到窗口底部,在表格里滚动
+const tableHeight = computed(() => {
+  const rows = paginatedTableData.value.length;
+  const content =
+    ROW_HEIGHT +
+    (rows ? rows * ROW_HEIGHT : EMPTY_HEIGHT) +
+    (columnLayout.value.overflow ? H_SCROLLBAR_SIZE : 0);
+  const max = Math.max(
+    MIN_TABLE_HEIGHT,
+    viewportHeight.value - tableTop.value - TABLE_BOTTOM_GAP
+  );
+  return Math.min(content, max);
+});
+
+// 斑马纹;最后一行去掉下边框(和表格外框重叠)
+const rowClass = ({ rowIndex }: { rowIndex: number }) => {
+  const striped = rowIndex % 2 ? "is-striped" : "";
+  return rowIndex === paginatedTableData.value.length - 1
+    ? `${striped} is-last`
+    : striped;
+};
+
+// 换页、换每页条数、排序、过滤后回到表格顶部(重新查询、刷新时停在原处)
+watch([currentPage, pageSize, sortField, sortOrder, appliedKeyword], () => {
+  tableV2Ref.value?.scrollToTop(0);
+});
+
+// ---------------------------------------------------------------- 表格里共用的提示框
+// 原来每个异常状态、每个容器、每个可能被截断的单元格各挂一个 el-tooltip;
+// 改成表格上的一个事件委托:鼠标移到带 data-tip 的元素上时,把这一个提示框指过去
+type TipKind = "text" | "status" | "container";
+const tipTarget = shallowRef<HTMLElement>();
+const tip = reactive({
+  visible: false,
+  kind: "text" as TipKind,
+  text: "",
+  row: null as PodRow | null
+});
+let tipHideTimer: ReturnType<typeof setTimeout> | undefined;
+
+const showTip = (
+  el: HTMLElement,
+  kind: TipKind,
+  text: string,
+  row: PodRow | null = null
+) => {
+  clearTimeout(tipHideTimer);
+  tip.kind = kind;
+  tip.text = text;
+  tip.row = row;
+  tipTarget.value = el;
+  tip.visible = true;
+};
+
+const hideTipNow = () => {
+  clearTimeout(tipHideTimer);
+  if (tip.visible) tip.visible = false;
+};
+
+/** 稍等再收起:鼠标从单元格移到提示框上时不收(可以选中里面的文字) */
+const hideTip = () => {
+  clearTimeout(tipHideTimer);
+  if (tip.visible) tipHideTimer = setTimeout(hideTipNow, 100);
+};
+
+const keepTip = () => clearTimeout(tipHideTimer);
+
+// ---------------------------------------------------------------- 「操作」下拉菜单(全表共用一个)
+// 每行一个 el-dropdown 时,滚动表格要不停地创建、销毁这些组件,掉帧明显;改成一个 virtual-triggering
+// 的 el-dropdown:鼠标移到(或点)哪一行的「操作」上,就指到那个按钮打开
+const rowMenuRef = ref<{ handleOpen: () => void; handleClose: () => void }>();
+const rowMenuTarget = shallowRef<HTMLElement>();
+const rowMenuRow = shallowRef<PodRow | null>(null);
+const rowMenuVisible = ref(false);
+
+/**
+ * 把菜单指到这个「操作」按钮上打开(和原来一样等 show-timeout 才出来)。
+ * 指过去之后 el-dropdown 会在按钮上挂 mouseenter / mouseleave,之后的移入移出它自己处理
+ */
+const openRowMenu = (el: HTMLElement) => {
+  if (el !== rowMenuTarget.value) {
+    rowMenuRow.value = paginatedTableData.value[Number(el.dataset.row)] ?? null;
+    rowMenuTarget.value = el;
+  }
+  nextTick(() => rowMenuRef.value?.handleOpen());
+};
+
+const onRowMenuClick = (event: MouseEvent) => {
+  openRowMenu(event.currentTarget as HTMLElement);
+};
+
+const closeRowMenu = () => {
+  if (rowMenuVisible.value) rowMenuRef.value?.handleClose();
+};
+
+const runRowAction = (command: string | number | object) => {
+  const row = rowMenuRow.value;
+  if (!row) return;
+  const env = searchForm.env;
+  const deployment = deploymentOfPod(row.name, row.controlled_by);
+  switch (command) {
+    case "ai":
+      askAI(podQuestion(env, row.namespace, row.name, deployment));
+      break;
+    case "shell":
+      openPodShell({ env, namespace: row.namespace, pod: row.name });
+      break;
+    case "edit":
+      handleEditPod(env, row.namespace, row.name);
+      break;
+    case "logs":
+      handleViewLogs(env, row.namespace, row.name, deployment, row.containers);
+      break;
+    case "isolate":
+      handleModifyPod(
+        env,
+        row.namespace,
+        row.name,
+        deployment,
+        row.controlled_by
+      );
+      break;
+    case "delete":
+      handleDeletePod(env, row.namespace, row.name);
+      break;
+    case "dump":
+      handleAutoDump(env, row.namespace, row.name);
+      break;
+    case "jstack":
+      handleAutoJstack(env, row.namespace, row.name);
+      break;
+    case "jfr":
+      handleAutoJfr(env, row.namespace, row.name);
+      break;
+    case "jvm":
+      handleAutoJvmMem(env, row.namespace, row.name);
+      break;
+    case "config":
+      runtimeConfigRef.value?.open({
+        env,
+        namespace: row.namespace,
+        pod: row.name,
+        containers: row.containers
+      });
+      break;
+  }
+};
+
+// 滚动时行会被回收重建:提示框、菜单都收起来
+const onTableScroll = () => {
+  hideTipNow();
+  closeRowMenu();
+};
+
+const onTableMouseOver = (event: MouseEvent) => {
+  const menuEl = (event.target as Element | null)?.closest<HTMLElement>(
+    "[data-menu]"
+  );
+  if (menuEl && menuEl !== rowMenuTarget.value) openRowMenu(menuEl);
+  const el = (event.target as Element | null)?.closest<HTMLElement>(
+    "[data-tip]"
+  );
+  if (!el) {
+    hideTip();
+    return;
+  }
+  if (el === tipTarget.value && tip.visible) {
+    keepTip();
+    return;
+  }
+  const row = paginatedTableData.value[Number(el.dataset.row)] ?? null;
+  if (el.dataset.tip === "status") {
+    showTip(el, "status", "", row);
+  } else if (el.dataset.tip === "container") {
+    const container = row?.sortedContainers[Number(el.dataset.index)];
+    if (container) showTip(el, "container", formatContainerInfo(container));
+    else hideTip();
+  } else if (el.scrollWidth > el.clientWidth) {
+    // 同原来的 show-overflow-tooltip:内容被截断时才提示
+    showTip(el, "text", el.textContent?.trim() ?? "");
+  } else {
+    hideTip();
+  }
+};
+
+// 换了数据:不在当前页的行不再算勾选(原来的 el-table 换数据时也会去掉),提示框收起
+watch(paginatedTableData, rows => {
+  hideTipNow();
+  closeRowMenu();
+  if (!selectedKeys.value.size) return;
+  const keys = new Set(rows.map(row => row.podKey));
+  const kept = [...selectedKeys.value].filter(key => keys.has(key));
+  if (kept.length !== selectedKeys.value.size)
+    selectedKeys.value = new Set(kept);
+});
+
 watch(pageSize, () => {
   resetPagination();
   clearTableSelection();
@@ -1166,8 +1364,37 @@ const handleSortChange = ({
 const clearSortState = () => {
   sortField.value = DEFAULT_SORT_FIELD;
   sortOrder.value = DEFAULT_SORT_ORDER;
-  nextTick(() => {
-    tableRef.value?.sort?.(DEFAULT_SORT_FIELD, DEFAULT_SORT_ORDER);
+};
+
+// 表头的排序标记(箭头由表头插槽自己画,和原来 el-table 的上下双箭头一样)
+const tableSortBy = computed(() => ({
+  key: sortOrder.value ? sortField.value : "",
+  order:
+    sortOrder.value === "ascending"
+      ? TableV2SortOrder.ASC
+      : TableV2SortOrder.DESC
+}));
+
+/** 点表头:换一列从升序开始;同一列 升序 → 降序 → 不排序(同 el-table) */
+const onColumnSort = ({ key }: { key: string | number | symbol }) => {
+  const prop = String(key);
+  let order: SortOrder = "ascending";
+  if (sortField.value === prop) {
+    if (sortOrder.value === "ascending") order = "descending";
+    else if (sortOrder.value === "descending") order = null;
+  }
+  handleSortChange({ prop, order });
+};
+
+/** 点表头里的上 / 下箭头:按这个方向排,已经是这个方向时取消排序(同 el-table) */
+const sortByCaret = (
+  key: string | number | symbol,
+  order: Exclude<SortOrder, null>
+) => {
+  const prop = String(key);
+  handleSortChange({
+    prop,
+    order: sortField.value === prop && sortOrder.value === order ? null : order
   });
 };
 
@@ -2305,6 +2532,8 @@ const syncSearchFromStore = async () => {
 // 页面开了 keep-alive:离开时关掉弹窗(日志、运行配置弹窗由子组件自己关),回来时同步集群 / 命名空间
 usePageKeepAlive({
   onLeave() {
+    hideTipNow();
+    closeRowMenu();
     createDialogVisible.value = false;
     createUpdateMethodDialogVisible.value = false;
     editDialogVisible.value = false;
@@ -2312,6 +2541,7 @@ usePageKeepAlive({
     resultDialogVisible.value = false;
   },
   onReturn() {
+    measureTableTop();
     syncSearchFromStore();
   }
 });
@@ -2366,12 +2596,9 @@ watch(editDialogVisible, visible => {
 
 .containers-cell {
   display: flex;
-  flex-direction: column;
-}
-
-.container-emojis {
-  flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px;
+  align-items: center;
+  overflow: hidden;
 }
 
 .text-disabled {
@@ -2520,7 +2747,117 @@ watch(editDialogVisible, visible => {
   margin-left: 0;
 }
 
-.operation-dropdown {
+/* 共用下拉菜单:菜单挂在 body 上,组件自己的根元素(空的)不占位置 */
+.pod-row-menu {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* 虚拟表格:按原来 el-table 的 border + stripe 外观画外框、竖线、斑马纹、表头 */
+.pod-table-wrap {
+  min-height: 1px;
+  color: var(--el-table-text-color, var(--el-text-color-regular));
+  border: 1px solid var(--el-border-color-lighter);
+}
+
+.pod-table-wrap :deep(.el-table-v2__header-cell) {
+  padding: 0 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-right: var(--el-table-border);
+}
+
+.pod-table-wrap :deep(.el-table-v2__row-cell) {
+  padding: 0 12px;
+  border-right: var(--el-table-border);
+}
+
+.pod-table-wrap :deep(.el-table-v2__header-cell:last-child),
+.pod-table-wrap :deep(.el-table-v2__row-cell:last-child) {
+  border-right: none;
+}
+
+.pod-table-wrap :deep(.el-table-v2__row.is-last) {
+  border-bottom: none;
+}
+
+.pod-table-wrap :deep(.el-table-v2__row.is-striped) {
+  background-color: var(--el-fill-color-lighter);
+}
+
+.pod-table-wrap :deep(.el-table-v2__row.is-hovered),
+.pod-table-wrap :deep(.el-table-v2__row:hover) {
+  background-color: var(--el-table-row-hover-bg-color);
+}
+
+/* 排序箭头由表头插槽画(同 el-table 的上下双箭头),隐藏 table-v2 自带的单箭头 */
+.pod-table-wrap :deep(.el-table-v2__sort-icon) {
+  display: none !important;
+}
+
+.caret-wrapper {
+  position: relative;
+  display: inline-flex;
   flex-shrink: 0;
+  flex-direction: column;
+  align-items: center;
+  width: 24px;
+  height: 14px;
+  overflow: initial;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.sort-caret {
+  position: absolute;
+  left: 7px;
+  width: 0;
+  height: 0;
+  border: 5px solid transparent;
+}
+
+.sort-caret.ascending {
+  top: -5px;
+  border-bottom-color: var(--el-text-color-placeholder);
+}
+
+.sort-caret.descending {
+  bottom: -3px;
+  border-top-color: var(--el-text-color-placeholder);
+}
+
+.caret-wrapper.ascending .sort-caret.ascending {
+  border-bottom-color: var(--el-color-primary);
+}
+
+.caret-wrapper.descending .sort-caret.descending {
+  border-top-color: var(--el-color-primary);
+}
+
+.pod-cell-ellipsis {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Pod 名称太长时省略前面的部分(后缀更好区分) */
+.pod-name-cell {
+  width: 100%;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+}
+
+.pod-table-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 60px;
+  color: var(--el-text-color-secondary);
 }
 </style>
