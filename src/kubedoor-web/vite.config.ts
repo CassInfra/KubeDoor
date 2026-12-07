@@ -77,6 +77,17 @@ export default ({ mode }: ConfigEnv): UserConfigExport => {
         }
       }
     },
+    // Web Worker(Monaco 编辑器的 worker,见 utils/monaco.ts)单独打包,默认输出到 assets/;
+    // 和其他 js 一样放 static/js,文件名带 hash,nginx 按 /static/ 长期缓存
+    worker: {
+      rolldownOptions: {
+        output: {
+          entryFileNames: "static/js/[name]-[hash].js",
+          chunkFileNames: "static/js/[name]-[hash].js",
+          assetFileNames: "static/[ext]/[name]-[hash].[ext]"
+        }
+      }
+    },
     define: {
       __INTLIFY_PROD_DEVTOOLS__: false,
       __APP_INFO__: JSON.stringify(__APP_INFO__)

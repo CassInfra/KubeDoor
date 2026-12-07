@@ -4,9 +4,11 @@
  * Corefile 按 caddy v1 的写法着色:server 块地址、插件名(块里每行的第一个词)、注释、IP、域名、字符串;
  * hosts 格式(k3s 的 NodeHosts 这类)只有注释、IP 和主机名。两种都把 # 设成行注释,Ctrl+/ 可以注释 / 取消注释选中的行
  *
- * 这里只引 Monaco 的类型:编辑框拿到按需加载的 Monaco 后调用 setupMonaco(monaco) 注册一次
+ * 这里只引 Monaco 的类型:编辑框拿到按需加载的 Monaco 后调用 setupMonaco(monaco) 注册一次。
+ * data 里的 .json 文件用 utils/monaco.ts 的 JSON 着色
  */
 import type * as Monaco from "monaco-editor";
+import { JSON_LANGUAGE, registerJsonLanguage } from "@/utils/monaco";
 
 // Monaco 的主题是全局的:编辑框打开时切到黑底,关闭时换回其他页面编辑器用的 vs-dark
 export const BLACK_THEME = "kubedoor-black";
@@ -68,7 +70,7 @@ const HOSTS: Monaco.languages.IMonarchLanguage = {
 
 let ready = false;
 
-/** 注册黑底主题和 corefile / hosts 两种着色;多次调用只注册一次 */
+/** 注册黑底主题和 corefile / hosts / JSON 三种着色;多次调用只注册一次 */
 export function setupMonaco(monaco: typeof Monaco) {
   if (ready) return;
   ready = true;
@@ -81,6 +83,7 @@ export function setupMonaco(monaco: typeof Monaco) {
       "editorGutter.background": "#000000"
     }
   });
+  registerJsonLanguage(monaco);
   monaco.languages.register({ id: "corefile" });
   monaco.languages.setMonarchTokensProvider("corefile", COREFILE);
   monaco.languages.setLanguageConfiguration("corefile", {
@@ -108,6 +111,6 @@ export function languageOf(name: string): string {
     return "corefile";
   if (/hosts/i.test(name)) return "hosts";
   if (/\.ya?ml$/i.test(name)) return "yaml";
-  if (/\.json$/i.test(name)) return "json";
+  if (/\.json$/i.test(name)) return JSON_LANGUAGE;
   return "plaintext";
 }

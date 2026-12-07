@@ -2,7 +2,12 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import type * as Monaco from "monaco-editor";
-import { loadMonaco, type MonacoApi } from "@/utils/monaco";
+import {
+  JSON_LANGUAGE,
+  loadMonaco,
+  registerJsonLanguage,
+  type MonacoApi
+} from "@/utils/monaco";
 
 defineOptions({ name: "JsonView" });
 
@@ -25,11 +30,7 @@ const props = withDefaults(
 // 创建时切到黑底,销毁时换回其他编辑器(对比、YAML 编辑)用的 vs-dark
 const THEME = "kubedoor-black";
 
-// 不用 Monaco 自带的 json:它的折叠、校验、悬浮提示都要 web worker,项目里没配 MonacoEnvironment,会一直报错。
-// 这里注册一个只负责着色的语言;折叠按缩进,JSON.stringify 缩进过的文本按缩进折叠就是按层级折叠
-const LANGUAGE = "kubedoor-json";
-
-/** Monaco 按需加载:拿到之后再定义主题、注册着色(语言只注册一次) */
+/** Monaco 按需加载:拿到之后再定义主题、注册 JSON 着色(语言只注册一次) */
 function setupLanguage(monaco: MonacoApi) {
   monaco.editor.defineTheme(THEME, {
     base: "vs-dark",
@@ -40,36 +41,7 @@ function setupLanguage(monaco: MonacoApi) {
       "editorGutter.background": "#000000"
     }
   });
-  if (monaco.languages.getLanguages().some(item => item.id === LANGUAGE)) {
-    return;
-  }
-  monaco.languages.register({ id: LANGUAGE });
-  monaco.languages.setLanguageConfiguration(LANGUAGE, {
-    brackets: [
-      ["{", "}"],
-      ["[", "]"]
-    ]
-  });
-  // token 都带 .json 后缀,直接用上 vs-dark 里 JSON 的配色:键浅蓝、字符串橙色、数字浅绿;
-  // true / false / null 用 constant(蓝色),和字符串区分开
-  monaco.languages.setMonarchTokensProvider(LANGUAGE, {
-    tokenPostfix: ".json",
-    brackets: [
-      { open: "{", close: "}", token: "delimiter.bracket" },
-      { open: "[", close: "]", token: "delimiter.array" }
-    ],
-    tokenizer: {
-      root: [
-        [/\s+/, "white"],
-        [/"(?:[^"\\]|\\.)*"(?=\s*:)/, "string.key"],
-        [/"(?:[^"\\]|\\.)*"/, "string.value"],
-        [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, "number"],
-        [/\b(?:true|false|null)\b/, "constant"],
-        [/[{}[\]]/, "@brackets"],
-        [/[,:]/, "delimiter"]
-      ]
-    }
-  });
+  registerJsonLanguage(monaco);
 }
 
 const container = ref<HTMLElement>();
@@ -93,7 +65,7 @@ onMounted(async () => {
   monaco = api;
   editor = api.editor.create(container.value, {
     value: props.value,
-    language: LANGUAGE,
+    language: JSON_LANGUAGE,
     theme: THEME,
     readOnly: true,
     domReadOnly: true,

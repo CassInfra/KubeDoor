@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type * as Monaco from "monaco-editor";
-import { type MonacoApi, loadMonaco } from "@/utils/monaco";
+import {
+  JSON_LANGUAGE,
+  type MonacoApi,
+  loadMonaco,
+  registerJsonLanguage
+} from "@/utils/monaco";
 import type { MarkerRange } from "../rules-utils";
 
 defineOptions({ name: "EventRulesJsonEditor" });
@@ -27,13 +32,11 @@ const emit = defineEmits<{
   (e: "save"): void;
 }>();
 
-// 主题、语言和 src/components/JsonView.vue 同名同内容(谁先定义都一样)。Monaco 的主题是全局的:
+// 主题和 src/components/JsonView.vue 同名同内容(谁先定义都一样)。Monaco 的主题是全局的:
 // 创建时切到黑底,销毁时换回其他编辑器(对比、YAML 编辑)用的 vs-dark
 const THEME = "kubedoor-black";
-// 不用 Monaco 自带的 json:它的折叠、校验、悬浮提示都要 web worker,项目里没配 MonacoEnvironment
-const LANGUAGE = "kubedoor-json";
 
-/** Monaco 按需加载后定义主题、注册语言 */
+/** Monaco 按需加载后定义主题、注册 JSON 着色(和 JsonView 共用,含输入时自动补全括号、引号) */
 function defineThemeAndLanguage(monaco: MonacoApi) {
   monaco.editor.defineTheme(THEME, {
     base: "vs-dark",
@@ -44,59 +47,10 @@ function defineThemeAndLanguage(monaco: MonacoApi) {
       "editorGutter.background": "#000000"
     }
   });
-  if (monaco.languages.getLanguages().some(item => item.id === LANGUAGE)) {
-    return;
-  }
-  monaco.languages.register({ id: LANGUAGE });
-  monaco.languages.setLanguageConfiguration(LANGUAGE, {
-    brackets: [
-      ["{", "}"],
-      ["[", "]"]
-    ]
-  });
-  monaco.languages.setMonarchTokensProvider(LANGUAGE, {
-    tokenPostfix: ".json",
-    brackets: [
-      { open: "{", close: "}", token: "delimiter.bracket" },
-      { open: "[", close: "]", token: "delimiter.array" }
-    ],
-    tokenizer: {
-      root: [
-        [/\s+/, "white"],
-        [/"(?:[^"\\]|\\.)*"(?=\s*:)/, "string.key"],
-        [/"(?:[^"\\]|\\.)*"/, "string.value"],
-        [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, "number"],
-        [/\b(?:true|false|null)\b/, "constant"],
-        [/[{}[\]]/, "@brackets"],
-        [/[,:]/, "delimiter"]
-      ]
-    }
-  });
+  registerJsonLanguage(monaco);
 }
 
 const OWNER = "event-alert-rules";
-// 输入时自动补全成对的括号和引号(只读的 JsonView 用不到,这里补上;全局只设一次)
-let editingConfigured = false;
-function configureEditing(monaco: MonacoApi) {
-  if (editingConfigured) return;
-  editingConfigured = true;
-  monaco.languages.setLanguageConfiguration(LANGUAGE, {
-    brackets: [
-      ["{", "}"],
-      ["[", "]"]
-    ],
-    autoClosingPairs: [
-      { open: "{", close: "}" },
-      { open: "[", close: "]" },
-      { open: '"', close: '"', notIn: ["string"] }
-    ],
-    surroundingPairs: [
-      { open: "{", close: "}" },
-      { open: "[", close: "]" },
-      { open: '"', close: '"' }
-    ]
-  });
-}
 
 const container = ref<HTMLElement>();
 /** Monaco 按需加载:真的要下载时才显示加载中(已加载过的话马上就能建好,不闪遮罩) */
@@ -131,8 +85,7 @@ onMounted(async () => {
     if (unmounted || !container.value) return;
     monaco = api;
     defineThemeAndLanguage(api);
-    configureEditing(api);
-    model = api.editor.createModel(props.modelValue, LANGUAGE);
+    model = api.editor.createModel(props.modelValue, JSON_LANGUAGE);
     model.updateOptions({ tabSize: 2, insertSpaces: true });
     model.onDidChangeContent(() => {
       const value = model?.getValue() ?? "";
