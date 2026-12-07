@@ -64,7 +64,8 @@ export default ({ mode }: ConfigEnv): UserConfigExport => {
       sourcemap: false,
       // 消除打包大小超过500kb警告
       chunkSizeWarningLimit: 4000,
-      rollupOptions: {
+      // Vite 8 起打包器是 Rolldown,配置项名从 rollupOptions 改成 rolldownOptions
+      rolldownOptions: {
         input: {
           index: pathResolve("./index.html", import.meta.url)
         },

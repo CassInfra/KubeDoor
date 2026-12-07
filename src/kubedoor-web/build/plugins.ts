@@ -3,7 +3,7 @@ import vue from "@vitejs/plugin-vue";
 import { pathResolve } from "./utils";
 import { viteBuildInfo } from "./info";
 import svgLoader from "vite-svg-loader";
-import type { PluginOption } from "vite";
+import type { Plugin, PluginOption } from "vite";
 import checker from "vite-plugin-checker";
 import vueJsx from "@vitejs/plugin-vue-jsx";
 import Inspector from "vite-plugin-vue-inspector";
@@ -13,6 +13,26 @@ import { visualizer } from "rollup-plugin-visualizer";
 import removeConsole from "vite-plugin-remove-console";
 import VueI18nPlugin from "@intlify/unplugin-vue-i18n/vite";
 import { vitePluginFakeServer } from "vite-plugin-fake-server";
+
+/**
+ * 只让插件处理项目源码:vite-plugin-remove-console 没有限定文件的选项,会用 AST 改写逐个处理
+ * node_modules 里的模块(Monaco 这种几 MB 的文件也不例外),Vite 8 下占了整个构建一半的时间
+ */
+function srcOnly(option: PluginOption): PluginOption {
+  const plugin = option as Plugin;
+  const hook = plugin?.transform;
+  if (!hook) return option;
+  const handler = typeof hook === "function" ? hook : hook.handler;
+  // Vite 的模块 id 统一是正斜杠(Windows 上是 E:/... 这种形式)
+  const isSource = (id: string) =>
+    !id.includes("/node_modules/") && id.includes("/src/");
+  plugin.transform = function (code, id, ...rest) {
+    // 绝大多数源码文件里没有 console,不用做 AST 改写
+    if (!isSource(id) || !code.includes("console.")) return null;
+    return handler.call(this, code, id, ...rest);
+  };
+  return plugin;
+}
 
 export function getPluginsList(
   VITE_CDN: boolean,
@@ -58,7 +78,7 @@ export function getPluginsList(
     VITE_CDN ? cdn : null,
     configCompressPlugin(VITE_COMPRESSION),
     // 线上环境删除console
-    removeConsole({ external: ["src/assets/iconfont/iconfont.js"] }),
+    srcOnly(removeConsole({ external: ["src/assets/iconfont/iconfont.js"] })),
     // 打包分析
     lifecycle === "report"
       ? visualizer({ open: true, brotliSize: true, filename: "report.html" })
