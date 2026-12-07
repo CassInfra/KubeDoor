@@ -489,8 +489,9 @@
     <NetToolsDialog
       v-model="netVisible"
       :env="env"
+      :env-options="envOptions"
       :mode="netMode"
-      :can-tcp="can('network.tcp', env)"
+      :can-tcp="canTcp"
     />
     <!-- 第一次点「高级编辑」才挂载(连同 Monaco 一起按需加载),之后一直保留 -->
     <AdvancedEditDialog
@@ -577,6 +578,8 @@ defineOptions({ name: "CoreDnsManager" });
 
 const searchStore = useSearchStoreHook();
 const { can } = usePermission();
+/** 网络测试弹框里选的集群可能和页面当前集群不同,权限要按弹框里选的集群算 */
+const canTcp = (target: string) => can("network.tcp", target);
 
 const envOptions = ref<string[]>([]);
 const env = ref(searchStore.env || "");

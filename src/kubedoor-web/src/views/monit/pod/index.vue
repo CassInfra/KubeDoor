@@ -133,7 +133,7 @@
 
     <div class="mt-2">
       <el-card v-loading="loading" element-loading-text="加载中...">
-        <!-- 虚拟表格:只渲染看得到的行,翻页、排序不用重建整张表。列宽规则见 table-layout.ts -->
+        <!-- 表格高度按内容算:整页滚动,可以超过一屏(同 Deployment 页)。列宽规则见 table-layout.ts -->
         <div
           ref="tableWrapRef"
           class="pod-table-wrap"
@@ -643,7 +643,7 @@ import {
   TableV2SortOrder
 } from "element-plus";
 import type { CheckboxValueType } from "element-plus";
-import { useEventListener, useResizeObserver } from "@vueuse/core";
+import { useResizeObserver } from "@vueuse/core";
 import { Refresh } from "@element-plus/icons-vue";
 import dayjs from "dayjs";
 import { getAgentNames } from "@/api/istio";
@@ -1037,11 +1037,6 @@ const ROW_HEIGHT = 42;
 const EMPTY_HEIGHT = 60;
 // 横向滚动条的高度(table-v2 的 hScrollbarSize 默认值),要横向滚动时给它留出来
 const H_SCROLLBAR_SIZE = 6;
-// 表格下沿到窗口底部留的高度:分页(32)+ 分页上边距(12)+ 卡片下内边距(20)+ 页面底部留白
-const TABLE_BOTTOM_GAP = 80;
-// 窗口很矮时表格至少这么高
-const MIN_TABLE_HEIGHT = 300;
-
 const NORMAL_STATUS = new Set(["Pending", "Running", "Succeeded"]);
 
 // 1600 宽的屏幕上各列刚好排下(不用横向滚动);屏幕更宽时多出来的宽度大部分给 Pod 名称
@@ -1086,30 +1081,12 @@ const POD_COLUMNS: (PodColumnSpec & {
 const tableWrapRef = ref<HTMLElement>();
 const tableV2Ref = ref<{ scrollToTop: (scrollTop: number) => void }>();
 const tableWidth = ref(0);
-const viewportHeight = ref(window.innerHeight);
-const tableTop = ref(0);
 
 // keep-alive 停用时页面是 display: none,量到的宽度是 0:不更新,回来时宽度没变就不用重排
 useResizeObserver(tableWrapRef, entries => {
   const width = Math.floor(entries[0].contentRect.width);
   if (width > 0) tableWidth.value = width;
 });
-
-/** 表格顶部在页面里的位置(按页面没有滚动时算),用来算表格最多能多高 */
-const measureTableTop = () => {
-  const el = tableWrapRef.value;
-  if (!el?.offsetParent) return;
-  const scroller = el.closest(".el-scrollbar__wrap");
-  tableTop.value = Math.round(
-    el.getBoundingClientRect().top + (scroller?.scrollTop ?? 0)
-  );
-};
-
-useEventListener(window, "resize", () => {
-  viewportHeight.value = window.innerHeight;
-  measureTableTop();
-});
-onMounted(() => nextTick(measureTableTop));
 
 const columnLayout = computed(() =>
   layoutColumns(POD_COLUMNS, tableWidth.value)
@@ -1129,18 +1106,15 @@ const tableColumns = computed(() => {
   }));
 });
 
-// 行少时按内容的高度;行多时最高到窗口底部,在表格里滚动
+// 表格按内容的高度,让页面滚动(同 Deployment 页);表格里不再单独滚动,
+// 这样整页可以超过一屏,滚动条在页面右边
 const tableHeight = computed(() => {
   const rows = paginatedTableData.value.length;
-  const content =
+  return (
     ROW_HEIGHT +
     (rows ? rows * ROW_HEIGHT : EMPTY_HEIGHT) +
-    (columnLayout.value.overflow ? H_SCROLLBAR_SIZE : 0);
-  const max = Math.max(
-    MIN_TABLE_HEIGHT,
-    viewportHeight.value - tableTop.value - TABLE_BOTTOM_GAP
+    (columnLayout.value.overflow ? H_SCROLLBAR_SIZE : 0)
   );
-  return Math.min(content, max);
 });
 
 // 斑马纹;最后一行去掉下边框(和表格外框重叠)
@@ -2541,7 +2515,6 @@ usePageKeepAlive({
     resultDialogVisible.value = false;
   },
   onReturn() {
-    measureTableTop();
     syncSearchFromStore();
   }
 });
@@ -2594,11 +2567,11 @@ watch(editDialogVisible, visible => {
   margin-top: 8px;
 }
 
+/* 不加 overflow: hidden:emoji 圆点比 1 行行高略高,裁掉后上下会被切平 */
 .containers-cell {
   display: flex;
   gap: 4px;
   align-items: center;
-  overflow: hidden;
 }
 
 .text-disabled {
@@ -2609,7 +2582,7 @@ watch(editDialogVisible, visible => {
   display: inline-flex;
   align-items: center;
   font-size: 14px;
-  line-height: 1;
+  line-height: 1.5;
   cursor: default;
 }
 

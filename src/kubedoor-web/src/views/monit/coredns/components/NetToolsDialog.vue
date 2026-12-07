@@ -19,9 +19,11 @@ defineOptions({ name: "CoreDnsNetToolsDialog" });
 const props = defineProps<{
   modelValue: boolean;
   env: string;
+  /** 当前账号能选的集群 */
+  envOptions: string[];
   mode: "dns" | "tcp";
-  /** 端口测试会从集群内向任意地址发起连接,需要「端口测试」权限 */
-  canTcp: boolean;
+  /** 端口测试会从集群内向任意地址发起连接,需要「端口测试」权限(按弹框里选中的集群判断) */
+  canTcp: (env: string) => boolean;
 }>();
 const emit = defineEmits<{ (e: "update:modelValue", value: boolean): void }>();
 
@@ -42,6 +44,8 @@ interface Entry {
 }
 
 const tab = ref<"dns" | "tcp">("dns");
+/** 弹框里选的集群:打开时默认带页面上选中的 K8S,测试用它发起 */
+const env = ref(props.env);
 const name = ref("");
 const family = ref<Family>("any");
 const host = ref("");
@@ -50,6 +54,8 @@ const loading = ref(false);
 const history = ref<Entry[]>([]);
 const panel = ref<HTMLElement>();
 let seq = 0;
+
+const canTcpNow = computed(() => props.canTcp(env.value));
 
 const HOST = /^[A-Za-z0-9_.:-]+$/;
 const nameError = computed(() => {
@@ -72,7 +78,10 @@ const portError = computed(() => {
 watch(
   () => props.modelValue,
   open => {
-    if (open) tab.value = props.mode;
+    if (open) {
+      tab.value = props.mode;
+      env.value = props.env;
+    }
   }
 );
 
@@ -80,7 +89,9 @@ watch(
 async function focusInput() {
   await nextTick();
   panel.value
-    ?.querySelector<HTMLInputElement>(`[data-tab="${tab.value}"] input`)
+    ?.querySelector<HTMLInputElement>(
+      `[data-tab="${tab.value}"] .net-target input`
+    )
     ?.focus();
 }
 watch(tab, focusInput);
@@ -88,7 +99,7 @@ watch(tab, focusInput);
 const now = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
 
 function push(entry: Omit<Entry, "id" | "at" | "env">) {
-  history.value.unshift({ id: ++seq, at: now(), env: props.env, ...entry });
+  history.value.unshift({ id: ++seq, at: now(), env: env.value, ...entry });
   history.value.splice(20);
 }
 
@@ -101,7 +112,7 @@ async function runDns() {
   if (!value || nameError.value || loading.value) return;
   loading.value = true;
   try {
-    const res = await resolveFromAgent(props.env, [value], family.value);
+    const res = await resolveFromAgent(env.value, [value], family.value);
     if (isOldAgent(res)) push({ error: oldAgentTip("网络测试") });
     else if (!res.success || !res.data)
       push({ error: res.error || res.message || "解析失败" });
@@ -125,7 +136,7 @@ async function runTcp() {
   const target = host.value.trim();
   const value = Number(port.value.trim());
   if (
-    !props.canTcp ||
+    !canTcpNow.value ||
     !target ||
     hostError.value ||
     !port.value.trim() ||
@@ -135,7 +146,7 @@ async function runTcp() {
     return;
   loading.value = true;
   try {
-    const res = await tcpCheckFromAgent(props.env, target, value);
+    const res = await tcpCheckFromAgent(env.value, target, value);
     if (isOldAgent(res)) push({ error: oldAgentTip("网络测试") });
     else if (!res.success || !res.data)
       push({ error: res.error || res.message || "测试失败" });
@@ -156,7 +167,7 @@ const hostPort = (ip: string, value: number) =>
   <el-dialog
     v-model="visible"
     title="网络测试(从 kubedoor-agent 发起)"
-    width="min(860px, 94vw)"
+    width="min(1120px, 96vw)"
     top="8vh"
     append-to-body
     class="coredns-net-dialog"
@@ -166,11 +177,25 @@ const hostPort = (ip: string, value: number) =>
       <el-tabs v-model="tab">
         <el-tab-pane label="解析测试" name="dns">
           <div class="net-form" data-tab="dns">
+            <span class="net-label">K8S</span>
+            <el-select
+              v-model="env"
+              placeholder="选择 K8S"
+              filterable
+              class="net-env"
+            >
+              <el-option
+                v-for="item in envOptions"
+                :key="item"
+                :label="item"
+                :value="item"
+              />
+            </el-select>
             <el-input
               v-model="name"
               placeholder="要解析的域名,例如 beta-order2-es.casstime.cn"
               clearable
-              class="mono"
+              class="mono net-target"
               style="width: 400px"
               @keyup.enter="runDns"
             />
@@ -191,15 +216,15 @@ const hostPort = (ip: string, value: number) =>
           <div class="net-hint">
             <span v-if="nameError" class="is-error">{{ nameError }}</span>
             <span v-else>
-              在 kubedoor-agent 所在 Pod 里解析,和进 Pod 执行 ping 一样走
-              /etc/resolv.conf (会补 search 域,短名字如 kubedoor-master.kubedoor
-              也能解析)
+              在所选集群的 kubedoor-agent 所在 Pod 里解析,和进 Pod 执行 ping
+              一样走 /etc/resolv.conf (会补 search 域,短名字如
+              kubedoor-master.kubedoor 也能解析)
             </span>
           </div>
         </el-tab-pane>
         <el-tab-pane label="端口测试" name="tcp">
           <el-alert
-            v-if="!canTcp"
+            v-if="!canTcpNow"
             type="info"
             :closable="false"
             show-icon
@@ -207,13 +232,27 @@ const hostPort = (ip: string, value: number) =>
             title="端口测试会从集群内向任意地址发起连接,当前账号在这个集群没有「端口测试」权限"
           />
           <div class="net-form" data-tab="tcp">
+            <span class="net-label">K8S</span>
+            <el-select
+              v-model="env"
+              placeholder="选择 K8S"
+              filterable
+              class="net-env"
+            >
+              <el-option
+                v-for="item in envOptions"
+                :key="item"
+                :label="item"
+                :value="item"
+              />
+            </el-select>
             <el-input
               v-model="host"
               placeholder="主机:域名或 IP"
               clearable
-              class="mono"
+              class="mono net-target"
               style="width: 340px"
-              :disabled="!canTcp"
+              :disabled="!canTcpNow"
               @keyup.enter="runTcp"
             />
             <span class="net-colon">:</span>
@@ -222,14 +261,14 @@ const hostPort = (ip: string, value: number) =>
               placeholder="端口"
               class="mono"
               style="width: 110px"
-              :disabled="!canTcp"
+              :disabled="!canTcpNow"
               @keyup.enter="runTcp"
             />
             <el-button
               type="primary"
               :loading="loading"
               :disabled="
-                !canTcp ||
+                !canTcpNow ||
                 !host.trim() ||
                 !port.trim() ||
                 !!hostError ||
@@ -245,7 +284,7 @@ const hostPort = (ip: string, value: number) =>
               hostError || portError
             }}</span>
             <span v-else>
-              相当于在 kubedoor-agent 所在 Pod 里执行 nc -zv 主机
+              相当于在所选集群的 kubedoor-agent 所在 Pod 里执行 nc -zv 主机
               端口:域名会先解析,每个地址各连一次(TCP)
             </span>
           </div>
@@ -309,9 +348,10 @@ const hostPort = (ip: string, value: number) =>
               <span class="net-entry__icon">✗</span>
               <span class="net-entry__error">{{ item.error }}</span>
             </template>
-            <span class="net-entry__time muted"
-              >{{ item.env }} · {{ item.at }}</span
-            >
+            <span class="net-entry__time muted">
+              <b class="net-entry__env">{{ item.env }}</b>
+              <span> · {{ item.at }}</span>
+            </span>
           </div>
 
           <div v-if="item.tcp" class="net-entry__body mono">
@@ -334,7 +374,7 @@ const hostPort = (ip: string, value: number) =>
               </span>
             </div>
           </div>
-          <div v-if="item.source" class="net-entry__source muted">
+          <div v-if="item.source" class="net-entry__source">
             源 Pod {{ item.source.pod
             }}<template v-if="item.source.ip">({{ item.source.ip }})</template>
             <template v-if="item.dns && item.source.nameservers.length">
@@ -366,6 +406,16 @@ const hostPort = (ip: string, value: number) =>
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+
+.net-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
+}
+
+.net-env {
+  width: 300px;
 }
 
 .net-colon {
@@ -449,8 +499,15 @@ const hostPort = (ip: string, value: number) =>
   line-height: 1.8;
 }
 
+.net-entry__env {
+  font-weight: 600;
+  color: var(--el-color-danger);
+}
+
 .net-entry__source {
   margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-color-primary);
 }
 
 .net-entry__meta {
