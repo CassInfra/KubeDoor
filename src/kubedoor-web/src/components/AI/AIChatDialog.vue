@@ -1724,10 +1724,14 @@ watch(
     overflow: hidden;
   }
 
+  // Deployment / StatefulSet / DaemonSet 页面的样式给所有对话框的标题栏加了 display: flex、
+  // padding、margin(都带 !important,进过这些页面后全站生效):这里改回自己的设计,
+  // 不然 .ai-header 只有内容那么宽,右边那组按钮靠不到右侧
   .el-dialog__header {
+    display: block !important;
     flex-shrink: 0;
-    padding: 6px 0;
-    margin-right: 0;
+    padding: 6px 0 !important;
+    margin: 0 !important;
   }
 
   &.is-fullscreen {
