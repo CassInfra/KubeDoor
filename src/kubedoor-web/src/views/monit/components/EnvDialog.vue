@@ -5,7 +5,7 @@
     top="6vh"
     append-to-body
     :close-on-click-modal="false"
-    class="env-dialog"
+    class="env-dialog compact-dialog"
     @closed="reset"
   >
     <template #header>

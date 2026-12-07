@@ -1,6 +1,7 @@
 <template>
   <el-dialog
     v-model="visible"
+    class="compact-dialog"
     title="获取代码"
     width="760px"
     append-to-body

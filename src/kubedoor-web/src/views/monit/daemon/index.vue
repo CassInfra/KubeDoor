@@ -420,6 +420,7 @@
 
     <el-dialog
       v-model="createDialogVisible"
+      class="compact-dialog"
       title="新建DaemonSet"
       fullscreen
       :close-on-click-modal="false"
@@ -449,6 +450,7 @@
 
     <el-dialog
       v-model="createUpdateMethodDialogVisible"
+      class="compact-dialog"
       title="选择更新方式"
       width="600px"
       :close-on-click-modal="false"
@@ -491,6 +493,7 @@
 
     <el-dialog
       v-model="editDialogVisible"
+      class="compact-dialog"
       title="编辑DaemonSet"
       width="95%"
       top="2.5vh"
@@ -521,6 +524,7 @@
 
     <el-dialog
       v-model="updateMethodDialogVisible"
+      class="compact-dialog"
       title="选择更新方式"
       width="400px"
       :close-on-click-modal="false"
@@ -1312,39 +1316,5 @@ onMounted(async () => {
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-</style>
-
-<style>
-/* 优化日志弹窗的标题栏样式 */
-.el-dialog__header {
-  position: relative !important;
-  display: flex !important;
-  align-items: center !important;
-  min-height: 28px !important;
-  padding: 0 40px 1px 10px !important;
-  margin: 0 !important;
-}
-
-.el-overlay-dialog {
-  overflow: hidden !important;
-}
-
-.el-dialog__headerbtn {
-  position: absolute !important;
-  top: 50% !important;
-  right: 5px !important;
-  z-index: 10 !important;
-  width: 24px !important;
-  height: 24px !important;
-  transform: translateY(-50%) !important;
-}
-
-.el-dialog__title {
-  flex: 1 !important;
-  padding: 0 !important;
-  margin: 0 !important;
-  font-size: 12px !important;
-  line-height: 1.2 !important;
 }
 </style>

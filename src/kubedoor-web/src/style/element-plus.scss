@@ -64,6 +64,45 @@
   }
 }
 
+/*
+ * 紧凑的弹窗标题栏(12px 标题,关闭按钮垂直居中):Deployment / StatefulSet / DaemonSet 页上的弹窗,
+ * 以及这几页会弹出的日志、获取代码、获取运行配置、环境变量弹窗,加 class="compact-dialog"。
+ * 以前这几页把这些规则写成了不限范围的全局样式,进过这些页面后全站弹窗的标题栏都会变样
+ */
+.compact-dialog {
+  .el-dialog__header {
+    position: relative !important;
+    display: flex !important;
+    align-items: center !important;
+    min-height: 28px !important;
+    padding: 0 40px 1px 10px !important;
+    margin: 0 !important;
+  }
+
+  .el-dialog__headerbtn {
+    position: absolute !important;
+    top: 50% !important;
+    right: 5px !important;
+    z-index: 10 !important;
+    width: 24px !important;
+    height: 24px !important;
+    transform: translateY(-50%) !important;
+  }
+
+  .el-dialog__title {
+    flex: 1 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    font-size: 12px !important;
+    line-height: 1.2 !important;
+  }
+}
+
+/* 这些弹窗的遮罩层不出滚动条(同原来) */
+.el-overlay-dialog:has(.compact-dialog) {
+  overflow: hidden !important;
+}
+
 /* 全局覆盖element-plus的el-tour、el-dialog、el-drawer、el-message-box、el-notification组件右上角关闭图标和el-upload上传文件列表右侧关闭图标的样式，表现更鲜明 */
 .el-dialog__headerbtn,
 .el-message-box__headerbtn {

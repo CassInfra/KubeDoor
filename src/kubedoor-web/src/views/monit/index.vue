@@ -115,7 +115,12 @@
 
     <!-- 表格数据 -->
     <!-- 更新弹窗 -->
-    <el-dialog v-model="updateDialogVisible" title="更新镜像" width="600px">
+    <el-dialog
+      v-model="updateDialogVisible"
+      class="compact-dialog"
+      title="更新镜像"
+      width="600px"
+    >
       <el-form :model="updateForm" label-width="100px">
         <!-- 当前镜像信息 -->
         <div
@@ -188,6 +193,7 @@
     <!-- 编辑Deployment -->
     <el-dialog
       v-model="editDialogVisible"
+      class="compact-dialog"
       title="编辑Deployment"
       width="95%"
       top="2.5vh"
@@ -219,6 +225,7 @@
     <!-- 更新方式选择弹框 -->
     <el-dialog
       v-model="updateMethodDialogVisible"
+      class="compact-dialog"
       title="选择更新方式"
       width="500px"
       :close-on-click-modal="false"
@@ -253,6 +260,7 @@
 
     <el-dialog
       v-model="createDialogVisible"
+      class="compact-dialog"
       title="新建资源"
       fullscreen
       :close-on-click-modal="false"
@@ -283,6 +291,7 @@
     <!-- 新建更新方式选择弹框（含 create/apply/replace） -->
     <el-dialog
       v-model="createUpdateMethodDialogVisible"
+      class="compact-dialog"
       title="选择更新方式"
       width="600px"
       :close-on-click-modal="false"
@@ -924,7 +933,7 @@
     <el-dialog
       v-model="resultDialogVisible"
       title="操作结果"
-      class="alarm-result-dialog"
+      class="alarm-result-dialog compact-dialog"
       :width="
         currentOperation === 'jstack' || currentOperation === 'dump'
           ? '95%'
@@ -3051,51 +3060,5 @@ usePageKeepAlive({
 <style>
 .hide-expand .el-table__expand-icon {
   display: none;
-}
-
-/* 优化弹窗的标题栏样式 */
-.el-dialog__header {
-  /* 稍微增加高度确保垂直居中 */
-  position: relative !important;
-  display: flex !important;
-  align-items: center !important;
-  min-height: 28px !important;
-  padding: 0 40px 1px 10px !important;
-
-  /* 减少上下padding，增加右侧空间 */
-  margin: 0 !important;
-
-  /* 垂直居中对齐 */
-}
-
-/* 禁用对话框遮罩层的滚动条 */
-.el-overlay-dialog {
-  overflow: hidden !important;
-}
-
-.el-dialog__headerbtn {
-  position: absolute !important;
-  top: 50% !important;
-
-  /* 垂直居中 */
-  right: 5px !important;
-
-  /* 完全垂直居中 */
-  z-index: 10 !important;
-  width: 24px !important;
-  height: 24px !important;
-
-  /* 将X按钮更靠右 */
-  transform: translateY(-50%) !important;
-}
-
-.el-dialog__title {
-  flex: 1 !important;
-  padding: 0 !important;
-  margin: 0 !important;
-  font-size: 12px !important;
-  line-height: 1.2 !important;
-
-  /* 占据剩余空间 */
 }
 </style>

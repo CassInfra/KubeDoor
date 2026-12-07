@@ -1,6 +1,7 @@
 <template>
   <el-dialog
     v-model="logDialogVisible"
+    class="compact-dialog"
     width="99%"
     top="0.5vh"
     :style="{ 'padding-top': '7px' }"

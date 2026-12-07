@@ -6,7 +6,7 @@
     top="2.5vh"
     append-to-body
     :close-on-click-modal="false"
-    class="runtime-config-dialog"
+    class="runtime-config-dialog compact-dialog"
     @closed="reset"
   >
     <div class="runtime-config">
