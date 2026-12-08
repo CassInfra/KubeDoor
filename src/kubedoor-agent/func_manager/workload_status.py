@@ -201,6 +201,24 @@ def _restart_reason(status):
     return ""
 
 
+def _last_terminated(status):
+    """最近一次退出的容器状态(与 _restart_reason 取同一个容器),没有就 None"""
+    for cs in status.get("containerStatuses") or []:
+        terminated = (cs.get("lastState") or {}).get("terminated")
+        if terminated:
+            return terminated
+    return None
+
+
+def _container_started(status):
+    """当前正在运行的容器的 startedAt,没有就 None"""
+    for cs in status.get("containerStatuses") or []:
+        running = (cs.get("state") or {}).get("running") or {}
+        if running.get("startedAt"):
+            return running["startedAt"]
+    return None
+
+
 def slim_pod(pod):
     """把原始 pod 压成页面需要的精简 dict(内存里只存这个)"""
     meta = pod.get("metadata") or {}
@@ -213,6 +231,7 @@ def slim_pod(pod):
     container_names = [c.get("name") for c in containers]
     # init 容器也有日志要看
     container_names += [c.get("name") for c in spec.get("initContainers") or []]
+    last_terminated = _last_terminated(status)
     return {
         "name": meta.get("name") or "",
         "namespace": meta.get("namespace") or "",
@@ -230,6 +249,12 @@ def slim_pod(pod):
         "image": containers[0].get("image", "") if containers else "",
         "restart_count": restarts,
         "restart_reason": _restart_reason(status) if restarts else "",
+        "container_started_at": format_time(_container_started(status)),
+        "last_terminated_at": format_time(
+            last_terminated.get("finishedAt") or last_terminated.get("startedAt")
+        ) if last_terminated else None,
+        "last_exit_code": last_terminated.get("exitCode") if last_terminated else None,
+        "last_reason": (last_terminated.get("reason") or "") if last_terminated else "",
         "exception_reason": _exception_reason(pod, display_status, ready),
         "containers": container_names,
     }
@@ -317,6 +342,17 @@ def status_row(dep, pods):
     }
 
 
+def _age_seconds(value):
+    """北京时间字符串 -> 距现在的秒数;没有或解析不了返回 None。只用于展示,不写进缓存。"""
+    if not value:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING_TZ)
+    except (TypeError, ValueError):
+        return None
+    return int(max(0, (datetime.now(BEIJING_TZ) - parsed).total_seconds()))
+
+
 def pod_view(rec, metrics=None, with_metrics=True):
     """get_dpm_pods / 推送给页面的 pod 结构,保留原接口的全部字段
 
@@ -336,6 +372,12 @@ def pod_view(rec, metrics=None, with_metrics=True):
         "node_name": rec["node_name"],
         "restart_count": rec["restart_count"],
         "restart_reason": rec["restart_reason"],
+        "container_started_at": rec.get("container_started_at"),
+        "container_age_seconds": _age_seconds(rec.get("container_started_at")),
+        "last_terminated_at": rec.get("last_terminated_at"),
+        "last_terminated_age_seconds": _age_seconds(rec.get("last_terminated_at")),
+        "last_exit_code": rec["last_exit_code"],
+        "last_reason": rec["last_reason"],
         "exception_reason": rec["exception_reason"],
         "containers": rec["containers"],
         "isolated": rec["isolated"],

@@ -9,6 +9,7 @@ description: 通过 KubeDoor 排查和操作 Kubernetes：资源与 JVM、日志
 
 - **选工具**：目录里有符合需求的 operation 就用 `source="kubedoor"`（或 `auto`），查询和业务操作都一样；没有、不适用或不可用时才用 `direct` / `agent` 的通用 API、kubectl、istioctl、pod_exec，并说明原因。在线 Agent 的目录接口与通用能力分开判断；失败的写操作不换通道重试，先读实际状态。
 - **定目标**：用户明确指定的 namespace / Deployment / Pod 优先于页面默认；集群是硬边界。定时、周期工具只支持 Deployment。
+- **重启不等于当前故障**：`restart_count` 是累计次数，不等于正在重启；先看 `container_started_at`、`container_age_seconds`、`last_terminated_at`、`last_terminated_age_seconds` 和当前 ready 状态。`previous_logs` 只说明上次为什么重启；当前问题要用当前容器日志 + 问题时间窗证明，详见 `kubedoor-logs` 的「先做时间对齐」。
 - **守语义**：`resource_inventory` 的 `null` 是未采集不是 0；管控表保存不等于在线已生效；`verification.matched=false` 要如实说明。受管控的副本数、requests/limits、JVM 只能用 `scale_deployment`、`update_deployment_resources`、`update_deployment_jvm`。
 - **权限与审批**：是否要批准由管理员配置，网关会暂停等待；`permission_denied` 如实转告，不换工具或来源绕过。
 

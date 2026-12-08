@@ -195,6 +195,24 @@ def test_slim_pod_fields(workload_modules):
     assert rec["restart_reason"] == ""
 
 
+def test_slim_pod_container_start_and_last_termination(workload_modules):
+    status = running(restarts=4)
+    status["state"]["running"]["startedAt"] = "2026-12-07T15:22:19Z"
+    status["lastState"] = {
+        "terminated": {
+            "reason": "Error",
+            "exitCode": 1,
+            "startedAt": "2026-12-07T15:15:56Z",
+            "finishedAt": "2026-12-07T15:20:46Z",
+        }
+    }
+    rec = workload_modules.status.slim_pod(make_pod(statuses=[status]))
+    assert rec["container_started_at"] == "2026-12-07 23:22:19"
+    assert rec["last_terminated_at"] == "2026-12-07 23:20:46"
+    assert rec["last_exit_code"] == 1
+    assert rec["last_reason"] == "Error"
+
+
 def test_slim_pod_unscheduled_reason(workload_modules):
     pod = make_pod(
         phase="Pending",
@@ -229,6 +247,8 @@ def test_pod_view_metrics(workload_modules):
     rec = workload_modules.status.slim_pod(make_pod())
     view = workload_modules.status.pod_view(rec, {"cpu_m": 120.4, "memory_mb": 511.6})
     assert view["cpu"] == "120m" and view["memory"] == "512MB"
+    assert view["container_started_at"] == rec["container_started_at"]
+    assert view["last_terminated_at"] == rec["last_terminated_at"]
     assert workload_modules.status.pod_view(rec)["cpu"] == "-"
     assert "cpu" not in workload_modules.status.pod_view(rec, with_metrics=False)
 

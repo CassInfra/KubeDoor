@@ -364,6 +364,71 @@ def test_repeated_tool_error_ignores_other_patterns():
     assert not _hits(messages, "repeated_tool_error")
 
 
+def test_stale_log_result_flags_previous_logs_older_than_an_hour():
+    messages = [
+        _msg(_tool("previous_logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-07 23:20:46,628 ERROR redis read-only",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:37+00:00",
+        }))
+    ]
+    hits = _hits(messages, "stale_log_result")
+    assert len(hits) == 1 and hits[0]["severity"] == "P1"
+    assert "2026-12-07 23:20:46" in hits[0]["message"]
+    assert "历史日志" in hits[0]["suggestion"]
+
+
+def test_stale_log_result_flags_current_logs_as_p2_when_old():
+    messages = [
+        _msg(_tool("logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-07 23:20:46 ERROR old",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:37+00:00",
+        }))
+    ]
+    hits = _hits(messages, "stale_log_result")
+    assert len(hits) == 1 and hits[0]["severity"] == "P2"
+
+
+def test_stale_log_result_ignores_logs_inside_the_current_window():
+    messages = [
+        _msg(_tool("logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-08 15:25:44 ERROR current",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:18+00:00",
+        }))
+    ]
+    assert not _hits(messages, "stale_log_result")
+
+
+def test_previous_logs_without_current_check_flags_missing_current_logs():
+    messages = [
+        _msg(_tool("previous_logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-07 23:20:46 ERROR old",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:37+00:00",
+        }))
+    ]
+    hits = _hits(messages, "previous_logs_without_current_check")
+    assert len(hits) == 1 and hits[0]["severity"] == "P1"
+
+
+def test_previous_logs_with_current_logs_is_not_flagged():
+    messages = [
+        _msg(_tool("previous_logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-07 23:20:46 ERROR old",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:37+00:00",
+        })),
+        _msg(_tool("logs", {"namespace": "wms", "pod": "api-1"}, {
+            "message": "2026-12-08 15:25:44 ERROR current",
+            "success": True,
+            "observed_at": "2026-12-08T07:26:40+00:00",
+        })),
+    ]
+    assert not _hits(messages, "previous_logs_without_current_check")
+
+
 def test_finding_shape_and_tool_index_are_global_across_messages():
     messages = [
         _msg(_tool("namespaces", {}, {"data": [{"name": "wms"}]}), run_id="run-1"),

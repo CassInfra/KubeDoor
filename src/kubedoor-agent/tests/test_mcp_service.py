@@ -65,7 +65,9 @@ async def test_reads_cache_with_isolated_pod_and_metrics(service):
     ]
     # 旧接口的字段都还在
     assert {"name", "status", "ready", "pod_ip", "cpu", "memory", "created_at", "app_label", "image", "node_name",
-            "restart_count", "restart_reason", "exception_reason", "containers"} <= set(pods[0])
+            "restart_count", "restart_reason", "container_started_at", "container_age_seconds",
+            "last_terminated_at", "last_terminated_age_seconds", "last_exit_code", "last_reason",
+            "exception_reason", "containers"} <= set(pods[0])
     # 指标按 namespace 缓存,第二次不再查 metrics-server
     await svc.get_deployment_pods(request(namespace="ns", deployment="web"))
     assert mcp_module._list_pod_metrics.await_count == 1

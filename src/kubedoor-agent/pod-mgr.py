@@ -9,7 +9,7 @@ import uvicorn
 # 禁用SSL警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import gzip
 import json
 import re
@@ -895,6 +895,135 @@ def _filter_logs(logs: str, grep: str | None, limit_bytes: int):
     return "\n".join(kept), False, None
 
 
+BEIJING_TZ = timezone(timedelta(hours=8))
+# 日志正文里的时间:Java 常见 "2026-12-07 23:20:46,628",也有 RFC3339 / Docker -t 的写法
+_LOG_TIME_RE = re.compile(
+    r"(?<!\d)(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)(?!\d)"
+)
+
+
+def _field(value, name, default=None):
+    """K8S 客户端返回的对象和原始 dict 都能取字段;测试里可能是 object()。"""
+    if value is None:
+        return default
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _parse_time(value):
+    """K8S RFC3339 或日志里的时间字符串 -> aware datetime;解析不了返回 None。"""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("T", " ").replace(",", ".")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=BEIJING_TZ)
+
+
+def _format_time(value):
+    parsed = _parse_time(value)
+    return "" if parsed is None else parsed.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _duration_text(seconds):
+    seconds = max(0, int(seconds))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    if days:
+        return f"{days}天{hours}小时"
+    if hours:
+        return f"{hours}小时{minutes}分钟"
+    return f"{minutes}分钟"
+
+
+def _log_time_range(message):
+    """取返回日志正文的首尾时间;返回 ({"first","last"} 或 None, 最后一个时间 或 None)。"""
+    if not isinstance(message, str) or not message:
+        return None, None
+    first = last = None
+    for match in _LOG_TIME_RE.finditer(message):
+        parsed = _parse_time(match.group(1))
+        if parsed is None:
+            continue
+        if first is None or parsed < first:
+            first = parsed
+        if last is None or parsed > last:
+            last = parsed
+    if first is None:
+        return None, None
+    return {"first": _format_time(first), "last": _format_time(last)}, last
+
+
+def _container_status(pod, container):
+    statuses = _field(_field(pod, "status"), "container_statuses") or []
+    if container:
+        for status in statuses:
+            if _field(status, "name") == container:
+                return status
+    return statuses[0] if statuses else None
+
+
+def _pod_log_context(pod, container, previous, message):
+    """给 logs / previous_logs 的返回补时间上下文:模型要先对齐时间,再读日志正文。"""
+    status = _container_status(pod, container)
+    context = {"previous": bool(previous), "historical": bool(previous)}
+    started_dt = None
+    if status is not None:
+        state = _field(status, "state") or {}
+        running = _field(state, "running") or {}
+        last_state = _field(status, "last_state") or {}
+        terminated = _field(last_state, "terminated") or {}
+        started_dt = _parse_time(_field(running, "started_at"))
+        finished = _field(terminated, "finished_at") or _field(terminated, "started_at")
+        context.update({
+            "container": _field(status, "name") or container or "",
+            "container_started_at": _format_time(started_dt),
+            "container_ready": bool(_field(status, "ready", False)),
+            "restart_count": int(_field(status, "restart_count", 0) or 0),
+            "last_terminated_at": _format_time(finished),
+            "last_exit_code": _field(terminated, "exit_code"),
+            "last_reason": _field(terminated, "reason") or "",
+        })
+    time_range, last_time = _log_time_range(message)
+    if time_range:
+        context["log_time_range"] = time_range
+    now = datetime.now(BEIJING_TZ)
+    if last_time is not None:
+        context["log_last_age_seconds"] = int(max(0, (now - last_time).total_seconds()))
+        if started_dt is not None and last_time < started_dt:
+            context["historical"] = True
+    if previous:
+        last_text = time_range["last"] if time_range else "未知"
+        started_text = context.get("container_started_at") or ""
+        if started_text:
+            duration = _duration_text((now - started_dt).total_seconds()) if started_dt else ""
+            start_clause = f"当前容器启动于 {started_text}{f'，已运行 {duration}' if duration else ''}。"
+        else:
+            start_clause = "当前容器启动时间未知。"
+        context["warning"] = (
+            f"这是容器上一次运行（重启前）的日志，最后一条时间 {last_text}；{start_clause}"
+            "如果当前容器未 Ready 或仍在重启，这可能是当前问题；否则只能解释上次重启，"
+            "不能直接当作当前故障的根因；除非当前容器在同一问题时间窗内也复现同样错误，或实时依赖检查仍失败。"
+        )
+    elif context.get("log_last_age_seconds", 0) > 900:
+        context["warning"] = (
+            f"返回的最新日志是 {time_range['last']}（{_duration_text(context['log_last_age_seconds'])}前），"
+            "不是当前时间窗的日志；先用 since 缩小到问题时间，或确认当前容器是否仍在报同样错误。"
+        )
+    if not previous and status is None and not time_range:
+        return None
+    return context
+
+
 async def _read_pod_logs(
     v1,
     ns: str,
@@ -913,7 +1042,7 @@ async def _read_pod_logs(
     previous=True 而没有上一个容器返回 404;其它 ApiException 原样抛给调用方
     """
     try:
-        await v1.read_namespaced_pod(name=pod, namespace=ns, _request_timeout=30)
+        pod_object = await v1.read_namespaced_pod(name=pod, namespace=ns, _request_timeout=30)
     except Exception:
         error_msg = f"在命名空间 [{ns}] 中未找到pod [{pod}]"
         logger.error(error_msg)
@@ -941,6 +1070,11 @@ async def _read_pod_logs(
     result = {"message": message, "success": True, "truncated": truncated}
     if hint:
         result["hint"] = hint
+    context = _pod_log_context(pod_object, container, previous, message)
+    if context:
+        result["pod_context"] = context
+        if context.get("warning"):
+            result["warning"] = context["warning"]
     return result
 
 

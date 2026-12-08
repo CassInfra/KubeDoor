@@ -221,9 +221,88 @@ def test_previous_logs_fixes_previous_true_and_shares_the_filters(pod_mgr):
     pod_mgr.v1.read_namespaced_pod_log.return_value = "INFO a\nERROR b\nERROR c\n"
     status, body = get(pod_mgr, "/api/pod/get_previous_logs", container="app", lines=20, since_seconds=60, grep="ERROR")
     assert status == 200
-    assert body == {"message": "ERROR b\nERROR c", "success": True, "truncated": False}
+    assert body["message"] == "ERROR b\nERROR c"
+    assert body["success"] is True and body["truncated"] is False
+    assert body["pod_context"]["previous"] is True and body["pod_context"]["historical"] is True
+    assert "不能直接当作当前故障的根因" in body["warning"]
     kwargs = log_kwargs(pod_mgr)
     assert (kwargs["previous"], kwargs["container"], kwargs["tail_lines"], kwargs["since_seconds"]) == (True, "app", 20, 60)
+
+
+def test_previous_logs_marks_historical_and_explains_container_times(pod_mgr):
+    pod_mgr.v1.read_namespaced_pod.return_value = SimpleNamespace(
+        status=SimpleNamespace(
+            container_statuses=[
+                SimpleNamespace(
+                    name="app",
+                    ready=True,
+                    restart_count=4,
+                    state=SimpleNamespace(running=SimpleNamespace(started_at="2026-12-07T15:22:19Z")),
+                    last_state=SimpleNamespace(
+                        terminated=SimpleNamespace(
+                            reason="Error",
+                            exit_code=1,
+                            started_at="2026-12-07T15:15:56Z",
+                            finished_at="2026-12-07T15:20:46Z",
+                        )
+                    ),
+                )
+            ]
+        )
+    )
+    pod_mgr.v1.read_namespaced_pod_log.return_value = "2026-12-07 23:20:46,628 ERROR redis read-only\n"
+    status, body = get(pod_mgr, "/api/pod/get_previous_logs")
+    assert status == 200
+    context = body["pod_context"]
+    assert context["previous"] is True and context["historical"] is True
+    assert context["container_started_at"] == "2026-12-07 23:22:19"
+    assert context["last_terminated_at"] == "2026-12-07 23:20:46"
+    assert context["restart_count"] == 4
+    assert context["log_time_range"] == {"first": "2026-12-07 23:20:46", "last": "2026-12-07 23:20:46"}
+    assert "不能直接当作当前故障的根因" in body["warning"]
+
+
+def test_current_logs_report_their_time_range_and_container_start(pod_mgr):
+    pod_mgr.v1.read_namespaced_pod.return_value = SimpleNamespace(
+        status=SimpleNamespace(
+            container_statuses=[
+                SimpleNamespace(
+                    name="app",
+                    ready=True,
+                    restart_count=0,
+                    state=SimpleNamespace(running=SimpleNamespace(started_at="2026-12-08T07:00:00Z")),
+                    last_state=None,
+                )
+            ]
+        )
+    )
+    pod_mgr.v1.read_namespaced_pod_log.return_value = "2026-12-08 15:25:44 ERROR boom\n"
+    status, body = get(pod_mgr, "/api/pod/get_logs")
+    assert status == 200
+    context = body["pod_context"]
+    assert context["previous"] is False and context["historical"] is False
+    assert context["container_started_at"] == "2026-12-08 15:00:00"
+    assert context["log_time_range"] == {"first": "2026-12-08 15:25:44", "last": "2026-12-08 15:25:44"}
+
+
+def test_current_logs_older_than_the_container_start_are_historical(pod_mgr):
+    pod_mgr.v1.read_namespaced_pod.return_value = SimpleNamespace(
+        status=SimpleNamespace(
+            container_statuses=[
+                SimpleNamespace(
+                    name="app",
+                    ready=True,
+                    restart_count=1,
+                    state=SimpleNamespace(running=SimpleNamespace(started_at="2026-12-08T07:00:00Z")),
+                    last_state=None,
+                )
+            ]
+        )
+    )
+    pod_mgr.v1.read_namespaced_pod_log.return_value = "2026-12-07 23:20:46 ERROR old\n"
+    status, body = get(pod_mgr, "/api/pod/get_logs")
+    assert status == 200
+    assert body["pod_context"]["historical"] is True
 
 
 def test_previous_logs_limit_bytes_truncates_like_get_logs(pod_mgr):

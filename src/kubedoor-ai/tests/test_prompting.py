@@ -17,3 +17,13 @@ def test_hash_changes_with_skills_and_channel():
     other_skills, _ = build_prompt_snapshot(["kubedoor-trace"], "web")
     other_channel, _ = build_prompt_snapshot(["kubedoor-k8s"], "wecom")
     assert other_skills != base and other_channel != base
+
+
+def test_system_prompt_requires_temporal_alignment_before_root_cause():
+    from kubedoor_ai.runtime import static_system_prompt
+
+    prompt = static_system_prompt()
+    assert "时间对齐" in prompt
+    assert "没有说任何时间" in prompt
+    assert "previous_logs" in prompt and "不能直接当作当前根因" in prompt
+    assert "当前容器" in prompt and "当前是否仍在复现" in prompt

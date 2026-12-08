@@ -178,7 +178,7 @@ def tool_catalog() -> list[dict]:
         "resource_inventory": ([], {"namespace": "string", "deployment": "string"}, "已入库 CPU/内存 requests/limits 与四个 JVM 字节参数；null 表示未采集，update 为采集时间"),
         "resource_history": (["date"], {"date": "YYYY-MM-DD"}, "指定日期的集群每日高峰历史快照"),
         "deployment_metrics": ([], {"namespace": "string"}, "Prometheus/VictoriaMetrics 工作负载资源指标"),
-        "pods": (["namespace", "deployment"], {"namespace": "string", "deployment": "string"}, "Deployment 的 Pod 明细；全部或多命名空间 Pod 使用 pod_list"),
+        "pods": (["namespace", "deployment"], {"namespace": "string", "deployment": "string"}, "Deployment 的 Pod 明细（含 container_started_at、container_age_seconds、last_terminated_at、last_terminated_age_seconds、last_exit_code、restart_count）；restart_count 是累计次数，不等于正在重启，判断当前是否异常要看 container_age_seconds / last_terminated_age_seconds 和 ready；全部或多命名空间 Pod 使用 pod_list"),
         "events": ([], {"namespace": "string"}, "K8S 事件，空命名空间为全部"),
         "metrics": (["query"], {"query": "MetricsQL/PromQL string", "start": "RFC3339 or UNIX seconds", "end": "RFC3339 or UNIX seconds", "step": "positive seconds"}, "即时查询；start/end 同时传为范围查询；服务器强制集群标签过滤"),
         "ingresses": ([], {"namespace": "string"}, "K8S Ingress 列表摘要（名称、IngressClass、TLS Secret、hosts）；不含 Istio VirtualService，集群用 Istio 时不能靠它判断入口"),

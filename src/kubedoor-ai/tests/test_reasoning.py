@@ -48,6 +48,15 @@ def test_prompt_snapshot_contains_builtin_skill():
     assert "kubedoor-visual" in snapshot["skills"]
 
 
+def test_turn_context_defaults_to_current_time_when_the_user_gives_no_time():
+    context = build_turn_context(
+        {"scope": {}, "origin": "chat", "skill_ids": []},
+        "订单发货提示参数不合法，看看是什么问题"
+    )
+    assert "没有说任何时间" in context
+    assert "默认问题窗口" in context
+
+
 def test_turn_context_includes_cluster_architecture_summary():
     context = build_turn_context(
         {"scope": {"env": "prod"}, "origin": "chat", "skill_ids": [],

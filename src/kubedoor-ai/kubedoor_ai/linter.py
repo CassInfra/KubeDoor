@@ -15,6 +15,8 @@ name、arguments、result、status、source、error。lint_session 只读这些�
   pods/svc/services/virtualservice(s)/deployments；kubectl/istioctl -o yaml/json 且 -A
 - huge_output：单个结果 JSON 序列化后超过 1MB 为 P1，100KB–1MB 为 P2
 - empty_result（P2）：result.data == [] 或 count/total == 0
+- stale_log_result（P1/P2）：logs / previous_logs 返回的最新日志比观察时间早 1 小时以上，是历史日志
+- previous_logs_without_current_check（P1）：查了 previous_logs，但整轮没有用 logs 查同一 Pod 的当前容器
 - zero_then_retry（P2）：空结果后同一 operation 换参数再调用
 - wrong_service_name（P1）：trace_search 的 service 不在 trace_services 返回的服务名里
 - missing_fallback（P1）：404/NOT_FOUND 后没有改用不同 operation 验证
@@ -26,11 +28,18 @@ name、arguments、result、status、source、error。lint_session 只读这些�
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timedelta, timezone
 
 HUGE_OUTPUT_CHARS = 100 * 1024
 CRITICAL_OUTPUT_CHARS = 1024 * 1024
 LONG_SESSION_CALLS = 30
 LOG_SOURCES_WINDOW = 5  # log_sources 之后再看几个调用
+STALE_LOG_SECONDS = 3600  # 最新日志比观察时间早这么多，就是历史日志
+BEIJING_TZ = timezone(timedelta(hours=8))
+_LOG_TIME_RE = re.compile(
+    r"(?<!\d)(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)(?!\d)"
+)
 ENTRY_RESOLUTION_CALLS = frozenset({"ingresses", "istio_routes", "service_endpoints", "pods", "logs"})
 KUBECTL_ENTRY_RESOURCES = ("virtualservice", "ingress", "pods")
 FULL_SCAN_RESOURCES = frozenset({
@@ -46,6 +55,7 @@ def lint_session(messages: list[dict]) -> list[dict]:
     for rule in (
         _duplicate_calls, _log_sources_first, _duplicate_pod_logs,
         _subset_queries, _full_scans, _huge_outputs, _empty_results,
+        _stale_log_results, _previous_logs_without_current_check,
         _zero_then_retries, _wrong_service_names, _missing_fallbacks,
         _long_sessions, _repeated_tool_errors,
     ):
@@ -352,6 +362,95 @@ def _empty_results(calls):
                 [_evidence(call)],
                 "确认过滤条件是否正确，或换用其他工具交叉验证",
             ))
+    return findings
+
+
+def _parse_log_datetime(value):
+    """日志里的时间字符串 -> aware datetime;没有时区按北京时间,解析不了返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("T", " ").replace(",", ".")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=BEIJING_TZ)
+
+
+def _latest_log_time(result):
+    if not isinstance(result, dict):
+        return None
+    message = result.get("message")
+    if not isinstance(message, str):
+        return None
+    latest = None
+    for match in _LOG_TIME_RE.finditer(message):
+        parsed = _parse_log_datetime(match.group(1))
+        if parsed is not None and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+def _observed_time(result):
+    if not isinstance(result, dict):
+        return None
+    return _parse_log_datetime(result.get("observed_at"))
+
+
+def _format_log_time(value):
+    return value.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _stale_log_results(calls):
+    findings = []
+    for call in calls:
+        if call["name"] not in ("logs", "previous_logs"):
+            continue
+        latest = _latest_log_time(call["result"])
+        observed = _observed_time(call["result"])
+        if latest is None or observed is None:
+            continue
+        age = (observed - latest).total_seconds()
+        if age < STALE_LOG_SECONDS:
+            continue
+        severity = "P1" if call["name"] == "previous_logs" else "P2"
+        findings.append(_finding(
+            "stale_log_result", severity,
+            f"{call['name']} 返回的最新日志时间是 {_format_log_time(latest)}，"
+            f"距观察时间 {_format_log_time(observed)} 已 {age / 3600:.1f} 小时",
+            [_evidence(call)],
+            "历史日志只能说明当时发生过什么；先用 pods 看当前容器启动时间和最近退出时间，"
+            "再用 logs 查当前时间窗，确认是否仍在复现，不能直接当作当前根因",
+        ))
+    return findings
+
+
+def _previous_logs_without_current_check(calls):
+    findings = []
+    for call in calls:
+        if call["name"] != "previous_logs":
+            continue
+        namespace = call["arguments"].get("namespace")
+        pod = call["arguments"].get("pod")
+        checked = any(
+            candidate["name"] == "logs"
+            and candidate["arguments"].get("namespace") == namespace
+            and candidate["arguments"].get("pod") == pod
+            and candidate["arguments"].get("previous") not in (True, "true", "1")
+            for candidate in calls
+        )
+        if checked:
+            continue
+        findings.append(_finding(
+            "previous_logs_without_current_check", "P1",
+            f"previous_logs 查了 {namespace}/{pod}，但整轮没有用 logs 查这个 Pod 的当前容器日志",
+            [_evidence(call)],
+            "previous_logs 只说明上次重启原因；对当前问题下结论前，用 logs 查同一 Pod 当前容器"
+            "（since 覆盖问题时间窗），确认当前是否复现",
+        ))
     return findings
 
 

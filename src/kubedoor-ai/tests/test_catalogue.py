@@ -384,3 +384,13 @@ async def test_resource_database_update_explicitly_clears_jvm_and_keeps_cluster_
     assert "jvm_xmx_bytes=$4" in sql
     assert "jvm_xms_bytes=" not in sql  # Omitted fields retain their stored value.
     assert "WHERE env=$5 AND namespace=$6 AND deployment=$7" in sql
+
+
+def test_log_and_pod_tools_explain_time_alignment():
+    from kubedoor_ai.gateway import tool_catalog
+
+    catalog = {item["name"]: item for item in tool_catalog()}
+    assert "pod_context" in catalog["logs"]["description"]
+    assert "不能直接当作当前根因" in catalog["previous_logs"]["description"]
+    assert "last_terminated_at" in catalog["pods"]["description"]
+    assert "restart_count 是累计次数" in catalog["pods"]["description"]
