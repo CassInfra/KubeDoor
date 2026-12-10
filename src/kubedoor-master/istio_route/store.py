@@ -10,6 +10,8 @@ import asyncpg
 
 import db
 
+from . import spec as S
+
 
 class IstioError(Exception):
     """业务错误:message 直接给前端看,status 是 HTTP 状态码。"""
@@ -30,7 +32,7 @@ def _load(value):
 
 _GROUP_COLS = 'id, name, description, include_patterns, ignore_patterns, created_at, updated_at'
 # 组成员 + 该集群的采集状态(采集按集群,各组共用)
-_MEMBER_SQL = ('SELECT m.group_id, m.k8s_name, m.env_type, m.remark, m.sort_order, s.collected_at, '
+_MEMBER_SQL = ('SELECT m.group_id, m.k8s_name, m.env_type, m.remark, m.sort_order, m.variables, s.collected_at, '
                "COALESCE(s.collected_by, '') AS collected_by, COALESCE(s.vs_count, 0) AS vs_count "
                'FROM istio_group_cluster m LEFT JOIN istio_cluster_state s ON s.k8s_name = m.k8s_name')
 _VS_COLS = ('id, group_id, namespace, name, gateways, df_forward_type, df_forward_detail, df_forward_timeout, '
@@ -51,6 +53,7 @@ def _group(row, members) -> dict:
 def _member(row) -> dict:
     data = dict(row)
     data.pop('group_id', None)
+    data['variables'] = _load(data.get('variables')) or {}
     return data
 
 
@@ -153,6 +156,22 @@ async def delete_group(group_id: int) -> bool:
             status = await conn.execute('DELETE FROM istio_group WHERE id = $1', group_id)
             await _drop_orphan_clusters(conn)
     return status != 'DELETE 0'
+
+
+async def save_variables(group_id: int, variables: Dict[str, Dict[str, str]]) -> None:
+    """整体替换组里这些集群的变量({k8s_name: {名称: 值}});没给的集群不变。集群必须在组里(调用方检查)。"""
+    async with db.get_pool().acquire() as conn:
+        async with conn.transaction():
+            for k8s_name, items in variables.items():
+                await conn.execute(
+                    'UPDATE istio_group_cluster SET variables = $3::jsonb WHERE group_id = $1 AND k8s_name = $2',
+                    group_id, k8s_name, _dump(items or {}))
+
+
+async def _group_variables(group_id: int) -> Dict[str, Dict[str, str]]:
+    """组里各集群的变量:{k8s_name: {名称: 值}}"""
+    rows = await db.pg_fetch('SELECT k8s_name, variables FROM istio_group_cluster WHERE group_id = $1', group_id)
+    return {row['k8s_name']: _load(row['variables']) or {} for row in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +373,7 @@ def _assemble(vs_rows, route_rows, binding_rows, domain_rows) -> List[dict]:
 
 
 async def list_standards(group_id: int) -> List[dict]:
-    """组里所有组标准(含规则、各集群绑定和规则在各集群的域名),用于组矩阵。"""
+    """组里所有组标准(含规则、各集群绑定和规则在各集群的域名,以及组里各集群的变量 variables),用于组矩阵。"""
     vs_rows = await db.pg_fetch(
         f'SELECT {_VS_COLS} FROM istio_vs WHERE group_id = $1 ORDER BY namespace, name', group_id)
     route_rows = await db.pg_fetch(
@@ -366,7 +385,9 @@ async def list_standards(group_id: int) -> List[dict]:
     domain_rows = await db.pg_fetch(
         'SELECT d.route_id, d.k8s_name, d.domains FROM istio_vs_route_domain d '
         'JOIN istio_vs v ON v.id = d.vs_id WHERE v.group_id = $1', group_id)
-    return _assemble(vs_rows, route_rows, binding_rows, domain_rows)
+    variables = await _group_variables(group_id)
+    return [{**standard, 'variables': variables}
+            for standard in _assemble(vs_rows, route_rows, binding_rows, domain_rows)]
 
 
 async def get_standard(vs_id: int) -> Optional[dict]:
@@ -379,7 +400,9 @@ async def get_standard(vs_id: int) -> Optional[dict]:
         f'SELECT {_BINDING_COLS} FROM istio_vs_cluster b WHERE b.vs_id = $1 ORDER BY b.k8s_name', vs_id)
     domain_rows = await db.pg_fetch(
         'SELECT route_id, k8s_name, domains FROM istio_vs_route_domain WHERE vs_id = $1', vs_id)
-    return _assemble(vs_rows, route_rows, binding_rows, domain_rows)[0]
+    standard = _assemble(vs_rows, route_rows, binding_rows, domain_rows)[0]
+    standard['variables'] = await _group_variables(standard['group_id'])
+    return standard
 
 
 async def find_standard(group_id: int, namespace: str, name: str) -> Optional[dict]:
@@ -574,7 +597,7 @@ async def _renumber(conn, vs_id: int) -> None:
 
 
 async def create_route(vs_id: int, route: dict, username: str) -> int:
-    """新增规则;route['domains'] 是各集群的域名(集群必须已纳入该 VS)。"""
+    """新增规则;route['domains'] 是各集群的域名(集群必须已纳入该 VS),route['headers'] 存进 extra。"""
     async with db.get_pool().acquire() as conn:
         async with conn.transaction():
             if await conn.fetchval('SELECT 1 FROM istio_vs WHERE id = $1 FOR UPDATE', vs_id) is None:
@@ -587,28 +610,35 @@ async def create_route(vs_id: int, route: dict, username: str) -> int:
                 await _check_priority(conn, vs_id, priority)
             route_id = await conn.fetchval(
                 'INSERT INTO istio_vs_route (vs_id, priority, name, match_rules, rewrite_rules, forward_type, '
-                'forward_detail, timeout) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7::jsonb, $8) RETURNING id',
+                'forward_detail, timeout, extra) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7::jsonb, $8, $9::jsonb) '
+                'RETURNING id',
                 vs_id, priority, route.get('name'), _dump(route.get('match_rules')), _dump(route.get('rewrite_rules')),
-                route.get('forward_type'), _dump(route.get('forward_detail')), route.get('timeout'))
+                route.get('forward_type'), _dump(route.get('forward_detail')), route.get('timeout'),
+                _dump(S.merge_extra(None, route.get('headers'))))
             await _save_domains(conn, route_id, route.get('domains') or {})
             await _touch_vs(conn, vs_id, username)
     return route_id
 
 
 async def update_route(route_id: int, route: dict, username: str) -> int:
-    """修改规则;规则里未建模的字段(extra)保持不变。priority 不传就保持原位置;各集群的域名整体替换。返回所属 VS。"""
+    """修改规则;规则里未建模的字段(extra)保持不变,只有 route 里带了 headers 时替换 extra 里的 headers。
+    priority 不传就保持原位置;各集群的域名整体替换。返回所属 VS。"""
     async with db.get_pool().acquire() as conn:
         async with conn.transaction():
             vs_id = await _route_vs_id(conn, route_id)
             priority = route.get('priority')
             if priority is not None:
                 await _check_priority(conn, vs_id, priority, route_id)
+            extra = _load(await conn.fetchval('SELECT extra FROM istio_vs_route WHERE id = $1', route_id))
+            if 'headers' in route:
+                extra = S.merge_extra(extra, route['headers'])
             await conn.execute(
                 'UPDATE istio_vs_route SET name = $2, match_rules = $3::jsonb, rewrite_rules = $4::jsonb, '
-                'forward_type = $5, forward_detail = $6::jsonb, timeout = $7, priority = COALESCE($8, priority) '
-                'WHERE id = $1',
+                'forward_type = $5, forward_detail = $6::jsonb, timeout = $7, priority = COALESCE($8, priority), '
+                'extra = $9::jsonb WHERE id = $1',
                 route_id, route.get('name'), _dump(route.get('match_rules')), _dump(route.get('rewrite_rules')),
-                route.get('forward_type'), _dump(route.get('forward_detail')), route.get('timeout'), priority)
+                route.get('forward_type'), _dump(route.get('forward_detail')), route.get('timeout'), priority,
+                _dump(extra))
             await _save_domains(conn, route_id, route.get('domains') or {})
             await _touch_vs(conn, vs_id, username)
     return vs_id

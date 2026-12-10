@@ -124,6 +124,96 @@ def test_clean_live_drops_managed_fields_and_last_applied():
     assert S.clean_live({'kind': 'VirtualService'}) == {'kind': 'VirtualService'}
 
 
+# ---------------------------------------------------------------- 规则的 headers(请求头 / 响应头修改)
+HEADERS = {
+    'request': {'set': {'X-Forwarded-Proto': 'https'}},
+    'response': {'remove': ['x-frame-options'],
+                 'set': {'content-security-policy': "frame-ancestors 'self' https://a.example.com"}},
+}
+
+
+def test_rule_headers_round_trip_through_extra():
+    """规则级 headers 和多个 uri 条件、authority + uri、超时一起:采集 → 组标准 → 下发不丢,headers 在 extra 里。"""
+    rules = [
+        {'headers': copy.deepcopy(HEADERS),
+         'match': [{'uri': {'prefix': '/h5/wecom/'}}, {'uri': {'prefix': '/bff/web'}}, {'uri': {'prefix': '/bff/auth'}}],
+         'route': [{'destination': {'host': 'web-agent.infra.svc.cluster.local', 'port': {'number': 10000}}}],
+         'timeout': '30s'},
+        {'headers': copy.deepcopy(HEADERS),
+         'match': [{'authority': {'exact': 'a.example.com'}, 'uri': {'prefix': '/api/proxy/web'}}],
+         'route': [{'destination': {'host': 'agent.infra.svc.cluster.local', 'port': {'number': 10000}}}],
+         'timeout': '30s'},
+    ]
+    spec = vs_spec(routes=rules)
+    parsed = S.parse_spec(spec)
+    first, second = parsed['routes']
+    assert first['extra'] == {'headers': HEADERS} and first['timeout'] == '30s'
+    assert second['match_rules'] == [{'uri': {'prefix': '/api/proxy/web'}, S.DOMAIN_KEY: True}]
+    assert S.split_extra(first['extra']) == (HEADERS, None)
+    second['domains'] = {'k': second['domain_lists']}
+    rendered = S.render_spec(parsed['vs'], parsed['routes'], parsed['hosts'], 'k')
+    assert S.canonical(rendered) == S.canonical(spec)
+
+
+def test_clean_headers_normalizes_and_keeps_unknown_fields():
+    assert S.clean_headers(None) is None
+    assert S.clean_headers({}) is None
+    assert S.clean_headers({'request': {'set': {}, 'remove': []}, 'response': None}) is None
+    assert S.clean_headers(copy.deepcopy(HEADERS)) == HEADERS
+    cleaned = S.clean_headers({
+        'request': {'set': {' X-A ': 'a b', 'Host': 'new.example.com'}, 'add': {':authority': 'x', 'X-B': '100%%'},
+                    'remove': ['x-c', 'X-C', ' x-d ']},
+        'response': {'set': {'x-e': '%HOSTNAME%', 'x-f': 'prefix %REQ(x-id)% suffix'}, 'future': {'k': 1}},
+        'other': True,
+    })
+    assert cleaned == {
+        'request': {'set': {'X-A': 'a b', 'Host': 'new.example.com'}, 'add': {':authority': 'x', 'X-B': '100%%'},
+                    'remove': ['x-c', 'x-d']},  # 删两次和删一次一样,去重不报错
+        'response': {'set': {'x-e': '%HOSTNAME%', 'x-f': 'prefix %REQ(x-id)% suffix'}, 'future': {'k': 1}},
+        'other': True,
+    }
+
+
+@pytest.mark.parametrize('headers,message', [
+    ('x', 'headers 必须是对象'),
+    ({'request': ['x']}, '请求头必须是对象'),
+    ({'request': {'set': ['x']}}, '请求头 set 必须是「头名: 值」'),
+    ({'response': {'remove': 'x'}}, '响应头 remove 必须是头名的列表'),
+    ({'request': {'set': {' ': 'v'}}}, '请求头 set 里有空的头名'),
+    ({'request': {'set': {'X A': 'v'}}}, '请求头 set 的 X A 只能用字母、数字'),
+    ({'request': {'set': {':path': '/x'}}}, '请求头 set 的 :path 是冒号开头的伪头部'),
+    ({'request': {'remove': ['Host']}}, '请求头 remove 的 Host 只能在请求头的 set / add 里修改'),
+    ({'response': {'set': {':authority': 'x'}}}, '响应头 set 的 :authority 只能在请求头的 set / add 里修改'),
+    ({'request': {'set': {'X-A': 1}}}, '请求头 set 的 X-A 的值必须是字符串'),
+    ({'request': {'set': {'X-A': 'a\nb'}}}, '请求头 set 的 X-A 的值不能有换行等控制字符'),
+    ({'response': {'add': {'X-A': '50%'}}}, '响应头 add 的 X-A 的值里有单独的 %'),
+    ({'response': {'set': {'X-A': '%START_TIME%%'}}}, '的值里有单独的 %'),
+    ({'response': {'set': {'X-A': 'a', 'x-a': 'b'}}}, '响应头 set 里 x-a 重复了'),
+])
+def test_clean_headers_rejects_what_istio_rejects(headers, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        S.clean_headers(headers)
+
+
+def test_header_value_issue():
+    for value in ('', 'plain', '100%%', '%HOSTNAME%', 'a %REQ(x)% b %%', "frame-ancestors 'self'", 'tab\there'):
+        assert S.header_value_issue(value) is None, value
+    for value in ('abc%123', '%', '%START_TIME%%', 'a\rb', 'del\x7f'):
+        assert S.header_value_issue(value), value
+
+
+def test_split_and_merge_extra_keep_other_fields():
+    retries = {'retries': {'attempts': 3}}
+    assert S.split_extra(None) == (None, None)
+    assert S.split_extra({'headers': HEADERS, **retries}) == (HEADERS, retries)
+    assert S.split_extra({'headers': {}}) == (None, None)
+    assert S.merge_extra(None, None) is None
+    assert S.merge_extra(None, HEADERS) == {'headers': HEADERS}
+    assert S.merge_extra({'headers': {'request': {}}, **retries}, HEADERS) == {**retries, 'headers': HEADERS}
+    assert S.merge_extra({'headers': HEADERS, **retries}, None) == retries
+    assert S.merge_extra({'headers': HEADERS}, None) is None
+
+
 def test_hash_ignores_key_order_and_empty_values():
     a = {'hosts': ['x'], 'http': [{'match': [], 'route': [{'destination': {'host': 'd'}}], 'timeout': None}]}
     b = {'http': [{'route': [{'destination': {'host': 'd'}}]}], 'gateways': [], 'hosts': ['x']}
@@ -897,3 +987,132 @@ def test_find_conflicts_only_with_groups_sharing_clusters():
     others[0]['standards'] = {('ns', 'only-mine')}
     others[0]['scope'] = S.VSScope()
     assert S.find_conflicts(1, ['beta'], [('ns', 'only-mine')], others[:1], present)[('ns', 'only-mine')][0]['group'] == 'B'
+
+
+# ---------------------------------------------------------------- 集群变量
+VARS = {'beta-k': {'origins': 'https://t.example.com https://d.example.com', 'env': 'beta'},
+        'prod-a': {'origins': 'https://m.example.com', 'env': 'prod'}}
+
+
+def csp_rule(origins='${origins}', env='${env}', timeout='30s'):
+    """规则上的 CSP 和转发目标上的请求头都按集群不同;默认写法是组标准里的 ${名称}。"""
+    return {'headers': {'response': {'remove': ['x-frame-options'],
+                                      'set': {'content-security-policy': f"frame-ancestors 'self' {origins}"}}},
+            'match': [{'uri': {'prefix': '/h5/'}}],
+            'route': [{'destination': {'host': 'agent.infra.svc.cluster.local', 'port': {'number': 10000}},
+                       'headers': {'request': {'set': {'X-Env': env}}}}],
+            'timeout': timeout}
+
+
+def var_default(env='${env}'):
+    return {'route': [{'destination': {'host': 'web.ns.svc.cluster.local', 'port': {'number': 80}},
+                       'headers': {'request': {'set': {'X-Env': env}}}}]}
+
+
+def var_live(site, **kw):
+    """组标准代入 site 的变量后的样子(集群现状)。"""
+    values = VARS[site]
+    rules = [csp_rule(values['origins'], values['env'], **kw), route('/${raw}/', 1)]
+    return vs_spec(hosts=[f'{site}.example.com'], routes=rules, default=var_default(values['env']))
+
+
+def var_standard():
+    spec = vs_spec(routes=[csp_rule(), route('/${raw}/', 1)], default=var_default())
+    bindings = {site: {'hosts': [f'{site}.example.com'], 'applied_hash': None, 'applied_at': None,
+                       'applied_by': ''} for site in ('beta-k', 'beta-p', 'prod-a')}
+    return {**make_standard(spec, bindings), 'variables': copy.deepcopy(VARS)}
+
+
+def test_render_substitutes_each_clusters_variables():
+    standard = var_standard()
+    shared = S.standard_spec(standard)
+    # 只认 Header 修改的值(规则上的、转发目标上的,默认路由也算);uri 里的 ${raw} 原样不动
+    assert S.spec_var_refs(shared) == ['origins', 'env']
+    csp = shared['http'][0]['headers']['response']['set']['content-security-policy']
+    assert csp == "frame-ancestors 'self' ${origins}"
+    for site in ('beta-k', 'prod-a'):
+        rendered = S.standard_spec(standard, [f'{site}.example.com'], site)
+        assert S.canonical(rendered) == S.canonical(var_live(site))
+        assert S.missing_vars(standard, site) == []
+    assert S.missing_vars(standard, 'beta-p') == ['origins', 'env']
+    standard['variables']['beta-p'] = {'env': 'beta'}
+    assert S.missing_vars(standard, 'beta-p') == ['origins']
+    # 渲染不改组标准本身
+    assert standard['routes'][0]['extra']['headers']['response']['set']['content-security-policy'] == csp
+
+
+def test_status_and_versions_with_variables():
+    standard = var_standard()
+    standard['bindings']['beta-k']['applied_hash'] = S.spec_hash(var_live('beta-k'))
+    snapshots = {('beta-k', 'istio-system', 'demo'): var_live('beta-k'),
+                 ('prod-a', 'istio-system', 'demo'): var_live('prod-a'),
+                 ('beta-p', 'istio-system', 'demo'): var_live('beta-k')}
+    row = S.build_matrix(CLUSTERS[:3], [standard], snapshots)[0]
+    assert {k: c['status'] for k, c in row['cells'].items()} == {
+        'beta-k': S.SYNCED, 'beta-p': S.NOVARS, 'prod-a': S.SYNCED}
+    # 只是变量值不同的算同一个版本,和组标准一样(beta-p 没有变量,按 beta-k 的值配的,和组标准对不上)
+    assert [v['clusters'] for v in row['versions']] == [['beta-k', 'prod-a'], ['beta-p']]
+    assert row['standard_version'] == 'A' and row['var_refs'] == ['origins', 'env']
+    assert "headers.response.set.content-security-policy: frame-ancestors 'self' ${origins}" in row['search_lines']
+    # 集群里的值被人改过:不再是同一个版本
+    changed = var_live('prod-a')
+    changed['http'][0]['route'][0]['headers']['request']['set']['X-Env'] = 'x'
+    snapshots[('prod-a', 'istio-system', 'demo')] = changed
+    row = S.build_matrix(CLUSTERS[:3], [standard], snapshots)[0]
+    assert [v['clusters'] for v in row['versions']] == [['beta-k'], ['beta-p'], ['prod-a']]
+    assert row['cells']['prod-a']['status'] == S.DIFF
+    status, _ = S.cluster_status(standard, standard['bindings']['beta-p'], 'beta-p', None, True)
+    assert status == S.NOVARS
+
+
+@pytest.mark.parametrize('value,message', [
+    ('x', '集群 k 的变量必须是「名称: 值」'),
+    ({'1a': 'v'}, '集群 k 的变量名 1a 只能用字母、数字和下划线'),
+    ({'a-b': 'v'}, '变量名 a-b 只能用字母'),
+    ({'a': 1}, '集群 k 的变量 a 的值必须是字符串'),
+    ({'a': 'x ${b}'}, '集群 k 的变量 a 的值里不能再引用变量'),
+    ({'a': '50%'}, '集群 k 的变量 a 的值里有单独的 %'),
+    ({'a': 'x\ny'}, '集群 k 的变量 a 的值不能有换行等控制字符'),
+    ({'a': 'x' * (S.VAR_VALUE_MAX + 1)}, '值太长'),
+])
+def test_clean_variables_rejects(value, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        S.clean_variables(value, 'k')
+
+
+def test_clean_variables_trims_and_drops_empty():
+    assert S.clean_variables(None) == {}
+    assert S.clean_variables({' a ': ' v ', 'b': '  ', '_c1': '100%%'}) == {'a': 'v', '_c1': '100%%'}
+
+
+def test_header_value_variable_syntax():
+    for value in ('${a}', "frame-ancestors 'self' ${origins}", '${a}${b_2}', '$ {a}', '$a'):
+        assert S.header_value_issue(value) is None, value
+    for value in ('${a-b}', '${1a}', 'x ${', '${}'):
+        assert '${名称}' in S.header_value_issue(value), value
+    with pytest.raises(ValueError, match='变量要写成'):
+        S.clean_headers({'response': {'set': {'x': '${a.b}'}}})
+
+
+def test_sync_and_reset_keep_variables():
+    """从集群现状更新组标准:值正好等于代入该集群变量后的值的保留 ${名称},被人改过的用现状里的值。"""
+    standard = var_standard()
+    live = var_live('beta-k', timeout='60s')
+    live['http'][-1]['timeout'] = '9s'  # 默认路由也改一下
+    for render_k8s in ('beta-k', None):  # 对比时组标准一侧按集群显示,或者显示 ${名称}
+        vs, routes, summary = S.sync_standard(standard, render_k8s, 'beta-k', live, {}, [(0, 0)], default=True)
+        assert routes[0]['timeout'] == '60s' and summary['replaced'] == 1
+        assert routes[0]['extra']['headers'] == standard['routes'][0]['extra']['headers']
+        assert routes[0]['forward_detail'][0]['headers'] == {'request': {'set': {'X-Env': '${env}'}}}
+        assert vs['df_forward_detail'][0]['headers'] == {'request': {'set': {'X-Env': '${env}'}}}
+        assert vs['df_forward_timeout'] == '9s'
+    # 以集群现状更新组标准(整份)同样保留;集群里被人改过的值不保留
+    live['http'][0]['headers']['response']['set']['content-security-policy'] = "frame-ancestors 'self'"
+    parsed = S.parse_spec(S.keep_variables(standard, 'beta-k', live))
+    assert parsed['routes'][0]['extra']['headers']['response']['set']['content-security-policy'] == \
+        "frame-ancestors 'self'"
+    assert parsed['routes'][0]['forward_detail'][0]['headers']['request']['set']['X-Env'] == '${env}'
+    assert live['http'][0]['route'][0]['headers']['request']['set']['X-Env'] == 'beta'  # 不改传入的
+    # 组标准没用变量:原样返回
+    plain = make_standard(vs_spec(), {})
+    assert S.keep_variables(plain, 'beta-k', vs_spec()) == vs_spec()

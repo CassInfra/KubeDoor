@@ -130,7 +130,7 @@ async function submit() {
     results.value = next;
     const ok = res.data.filter(r => r.success);
     const failed = res.data.length - ok.length;
-    const notes = (["pending", "incomplete"] as const)
+    const notes = (["pending", "incomplete", "novars"] as const)
       .map(status => ({
         label: STATUS_META[status].label,
         count: ok.filter(r => r.status === status).length

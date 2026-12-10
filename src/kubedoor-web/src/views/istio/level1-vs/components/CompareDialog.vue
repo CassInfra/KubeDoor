@@ -505,6 +505,13 @@ const missingDomains = computed(() =>
     .map(side => `${side?.label}:${side?.missing_domains?.join("、")}`)
 );
 
+/** 组标准一侧用到了、该集群还没设置的变量(那一侧显示的是 ${名称} 原样) */
+const missingVars = computed(() =>
+  [result.value?.left, result.value?.right]
+    .filter(side => side?.missing_vars?.length)
+    .map(side => `${side?.label}:${side?.missing_vars?.join("、")}`)
+);
+
 const { clusterCan } = useIstioPermission();
 
 /** 对比里涉及的集群现状(右侧优先),用于「以现状为准」「下发」 */
@@ -641,6 +648,15 @@ function rowClass({ row }: { row: RouteDiffRow }) {
           :closable="false"
           show-icon
           :title="`还没设置这些规则的域名,不能下发 —— ${item}`"
+          class="mb-2"
+        />
+        <el-alert
+          v-for="item in missingVars"
+          :key="'vars-' + item"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`还没设置这些集群变量,不能下发(在列表页「集群变量」里设置)—— ${item}`"
           class="mb-2"
         />
 

@@ -4,7 +4,7 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `spec.py` | 纯逻辑:解析 / 渲染 spec、域名条件按集群拆分与展开、归一化哈希、规则对齐对比、从集群现状同步到组标准、规范检查、组的 VS 范围与跨组冲突、组矩阵 |
+| `spec.py` | 纯逻辑:解析 / 渲染 spec、域名条件按集群拆分与展开、规则 headers(请求头 / 响应头修改)的校验、集群变量的代入与保留、归一化哈希、规则对齐对比、从集群现状同步到组标准、规范检查、组的 VS 范围与跨组冲突、组矩阵 |
 | `store.py` | 数据访问(asyncpg,经 `db.py` 连接池) |
 | `handlers.py` | `/api/istio/*` 接口;调 agent 的列出 / 查看 / 下发 / 删除接口,改集群前备份、回退 |
 | `../db.sql` | 第 6~8 节:`istio_*` 十张表(含早先「一个集群只属于一个组」结构的升级) |
@@ -20,6 +20,7 @@
 - **组标准 VS**:花折保存的那一份,按「组 + 命名空间 + 名称」唯一。**规则、默认路由、gateways 全组共用**,用户修改的就是它。
 - **部署关系**:每个 VS 自己选择部署到组内哪些集群(测试环境往往有全部 VS,各项目的生产集群只有一部分);
   **hosts 和规则里的域名条件按集群各自维护**。没有部署关系 = 这个 VS 不部署到该集群。
+- **集群变量**:组里每个集群一套 `{名称: 值}`,Header 修改的值里写 `${名称}`,下发时代入,见「集群变量」。
 - **集群现状**:采集到的各集群 VirtualService 原样快照(只读,按集群存,各组共用),只用于对比、纳管和状态判断;
   采集状态(时间、采集人、VS 总数)在 `istio_cluster_state`。集群不在任何组里时,它的现状一并删除。
 
@@ -112,6 +113,7 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 - gateways、默认路由、其他字段(`extra_spec`)不同时也能同步,现状里没有的就是从组标准删掉;hosts 各集群独立,不同步。
 - 同步来的规则里的域名:来源集群用现状里的;其他已纳入的集群先找组标准里原来对应的规则(匹配条件不算域名、转发目标都一样),
   找不到再取该集群的现状,都没有就留空,状态「缺少域名」。
+- 同步来的 Header 修改:值正好等于组标准代入来源集群变量后的值的,保留 `${名称}`(见「集群变量」),其他集群下发时仍代入各自的值。
 - 「组标准 · 集群」和该集群的现状对比时,存的域名和现状不一样的规则显示「只是域名不同」,也可以同步(换成现状里的域名)。
 - 选的是对比时的对齐结果:对比接口给两边返回 `version`(内容哈希),保存时有一边变了就拒绝(409),刷新对比后重新选。
 - 对比里展开规则是左右逐行对照:两边按行对齐,不同的行标红、行内不同的字加深,一边没有的行显示占位;
@@ -142,10 +144,46 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 采集只建模了 hosts、gateways、http 规则的 `name / match / rewrite / route|delegate / timeout` 和默认路由。
 其他字段(`retries`、`corsPolicy`、`redirect`、`fault`、`mirror`、`tcp`、`tls`、`exportTo` 等)原样存进
 `extra` / `df_extra` / `extra_spec`,渲染时原样带回,所以「采集 → 纳管 → 下发」不会丢配置。
-页面上这些字段只读展示;规则编辑表单不认识的匹配条件、目标字段也原样保留。
+页面上这些字段只读展示(规则的 `headers` 除外,见下一节);规则编辑表单不认识的匹配条件、目标字段也原样保留。
 
 - 默认路由 = 最后一条没有 match 的规则;中间没有 match 的规则保持原位,当普通规则处理。
 - 归一化:省略和空值(`null` / `[]` / `{}`)视为相同,键顺序无关;列表顺序有意义(规则顺序决定命中)。
+
+### 请求头 / 响应头修改
+
+规则上的 `headers`(Istio 的 Headers:`request` / `response` 各有 `set`、`add`、`remove`)不单独建列,和上面的
+未建模字段一起存在 `extra` 里,渲染、对比、同步都和其他字段一样;不同的是接口单独给出、规则弹框可以修改:
+
+- 详情接口每条规则的 `headers` 是从 `extra` 里拆出来的,`extra` 只剩表单不支持的字段。新增 / 修改规则时带了 `headers`
+  就替换 `extra` 里的这一项(`null` 表示去掉),没带就保持原样(还没刷新的旧页面不会清掉它),`extra` 里的其他字段不变。
+- 规则弹框的「Header 修改」对这条规则的所有转发目标生效;只对某个目标生效的写在转发目标上(`route[].headers`)。
+  两处用同一个编辑器(`components/HeaderOpsEditor.vue`):请求头、响应头各一组行,每行选 set(设置,已有的覆盖)/
+  add(追加一个值)/ remove(删除);勾选时默认带出请求头 `X-Forwarded-Proto: https`。
+- 保存前前端(`views/istio/level1-vs/headerOps.ts`)和后端(`spec.clean_headers`)都按 Istio 的校验规则检查:头名只能用
+  HTTP token 字符;`Host` / `:authority` 只能在请求头的 set / add 里(改写域名),其他冒号开头的伪头部不能改;同一侧
+  同一个操作里头名(不区分大小写)不能重复;值不能有换行等控制字符,`%` 本身要写成 `%%`(Envoy 把 `%XXX%` 当变量)。
+  表单不认识的键原样保留。
+
+### 集群变量
+
+规则里有些值各集群不一样(例如 CSP `frame-ancestors` 里允许嵌入的域名,测试和生产不同),组标准又只有一份:
+在 Header 修改的值里写 `${名称}`,下发到哪个集群就代入它的值。
+
+- 变量按「组 + 集群」保存在 `istio_group_cluster.variables`(`{名称: 值}`),组内所有 VirtualService 共用;
+  同一个集群在不同组里可以不同。矩阵页「集群变量」里编辑:每行一个变量、每列一个集群,能看到每个变量被哪些
+  VirtualService 引用,删掉 / 清空还在用的变量前先确认。组级修改(组内每个集群都要有「Istio 修改」)。
+- 只认 Header 修改的值:规则上的、转发目标上的(默认路由也算)的 request / response `set`、`add`;
+  头名、`remove` 和其他字段里的 `${...}` 不代入。名称只能用字母、数字、下划线,不能以数字开头;值里的 `${` 只能用来引用变量。
+- 变量的值去掉首尾空白,空的算没设置;按 Header 值的规则检查(不能换行,`%` 要写成 `%%`),也不能再引用变量。
+- 组标准本身、对比里的「组标准」一侧显示 `${名称}`;「组标准 · 集群」、下发、状态判断都用代入后的内容。
+  用到了某个集群没设置的变量:状态「缺少变量」(`novars`),不能下发。改了变量的值,用到它的 VirtualService
+  在该集群变成「待下发」。
+- 矩阵里分版本时,集群现状里正好等于「组标准代入该集群变量」的值先换回 `${名称}` 再比较,只是变量值不同的集群
+  算同一个版本(和「只是域名不同」一样)。
+- 以集群现状更新组标准、从集群现状同步到组标准时,现状里的值正好等于代入后的值的,保留 `${名称}` 的写法
+  (`spec.keep_variables`);集群里被人改过、对不上的,用现状里的值。
+- 纳管时不会自动识别哪些值该做成变量:先按某个集群纳管,再把规则里的值改成 `${名称}`、在「集群变量」里给各集群
+  填上值,状态就会变回一致。规则弹框保存时,已纳入的集群里有没设置的变量会先提示。
 
 ### 规则名称
 
@@ -191,6 +229,7 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 | 不一致 `diff` | 集群现状不是上次下发的内容:有人直接改过集群、回退过,或纳管后从未下发且不同 |
 | 集群中没有 `missing` | 有部署关系,但集群里没有这个 VS |
 | 缺少域名 `incomplete` | 有规则的域名条件还没设置该集群的域名(或一个都没选),补上前不能下发 |
+| 缺少变量 `novars` | Header 修改的值里用到了该集群还没设置的集群变量,补上前不能下发 |
 | 未采集 `unknown` | 该集群还没采集过现状 |
 | 未纳入 `unbound` | 集群里有同名 VS,但组标准没有部署到该集群;纳入后才能下发,见「纳入集群里已有的 VirtualService」 |
 | 未纳管 `unmanaged` | 还没有组标准,只是集群现状 |
@@ -236,30 +275,31 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/istio/groups` | 组列表(含包含 / 忽略规则、`can_manage`、各集群的 `can_istio`);至少一个集群有「Istio 修改」的账号额外返回能看到的已接入集群、各自已在哪些组里和 `can_istio`(组管理弹框选集群用) |
-| POST / PUT / DELETE | `/api/istio/groups`(`?id=`) | 新建 / 修改 / 删除组。body:`{name, description, clusters:[{k8s_name, env_type, remark}], include_patterns, ignore_patterns}`,规则每条 `{type: glob\|regex, pattern}`,集群顺序即显示顺序;移出组的集群,它在本组的部署关系删除,不再属于任何组的集群,现状和备份也删除 |
+| GET | `/api/istio/groups` | 组列表(含包含 / 忽略规则、`can_manage`、各集群的 `can_istio` 和集群变量 `variables`);至少一个集群有「Istio 修改」的账号额外返回能看到的已接入集群、各自已在哪些组里和 `can_istio`(组管理弹框选集群用) |
+| POST / PUT / DELETE | `/api/istio/groups`(`?id=`) | 新建 / 修改 / 删除组。body:`{name, description, clusters:[{k8s_name, env_type, remark}], include_patterns, ignore_patterns}`,规则每条 `{type: glob\|regex, pattern}`,集群顺序即显示顺序;移出组的集群,它在本组的部署关系删除,不再属于任何组的集群,现状和备份也删除;改组不动集群变量 |
+| PUT | `/api/istio/groups/variables` | 保存集群变量(见「集群变量」):`{group_id, variables: {集群: {名称: 值}}}`,给出的集群整体替换、没给的不变,值为空的去掉;组级修改 |
 | GET | `/api/istio/groups/preview?group_id=&clusters=&include=&ignore=` | 组管理里预览规则(`include` / `ignore` 是 JSON 数组):按所选集群已采集的现状,每个 VS 归本组还是被忽略、和哪些组冲突;不保存 |
-| GET | `/api/istio/matrix?group_id=` | 组矩阵:只列本组范围内的 VS,`cells` 按集群给出 hosts、状态、版本、最近一次下发的时间和下发人,`conflicts` 冲突的组,`search_lines` 搜索用的规则内容(见「矩阵搜索」),`domain_issues` 域名冲突(见「域名冲突检查」,每条前面是集群);另给 `ignored`(被忽略的 VS 和原因)和 `stats`(总数、忽略数) |
+| GET | `/api/istio/matrix?group_id=` | 组矩阵:只列本组范围内的 VS,`cells` 按集群给出 hosts、状态、版本、最近一次下发的时间和下发人,`conflicts` 冲突的组,`search_lines` 搜索用的规则内容(见「矩阵搜索」),`domain_issues` 域名冲突(见「域名冲突检查」,每条前面是集群),`var_refs` 组标准用到的集群变量;另给 `ignored`(被忽略的 VS 和原因)和 `stats`(总数、忽略数) |
 | POST | `/api/istio/collect` | 刷新现状:`{group_id, k8s_names?}`,逐个集群返回成功 / 失败,以及 VS 总数、归本组的个数、被忽略的个数 |
 | POST | `/api/istio/ignore` / `/api/istio/unignore` | `{group_id, items:[{namespace, name}]}`:在本组忽略 / 取消忽略(被组规则排除的取消忽略后单独纳入) |
 | GET | `/api/istio/live?group_id=&k8s_name=&namespace=&name=` | 查看集群里 VS 的现状(实时取完整对象,见上文):`{object, full}`,`full=false` 是旧版 agent,只有 spec |
 | POST | `/api/istio/live/delete` | `{group_id, k8s_name, namespace, name}`:删除集群里的 VS(删除前先备份),见上文;审计 `istio.delete` |
 | GET | `/api/istio/live/backups?group_id=&k8s_name=&namespace=&name=` | 集群里这个 VirtualService 的备份,新的在前:`{keep, live, live_error, backups:[{id, spec, exists, resource_version, action, created_by, created_at, same}]}`。`action` 是备份之后做的操作(`apply` / `rollback` / `delete`),`spec` 为空表示当时集群里还没有;`live` 是实时取的集群现状,取不到时为空、`live_error` 说明原因,`same` = 和现状一样。要有该集群的读权限 |
 | POST | `/api/istio/live/rollback` | `{group_id, k8s_name, namespace, name, backup_id}`:把集群里的 VirtualService 回退到这份备份(见上文),只改集群;审计 `istio.rollback` |
-| GET | `/api/istio/compare?group_id=&namespace=&name=&left=&right=` | 对比。一方是 `standard`(组标准,不含 hosts,域名显示 `<按集群>`)、`standard@集群`、`cluster@集群`(现状);`diff.rules_same` = 只差 hosts 和域名,规则行 `op=domains` = 只是域名不同、`target` = 转发目标;两边的 `version` 是内容哈希,同步到组标准时用 |
+| GET | `/api/istio/compare?group_id=&namespace=&name=&left=&right=` | 对比。一方是 `standard`(组标准,不含 hosts,域名显示 `<按集群>`、集群变量显示 `${名称}`)、`standard@集群`(代入该集群的域名和变量,`missing_vars` 没设置的变量)、`cluster@集群`(现状);`diff.rules_same` = 只差 hosts 和域名,规则行 `op=domains` = 只是域名不同、`target` = 转发目标;两边的 `version` 是内容哈希,同步到组标准时用 |
 | POST | `/api/istio/import` | 纳管:`{group_id, items:[{namespace, name, base, clusters}]}`,以 base 集群现状生成组标准,各集群 hosts 和域名取自己的现状 |
 | POST | `/api/istio/bind` | 纳入:`{group_id, items:[{vs_id, k8s_name}]}`,组标准部署到集群里已有同名 VirtualService 的集群(「未纳入」),hosts 和域名取该集群的现状,现状哈希记为「上次下发」;逐项返回 `{vs_id, k8s_name, namespace, name, success, status, error}`,`status` 是纳入后的状态。集群里没有、已经部署、被忽略、和其他组冲突的项失败,不影响其他项 |
 | POST | `/api/istio/vs/sync/preview`、`/api/istio/vs/sync` | 从集群现状同步到组标准(见上文):`{group_id, namespace, name, standard: standard\|standard@集群, k8s_name, rules:[{standard_index, live_index}], gateways, default, extra, standard_version, live_version}`。`rules` 是对比里要同步的规则行(两边的序号,从 0 开始),`*_version` 是对比接口两边的 `version`;preview 不保存,返回保存后的组标准(和对比里组标准一侧一样显示)、改动统计、会缺少域名的集群 |
 | POST | `/api/istio/vs/reset` | 以某集群现状更新组标准的共用部分:`{vs_id, k8s_name}`,hosts 不变;域名见上文 |
-| GET | `/api/istio/vs?vs_id=` | 组标准详情:共用部分、规则(`domains`:各集群的域名)、各集群的 hosts 和状态(`missing_domains` 缺哪些规则的域名,`live_domains` 现状里对应规则的域名,`backup_count` 回退用的备份份数,`rolled_back` 下发之后又回退过时是谁、什么时候)、规范检查、`domain_issues` 部署到的集群里的域名冲突(按要下发的内容查) |
+| GET | `/api/istio/vs?vs_id=` | 组标准详情:共用部分、规则(`domains`:各集群的域名;`headers`:从 `extra` 里拆出来的请求头 / 响应头修改,`extra` 只剩其他未建模字段)、各集群的 hosts 和状态(`missing_domains` 缺哪些规则的域名,`missing_vars` 缺哪些集群变量,`variables` 该集群的变量,`live_domains` 现状里对应规则的域名,`backup_count` 回退用的备份份数,`rolled_back` 下发之后又回退过时是谁、什么时候)、规范检查、`domain_issues` 部署到的集群里的域名冲突(按要下发的内容查) |
 | GET | `/api/istio/vs/check?group_id=&namespace=&name=` | 新建前检查:本组是否已有组标准、集群里是否已有同名的、其他组里是否已有、名称是否被本组排除 |
 | POST | `/api/istio/vs` | 新建:`{group_id, namespace, name, gateways, df_*, clusters:[{k8s_name, hosts}], force_include?}`;集群里已有同名 VS 时要求用纳管,其他组里已有的拒绝;名称被本组排除的要 `force_include`(单独纳入) |
 | PUT / DELETE | `/api/istio/vs?vs_id=` | 修改 gateways 和默认路由 / 删除组标准(名称、命名空间不可改) |
 | PUT / DELETE | `/api/istio/vs/cluster` | 部署到某集群并设置 hosts:`{vs_id, k8s_name, hosts, domains?: {规则 id: [[域名]]}}`,新部署且集群里已有同名 VirtualService 时(纳入)把它当时的现状哈希记为「上次下发」/ 不再部署(`?vs_id=&k8s_name=`,该集群的域名一并删除) |
-| POST | `/api/istio/httproute?vs_id=` | 新增规则;`priority` 不传追加到最后,传了检查是否占用;有域名块时带 `domains: {集群: [[域名]]}`,已纳入的集群都要给 |
-| PUT / DELETE | `/api/istio/httproute?route_id=` | 修改(`priority` 不传保持原位置,未建模字段保留,各集群域名整体替换)/ 删除(删除后重排优先级) |
+| POST | `/api/istio/httproute?vs_id=` | 新增规则;`priority` 不传追加到最后,传了检查是否占用;有域名块时带 `domains: {集群: [[域名]]}`,已纳入的集群都要给;`headers` 是请求头 / 响应头修改(见「请求头 / 响应头修改」) |
+| PUT / DELETE | `/api/istio/httproute?route_id=` | 修改(`priority` 不传保持原位置,`headers` 不传保持原样,其他未建模字段保留,各集群域名整体替换)/ 删除(删除后重排优先级) |
 | POST | `/api/istio/httproute/reorder?vs_id=` | 优先级重排为 10、20、30…… |
-| POST | `/api/istio/apply/preview` | `{items:[{vs_id, k8s_name}]}`:从集群取最新现状(顺便刷新快照),逐项给出现状、将要下发的 spec 和结构化差异;不能下发的项(在本组被忽略、和其他组冲突、缺少域名)给出 error;`domain_issues: [{text, new}]` 是列表里能下发的都下发之后这一项的域名冲突,`new` = 集群里原来没有、是这次下发带来的(这样的不能下发) |
+| POST | `/api/istio/apply/preview` | `{items:[{vs_id, k8s_name}]}`:从集群取最新现状(顺便刷新快照),逐项给出现状、将要下发的 spec 和结构化差异;不能下发的项(在本组被忽略、和其他组冲突、缺少域名、缺少变量)给出 error;`domain_issues: [{text, new}]` 是列表里能下发的都下发之后这一项的域名冲突,`new` = 集群里原来没有、是这次下发带来的(这样的不能下发) |
 | POST | `/api/istio/apply` | 下发:同一集群依次、不同集群并行;有不能下发的项整个请求拒绝;先取各集群最新现状,有这次下发带来的域名冲突就整批拒绝(409,见「域名冲突检查」),再用它备份(取不到就不下发这个集群,内容不会变的项不备份);成功的记下发人和内容哈希,完成后重新采集该集群现状;每项记审计 `istio.apply` |
 
 ## 测试

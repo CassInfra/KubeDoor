@@ -345,6 +345,127 @@ async def test_vs_detail_routes_bindings_and_permissions(env):
 
 
 @pytest.mark.asyncio
+async def test_route_headers_are_editable(env):
+    """规则的 headers(请求头 / 响应头修改)存在 extra 里:详情单独给出,新增 / 修改可以改它,其他未建模字段不受影响。"""
+    client, agent, _ = env
+    headers = {'request': {'set': {'X-Forwarded-Proto': 'https'}},
+               'response': {'remove': ['x-frame-options'], 'set': {'content-security-policy': "frame-ancestors 'self'"}}}
+    rule = {**route('/h5/', 10000), 'headers': headers, 'retries': {'attempts': 2}}
+    agent.put('beta-k', 'h', vs(['h-beta.x.com'], [rule]))
+    group_id = await setup_group(client, agent)
+    await call(client, 'POST', '/api/istio/collect', {'group_id': group_id})
+    await call(client, 'POST', '/api/istio/import', {'group_id': group_id, 'items': [
+        {'namespace': NS, 'name': 'h', 'base': 'beta-k', 'clusters': ['beta-k']}]})
+    vs_id = (await matrix(client, group_id))['h']['vs_id']
+
+    async def first_route():
+        return (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']['routes'][0]
+
+    current = await first_route()
+    assert current['headers'] == headers and current['extra'] == {'retries': {'attempts': 2}}
+    path = f"/api/istio/httproute?route_id={current['id']}"
+    body = {key: current[key] for key in ('match_rules', 'rewrite_rules', 'forward_type', 'forward_detail', 'timeout')}
+
+    # 不传 headers(还没刷新的旧页面):保持原样,集群仍然一致
+    await call(client, 'PUT', path, body)
+    assert (await first_route())['headers'] == headers
+    assert cells((await matrix(client, group_id))['h'])['beta-k'] == S.SYNCED
+
+    # 改 headers:extra 里的其他字段保留,下发的内容带上新的 headers
+    changed = {'request': {'set': {'X-Forwarded-Proto': 'https'}, 'add': {'X-Env': 'beta'}}}
+    await call(client, 'PUT', path, {**body, 'headers': changed})
+    current = await first_route()
+    assert current['headers'] == changed and current['extra'] == {'retries': {'attempts': 2}}
+    assert cells((await matrix(client, group_id))['h'])['beta-k'] == S.PENDING
+    await call(client, 'POST', '/api/istio/apply', {'items': [{'vs_id': vs_id, 'k8s_name': 'beta-k'}]})
+    applied = agent.applied[-1][1]['spec']['http'][0]
+    assert applied['headers'] == changed and applied['retries'] == {'attempts': 2}
+
+    # 清空 headers;不合法的 headers 不保存
+    await call(client, 'PUT', path, {**body, 'headers': None})
+    current = await first_route()
+    assert current['headers'] is None and current['extra'] == {'retries': {'attempts': 2}}
+    bad = await call(client, 'PUT', path, {**body, 'headers': {'response': {'set': {'X A': 'v'}}}}, status=400)
+    assert '响应头 set 的 X A 只能用字母、数字' in bad['error']
+
+    # 新增规则带 headers
+    await call(client, 'POST', f'/api/istio/httproute?vs_id={vs_id}', {
+        'match_rules': [{'uri': {'prefix': '/new/'}}], 'forward_type': 'route', 'headers': headers,
+        'forward_detail': [{'destination': {'host': 'n', 'port': {'number': 1}}}]})
+    added = (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']['routes'][-1]
+    assert added['headers'] == headers and added['extra'] is None
+
+
+@pytest.mark.asyncio
+async def test_cluster_variables(env):
+    """集群变量:Header 修改的值里写 ${名称},各集群代入自己的值;没设置的「缺少变量」不能下发。"""
+    client, agent, _ = env
+
+    def csp_rule(origins):
+        return {**route('/h5/', 10000), 'headers': {'response': {'set': {
+            'content-security-policy': f"frame-ancestors 'self' {origins}"}}}}
+
+    agent.put('beta-k', 'h', vs(['h-beta.x.com'], [csp_rule('https://t.x.com https://d.x.com')]))
+    agent.put('prod-a', 'h', vs(['h.x.com'], [csp_rule('https://m.x.com')]))
+    group_id = await setup_group(client, agent)
+    await call(client, 'POST', '/api/istio/collect', {'group_id': group_id})
+    await call(client, 'POST', '/api/istio/import', {'group_id': group_id, 'items': [
+        {'namespace': NS, 'name': 'h', 'base': 'beta-k', 'clusters': ['beta-k', 'prod-a']}]})
+    row = (await matrix(client, group_id))['h']
+    vs_id = row['vs_id']
+    assert len(row['versions']) == 2 and cells(row)['prod-a'] == S.PENDING  # 纳管时值还是写死的
+
+    # 规则里的值改成 ${origins}:两个集群都还没设置这个变量
+    current = (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']['routes'][0]
+    body = {key: current[key] for key in ('match_rules', 'rewrite_rules', 'forward_type', 'forward_detail', 'timeout')}
+    template = {'response': {'set': {'content-security-policy': "frame-ancestors 'self' ${origins}"}}}
+    await call(client, 'PUT', f"/api/istio/httproute?route_id={current['id']}", {**body, 'headers': template})
+    row = (await matrix(client, group_id))['h']
+    assert cells(row) == {'beta-k': S.NOVARS, 'beta-p': S.NONE, 'prod-a': S.NOVARS} and row['var_refs'] == ['origins']
+    preview = (await call(client, 'POST', '/api/istio/apply/preview', {
+        'items': [{'vs_id': vs_id, 'k8s_name': 'beta-k'}]}))['data'][0]
+    assert '还没设置 beta-k 的变量:origins' in preview['error']
+
+    # 设置变量:校验不过的不保存;不在组里的集群拒绝
+    path = '/api/istio/groups/variables'
+    bad = await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'beta-k': {'a-b': 'x'}}}, status=400)
+    assert '集群 beta-k 的变量名 a-b' in bad['error']
+    bad = await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'beta-k': {'a': '50%'}}}, status=400)
+    assert '单独的 %' in bad['error']
+    await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'nope': {'a': 'x'}}}, status=400)
+    await call(client, 'PUT', path, {'group_id': group_id, 'variables': {
+        'beta-k': {'origins': ' https://t.x.com https://d.x.com '}, 'prod-a': {'origins': 'https://m.x.com', 'x': ''}}})
+    row = (await matrix(client, group_id))['h']
+    # 和各自现状一样了;只是变量值不同,算同一个版本
+    assert cells(row) == {'beta-k': S.SYNCED, 'beta-p': S.NONE, 'prod-a': S.SYNCED}
+    assert len(row['versions']) == 1 and row['standard_version'] == 'A'
+    groups = (await call(client, 'GET', '/api/istio/groups'))['data']['groups']
+    members = {c['k8s_name']: c['variables'] for c in groups[0]['clusters']}
+    assert members == {'beta-k': {'origins': 'https://t.x.com https://d.x.com'}, 'beta-p': {},
+                       'prod-a': {'origins': 'https://m.x.com'}}
+    detail = (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']
+    assert detail['routes'][0]['headers'] == template
+    assert {c['k8s_name']: c['missing_vars'] for c in detail['clusters']} == {'beta-k': [], 'beta-p': [], 'prod-a': []}
+
+    # 改生产的值 → 待下发,下发的是代入后的值
+    await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'prod-a': {'origins': 'https://m2.x.com'}}})
+    assert cells((await matrix(client, group_id))['h'])['prod-a'] == S.PENDING
+    await call(client, 'POST', '/api/istio/apply', {'items': [{'vs_id': vs_id, 'k8s_name': 'prod-a'}]})
+    applied = agent.applied[-1][1]['spec']['http'][0]['headers']['response']['set']['content-security-policy']
+    assert applied == "frame-ancestors 'self' https://m2.x.com"
+
+    # 以 beta-k 的现状更新组标准:值等于代入后的值,保留 ${origins}
+    await call(client, 'POST', '/api/istio/vs/reset', {'vs_id': vs_id, 'k8s_name': 'beta-k'})
+    assert (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']['routes'][0]['headers'] == template
+
+    # 组级修改:组内每个集群都要有「Istio 修改」
+    only_k = {'X-Test-Role': 'none', 'X-Test-Clusters': json.dumps({'beta-k': 'admin', 'beta-p': 'read',
+                                                                    'prod-a': 'read'})}
+    await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'beta-k': {}}}, status=403,
+               headers=only_k)
+
+
+@pytest.mark.asyncio
 async def test_group_membership_rules(env, monkeypatch):
     client, agent, _ = env
     import utils

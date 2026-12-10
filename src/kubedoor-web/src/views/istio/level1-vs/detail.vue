@@ -39,6 +39,7 @@ import {
   scopeText,
   toYaml
 } from "./utils";
+import { describeHeaderOps, headerOpsBrief } from "./headerOps";
 
 defineOptions({ name: "Level1VirtualServiceDetail" });
 
@@ -109,7 +110,12 @@ const filteredRoutes = computed(() => {
   const routes = vs.value?.routes ?? [];
   if (!kw) return routes;
   return routes.filter(r =>
-    [r.name, JSON.stringify(r.match_rules), JSON.stringify(r.forward_detail)]
+    [
+      r.name,
+      JSON.stringify(r.match_rules),
+      JSON.stringify(r.forward_detail),
+      describeHeaderOps(r.headers)
+    ]
       .join(" ")
       .toLowerCase()
       .includes(kw)
@@ -425,6 +431,9 @@ onMounted(load);
                   <div v-for="item in row.missing_domains" :key="item">
                     · {{ item }}
                   </div>
+                  <div v-if="row.missing_vars?.length">
+                    · 没有变量:{{ row.missing_vars.join("、") }}
+                  </div>
                 </template>
                 <el-tag
                   size="small"
@@ -708,6 +717,23 @@ onMounted(load);
             <template #default="{ row }">{{ forwardSummary(row) }}</template>
           </el-table-column>
           <el-table-column prop="timeout" label="超时" width="70" />
+          <el-table-column label="Header 修改" width="120" align="center">
+            <template #default="{ row }">
+              <el-tooltip
+                v-if="row.headers"
+                placement="top"
+                :persistent="false"
+              >
+                <template #content>
+                  <pre class="tip-yaml">{{ toYaml(row.headers) }}</pre>
+                </template>
+                <el-tag size="small" disable-transitions>{{
+                  headerOpsBrief(row.headers)
+                }}</el-tag>
+              </el-tooltip>
+              <span v-else class="sub">-</span>
+            </template>
+          </el-table-column>
           <el-table-column label="其他字段" width="90" align="center">
             <template #default="{ row }">
               <el-tooltip v-if="row.extra" placement="top">

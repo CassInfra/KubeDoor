@@ -5,6 +5,11 @@
 - 域名条件(match 里的 authority / headers.host)和 hosts 一样按集群保存:组标准规则的 match 是模板,
   域名条件的位置标成 {"$domains": true},各集群在每个域名块里要匹配的域名单独存,下发时按该集群的域名展开。
 - render_spec:组标准 + 某个集群的 hosts 和域名 → 下发到该集群的 spec。
+- clean_headers / split_extra / merge_extra:规则的 headers(请求头 / 响应头的 set / add / remove)不单独建列,
+  和其他未建模字段一起存在 extra 里;接口单独给出、规则弹框可以修改,渲染时随 extra 原样带上。
+- 集群变量:Header 修改的值里写 ${名称},渲染到某个集群时代入该集群在组里设置的值(组标准还是一份,
+  各集群不一样的值放在变量里);没设置的集群状态「缺少变量」。从集群现状同步到组标准时,值正好等于代入后的值的
+  保留 ${名称}(keep_variables);算各集群的规则版本时,只是变量值不同的算同一个版本(templated_vars)。
 - spec_hash / shared_hash / rule_digest:归一化后的哈希。spec_hash 判断「集群现状 = 组标准」;
   shared_hash 不含 hosts;rule_digest 再不算域名的值,判断各集群的规则是否一致(版本 A / B)。
 - diff_specs:两份 spec 的结构化差异,http 规则按匹配条件对齐(名称跟着重写走,不是规则的标识),
@@ -61,6 +66,7 @@ PENDING = 'pending'      # 不一致,但集群里仍是上次下发(或纳管时
 DIFF = 'diff'            # 集群里不是上次下发的内容:有人直接改过集群、回退过,或纳管后从未下发且不同
 MISSING = 'missing'      # 纳入了该集群,但集群里没有这个 VS
 INCOMPLETE = 'incomplete'  # 有规则的域名条件还没设置该集群的域名,设置后才能下发
+NOVARS = 'novars'        # Header 修改的值里用了该集群还没设置的变量,设置后才能下发
 UNKNOWN = 'unknown'      # 该集群还没采集过现状
 UNBOUND = 'unbound'      # 组标准没纳入该集群,但集群里有同名 VS
 UNMANAGED = 'unmanaged'  # 还没有组标准(未纳管),集群里有
@@ -355,7 +361,8 @@ def render_default(vs: dict) -> Optional[dict]:
 
 def render_spec(vs: dict, routes: Iterable[dict], hosts: Optional[Iterable[str]],
                 k8s_name: Optional[str] = None) -> dict:
-    """组标准 + hosts → spec;给了集群时规则里的域名条件用该集群的域名,否则显示占位。"""
+    """组标准 + hosts → spec;给了集群时规则里的域名条件用该集群的域名、Header 修改的值代入该集群的变量
+    (vs['variables'],组里各集群的变量),否则显示占位和 ${名称}。"""
     spec = {'hosts': list(hosts or [])}
     if vs.get('gateways'):
         spec['gateways'] = list(vs['gateways'])
@@ -363,6 +370,10 @@ def render_spec(vs: dict, routes: Iterable[dict], hosts: Optional[Iterable[str]]
     default = render_default(vs)
     if default:
         http.append(default)
+    values = cluster_vars(vs, k8s_name)
+    if values is not None:
+        for entry in http:  # 上面渲染出来的都是新的对象,直接改
+            _substitute_entry(entry, values)
     if http:
         spec['http'] = http
     for key, value in (vs.get('extra_spec') or {}).items():
@@ -395,6 +406,295 @@ def clean_live(obj: dict) -> dict:
             if not annotations:
                 metadata.pop('annotations')
     return obj
+
+
+# ---------------------------------------------------------------------------
+# 规则的 headers:请求头 / 响应头的 set / add / remove(存在 extra 里)
+# ---------------------------------------------------------------------------
+HEADERS_KEY = 'headers'
+HEADER_SIDES = {'request': '请求头', 'response': '响应头'}
+# HTTP 头名的 token 字符(RFC 7230),和 Istio 校验头名用的一样
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# 集群变量:名称只能用字母、数字、下划线,不能以数字开头;Header 修改的值里写 ${名称}
+VAR_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+_VAR_REF_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
+
+
+def header_name_issue(side: str, op: str, name: str) -> Optional[str]:
+    """头名的问题,和 Istio 的校验一致:Host / :authority 只能在请求头的 set / add 里(改写域名),
+    其他冒号开头的伪头部都不能改;其余只能用 token 字符。"""
+    if name.lower() in ('host', ':authority'):
+        return None if side == 'request' and op in ('set', 'add') else '只能在请求头的 set / add 里修改(改写域名)'
+    if name.startswith(':'):
+        return '是冒号开头的伪头部,不能修改'
+    if not _HEADER_NAME_RE.match(name):
+        return '只能用字母、数字和 - _ . 等符号,不能有空格'
+    return None
+
+
+def header_value_issue(value: str) -> Optional[str]:
+    """头的值的问题,和 Istio 的校验一致:不能有换行等控制字符;Envoy 把 %XXX% 当变量,% 本身要写成 %%。
+    另外 ${ 只能用来引用集群变量(${名称})。"""
+    if any((ord(ch) < 32 and ch != '\t') or ord(ch) == 127 for ch in value):
+        return '不能有换行等控制字符'
+    if '${' in _VAR_REF_RE.sub('', value):
+        return '里的变量要写成 ${名称},名称只能用字母、数字和下划线,不能以数字开头'
+    index = 0
+    while index < len(value):
+        if value[index] != '%':
+            index += 1
+        elif value[index + 1:index + 2] == '%':
+            index += 2
+        else:
+            end = value.find('%', index + 1)
+            if end < 0:
+                return '里有单独的 %:Envoy 把 %XXX% 当变量,% 本身要写成 %%'
+            index = end + 1
+    return None
+
+
+def _clean_header_ops(side: str, ops: dict) -> dict:
+    label = HEADER_SIDES[side]
+    result = {}
+    for op, spec in ops.items():
+        if spec is None:
+            continue
+        if op not in ('set', 'add', 'remove'):
+            result[op] = copy.deepcopy(spec)  # 表单不认识的字段原样保留
+            continue
+        if op == 'remove':
+            if not isinstance(spec, list) or not all(isinstance(name, str) for name in spec):
+                raise ValueError(f'{label} remove 必须是头名的列表')
+            items = [(name.strip(), None) for name in spec]
+        else:
+            if not isinstance(spec, dict):
+                raise ValueError(f'{label} {op} 必须是「头名: 值」')
+            items = [(str(name).strip(), value) for name, value in spec.items()]
+        seen, cleaned = set(), []
+        for name, value in items:
+            if not name:
+                raise ValueError(f'{label} {op} 里有空的头名')
+            issue = header_name_issue(side, op, name)
+            if issue:
+                raise ValueError(f'{label} {op} 的 {name} {issue}')
+            if op != 'remove':
+                if not isinstance(value, str):
+                    raise ValueError(f'{label} {op} 的 {name} 的值必须是字符串')
+                issue = header_value_issue(value)
+                if issue:
+                    raise ValueError(f'{label} {op} 的 {name} 的值{issue}')
+            if name.lower() in seen:
+                if op == 'remove':
+                    continue  # 删两次和删一次一样
+                raise ValueError(f'{label} {op} 里 {name} 重复了(头名不区分大小写)')
+            seen.add(name.lower())
+            cleaned.append((name, value))
+        if cleaned:
+            result[op] = [name for name, _ in cleaned] if op == 'remove' else dict(cleaned)
+    return result
+
+
+def clean_headers(value) -> Optional[dict]:
+    """校验并整理规则的 headers(Istio 的 Headers:request / response 各有 set、add、remove),不合法抛 ValueError。
+    去掉空的部分,全空返回 None;表单不认识的键(request / response 以外的、两侧 set / add / remove 以外的)原样保留。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('headers 必须是对象:{request: {set, add, remove}, response: {...}}')
+    result = {}
+    for side, ops in value.items():
+        if side not in HEADER_SIDES:
+            if ops is not None:
+                result[side] = copy.deepcopy(ops)
+            continue
+        if ops is None:
+            continue
+        if not isinstance(ops, dict):
+            raise ValueError(f'{HEADER_SIDES[side]}必须是对象:{{set, add, remove}}')
+        cleaned = _clean_header_ops(side, ops)
+        if cleaned:
+            result[side] = cleaned
+    return result or None
+
+
+def split_extra(extra) -> Tuple[Optional[dict], Optional[dict]]:
+    """规则的 extra → (headers, 其余未建模字段);没有的为 None。"""
+    if not isinstance(extra, dict):
+        return None, None
+    rest = {key: value for key, value in extra.items() if key != HEADERS_KEY}
+    return extra.get(HEADERS_KEY) or None, rest or None
+
+
+def merge_extra(extra, headers: Optional[dict]) -> Optional[dict]:
+    """把规则的 headers 写回 extra(为空就去掉),其余未建模字段不变;什么都没有时为 None。"""
+    _, rest = split_extra(extra)
+    result = dict(rest or {})
+    if headers:
+        result[HEADERS_KEY] = copy.deepcopy(headers)
+    return result or None
+
+
+# ---------------------------------------------------------------------------
+# 集群变量:Header 修改的值里写 ${名称},渲染到某个集群时代入该集群在组里设置的值。
+# 组标准还是一份,各集群不一样的值(如 CSP 里允许嵌入的域名)放在变量里,和 hosts、域名一样按集群维护
+# ---------------------------------------------------------------------------
+VAR_COUNT_MAX = 100   # 每个集群最多几个变量
+VAR_VALUE_MAX = 4000  # 一个值最多几个字符
+
+
+def var_refs(text) -> List[str]:
+    """值里引用的变量名(按出现顺序,去重)。"""
+    return list(dict.fromkeys(_VAR_REF_RE.findall(text))) if isinstance(text, str) else []
+
+
+def substitute(text: str, values: Dict[str, str]) -> str:
+    """${名称} 换成该集群的值;没设置的原样留着(状态「缺少变量」,不能下发)。"""
+    return _VAR_REF_RE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
+
+
+def cluster_vars(standard: dict, k8s_name: Optional[str]) -> Optional[Dict[str, str]]:
+    """组标准所在的组里,某个集群的变量;没给集群时为 None(不代入,显示 ${名称})。"""
+    if k8s_name is None:
+        return None
+    return dict((standard.get('variables') or {}).get(k8s_name) or {})
+
+
+def clean_variables(value, k8s_name: str = '') -> Dict[str, str]:
+    """一个集群的变量 {名称: 值}:名称只能用字母、数字、下划线(不能以数字开头);值去掉首尾空白,空的去掉(算没设置)。
+    值会代入 Header,按 Header 值的规则检查,也不能再引用变量。不合法抛 ValueError。"""
+    where = f'集群 {k8s_name} 的' if k8s_name else ''
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f'{where}变量必须是「名称: 值」')
+    result = {}
+    for name, text in value.items():
+        name = str(name).strip()
+        if not VAR_NAME_RE.match(name):
+            raise ValueError(f'{where}变量名 {name or "(空)"} 只能用字母、数字和下划线,不能以数字开头,最多 64 个字符')
+        if not isinstance(text, str):
+            raise ValueError(f'{where}变量 {name} 的值必须是字符串')
+        text = text.strip()
+        if not text:
+            continue
+        if len(text) > VAR_VALUE_MAX:
+            raise ValueError(f'{where}变量 {name} 的值太长,最多 {VAR_VALUE_MAX} 个字符')
+        if '${' in text:
+            raise ValueError(f'{where}变量 {name} 的值里不能再引用变量')
+        issue = header_value_issue(text)
+        if issue:
+            raise ValueError(f'{where}变量 {name} 的值{issue}')
+        result[name] = text
+    if len(result) > VAR_COUNT_MAX:
+        raise ValueError(f'{where}变量太多,最多 {VAR_COUNT_MAX} 个')
+    return result
+
+
+def _value_maps(headers) -> List[Tuple[str, str, dict]]:
+    """Header 修改里放值的地方:[(side, op, {头名: 值})],request / response 的 set、add。"""
+    result = []
+    if isinstance(headers, dict):
+        for side in HEADER_SIDES:
+            ops = headers.get(side)
+            if isinstance(ops, dict):
+                result += [(side, op, ops[op]) for op in ('set', 'add') if isinstance(ops.get(op), dict)]
+    return result
+
+
+def _entry_headers(entry) -> List[dict]:
+    """一条 http 规则里的 Header 修改:规则上的,以及各转发目标上的。"""
+    if not isinstance(entry, dict):
+        return []
+    targets = entry.get('route') if isinstance(entry.get('route'), list) else []
+    found = [entry.get('headers'), *(target.get('headers') for target in targets if isinstance(target, dict))]
+    return [headers for headers in found if isinstance(headers, dict)]
+
+
+def spec_var_refs(spec: Optional[dict]) -> List[str]:
+    """spec 的 http 规则(含默认路由)里,Header 修改的值引用了哪些变量。"""
+    names = []
+    for entry in (spec or {}).get('http') or []:
+        for headers in _entry_headers(entry):
+            for _, _, items in _value_maps(headers):
+                for value in items.values():
+                    names += var_refs(value)
+    return list(dict.fromkeys(names))
+
+
+def _substitute_entry(entry: dict, values: Dict[str, str]) -> None:
+    """一条 http 规则代入变量(原地修改,传进来的要是渲染出来的新对象)。"""
+    for headers in _entry_headers(entry):
+        for _, _, items in _value_maps(headers):
+            for name, value in items.items():
+                if isinstance(value, str):
+                    items[name] = substitute(value, values)
+
+
+def _restore_headers(headers, template, values: Dict[str, str]) -> None:
+    wanted = {(side, op): items for side, op, items in _value_maps(template)}
+    for side, op, items in _value_maps(headers):
+        for name, value in items.items():
+            template_value = (wanted.get((side, op)) or {}).get(name)
+            if var_refs(template_value) and substitute(template_value, values) == value:
+                items[name] = template_value
+
+
+def _restore_entry(entry: dict, template: dict, values: Dict[str, str]) -> None:
+    """规则(原地修改)里的值正好等于模板代入变量后的值的,换回模板;转发目标按位置对,目标不同的不换。"""
+    _restore_headers(entry.get('headers'), template.get('headers'), values)
+    targets, wanted = entry.get('route'), template.get('route')
+    if isinstance(targets, list) and isinstance(wanted, list):
+        for target, want in zip(targets, wanted):
+            if (isinstance(target, dict) and isinstance(want, dict)
+                    and canonical(target.get('destination')) == canonical(want.get('destination'))):
+                _restore_headers(target.get('headers'), want.get('headers'), values)
+
+
+def keep_variables(standard: dict, k8s_name: str, live: Optional[dict]) -> dict:
+    """集群现状 → 更新组标准用的内容(以集群现状更新组标准、同步到组标准):和组标准对得上的规则(含默认路由)里,
+    值正好等于组标准代入该集群变量后的值的,换回组标准里 ${名称} 的写法 —— 否则同步一次,其他集群下发的
+    也都成了这个集群的值。返回新的 spec,不改传入的。"""
+    live = copy.deepcopy(live) if isinstance(live, dict) else {}
+    templates = [render_route(route, k8s_name) for route in sort_routes(standard.get('routes') or [])]
+    template_default = render_default(standard)
+    if not spec_var_refs({'http': [*templates, *([template_default] if template_default else [])]}):
+        return live
+    values = cluster_vars(standard, k8s_name) or {}
+    entries, default = split_http(live.get('http'))  # 和 live['http'] 里是同一批对象
+    for row in align_rules(templates, entries):
+        if row['left_index'] is not None and row['right_index'] is not None:
+            _restore_entry(entries[row['right_index']], templates[row['left_index']], values)
+    if default is not None and template_default is not None:
+        _restore_entry(default, template_default, values)
+    return live
+
+
+def var_templates(shared: dict, values: Dict[str, str]) -> Dict[tuple, str]:
+    """组标准(共用部分)里带变量的值代入某个集群的变量后是什么:{(side, op, 头名小写, 代入后的值): 模板值}。"""
+    found = {}
+    for entry in shared.get('http') or []:
+        for headers in _entry_headers(entry):
+            for side, op, items in _value_maps(headers):
+                for name, value in items.items():
+                    if var_refs(value):
+                        found.setdefault((side, op, str(name).lower(), substitute(value, values)), value)
+    return found
+
+
+def templated_vars(spec: Optional[dict], templates: Dict[tuple, str]) -> Optional[dict]:
+    """集群现状里正好等于「模板代入该集群变量」的值换回模板。算各集群的规则版本时用:只是变量值不同的
+    算同一个版本(和域名一样)。返回新的 spec。"""
+    if not templates or not isinstance(spec, dict):
+        return spec
+    spec = copy.deepcopy(spec)
+    for entry in spec.get('http') or []:
+        for headers in _entry_headers(entry):
+            for side, op, items in _value_maps(headers):
+                for name, value in items.items():
+                    template_value = templates.get((side, op, str(name).lower(), value)) if isinstance(value, str) else None
+                    if template_value is not None:
+                        items[name] = template_value
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -1022,12 +1322,21 @@ def missing_domains(standard: dict, k8s_name: str) -> List[str]:
     return missing
 
 
+def missing_vars(standard: dict, k8s_name: str) -> List[str]:
+    """Header 修改的值里用到了、该集群还没设置的变量;有的话不能下发。
+    变量的值里不能再引用变量,所以代入之后还剩下的 ${名称} 就是没设置的。"""
+    return spec_var_refs(standard_spec(standard, None, k8s_name))
+
+
 def cluster_status(standard: dict, binding: dict, k8s_name: str, live: Optional[dict],
                    collected: bool) -> Tuple[str, dict]:
-    """组标准纳入的某个集群:(状态, 要下发的 spec)。规则的域名没设置全时状态是 INCOMPLETE。"""
+    """组标准纳入的某个集群:(状态, 要下发的 spec)。规则的域名没设置全时状态是 INCOMPLETE,
+    用到的变量没设置全时是 NOVARS。"""
     rendered = standard_spec(standard, binding.get('hosts'), k8s_name)
     if missing_domains(standard, k8s_name):
         return INCOMPLETE, rendered
+    if spec_var_refs(rendered):
+        return NOVARS, rendered
     return binding_status(rendered, binding.get('applied_hash'), live, collected), rendered
 
 
@@ -1082,13 +1391,15 @@ def sync_standard(standard: dict, render_k8s: Optional[str], k8s_name: str, live
 
     没动的规则原样保留(各集群的域名不变);同步来的规则里的域名:k8s_name 用现状里的,其他已纳入的集群
     先找组标准里原来对应的规则(匹配条件不算域名、转发目标都一样),找不到再取该集群的现状(snapshots),
-    都没有就留空(状态「缺少域名」)。"""
+    都没有就留空(状态「缺少域名」)。同步来的 Header 修改的值正好等于组标准代入 k8s_name 变量后的值的,
+    保留组标准里 ${名称} 的写法(keep_variables)。"""
     standard_entries, _ = split_http(standard_spec(standard, None, render_k8s).get('http'))
     routes = sort_routes(standard.get('routes') or [])
     if len(standard_entries) != len(routes):
         raise ValueError('组标准最后一条规则没有匹配条件,和默认路由分不开,请先在详情页调整规则')
     live_entries, _ = split_http(live.get('http'))
-    parsed = parse_spec(live)
+    # 同步来的规则:值正好等于组标准代入该集群变量后的值的,保留 ${名称}(对齐、比较仍用现状原样)
+    parsed = parse_spec(keep_variables(standard, k8s_name, live))
     plan, counts = sync_plan(standard_entries, live_entries, picks)
 
     bound = list(standard.get('bindings') or {})
@@ -1174,7 +1485,8 @@ def build_matrix(clusters: List[dict], standards: List[dict], snapshots: Dict[tu
     snapshots:{(k8s_name, namespace, name): spec};
     hosts:这些集群里每个 host 被哪些 VS 用(hosts_index,含不在本组的),查重复的 host。
     每行的 search_lines 是组标准(按这些集群展开域名)和这些集群现状的规则内容,页面全文搜索用;
-    domain_issues 是域名冲突(重复的 host、被挡住不会生效的规则):部署了的按组标准要下发的内容查,未纳管的按集群现状查。
+    domain_issues 是域名冲突(重复的 host、被挡住不会生效的规则):部署了的按组标准要下发的内容查,未纳管的按集群现状查;
+    var_refs 是组标准的 Header 修改里用到的集群变量(组标准里带着组里各集群的变量 variables)。
     """
     hosts = hosts or {}
     names = [c['k8s_name'] for c in clusters]
@@ -1187,12 +1499,17 @@ def build_matrix(clusters: List[dict], standards: List[dict], snapshots: Dict[tu
     for namespace, name in sorted(keys):
         standard = by_key.get((namespace, name))
         live = {k: snapshots[(k, namespace, name)] for k in names if (k, namespace, name) in snapshots}
-        labels, versions = version_labels(live, names)
-        row = {'namespace': namespace, 'name': name, 'vs_id': None, 'versions': versions, 'cells': {}}
+        shared = standard_spec(standard) if standard else None
+        refs = spec_var_refs(shared)
+        # 只是变量值不同的集群算同一个版本:现状里等于「组标准代入该集群变量」的值换回 ${名称} 再分版本
+        by_version = ({k: templated_vars(spec, var_templates(shared, cluster_vars(standard, k) or {}))
+                       for k, spec in live.items()} if refs else live)
+        labels, versions = version_labels(by_version, names)
+        row = {'namespace': namespace, 'name': name, 'vs_id': None, 'versions': versions, 'cells': {},
+               'var_refs': refs}
         issues = []  # 域名冲突:[(集群, 提示)]
         searched = []  # 搜索的内容:组标准(共用部分和各集群展开后的),再加各集群现状
         if standard:
-            shared = standard_spec(standard)
             searched.append(shared)
             digest = rule_digest(shared)
             row.update(

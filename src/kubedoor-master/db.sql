@@ -251,10 +251,12 @@ CREATE TABLE IF NOT EXISTS istio_group_cluster (
     env_type   varchar(10) NOT NULL DEFAULT 'test',     -- test 测试 / prod 生产(按列筛选、覆盖检查)
     remark     varchar(255) NOT NULL DEFAULT '',
     sort_order integer NOT NULL DEFAULT 0,
+    variables  jsonb NOT NULL DEFAULT '{}',              -- 集群变量 {名称: 值}:Header 修改的值里写 ${名称},下发到该集群时代入
     created_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT istio_group_cluster_pkey PRIMARY KEY (group_id, k8s_name),
     CONSTRAINT ck_istio_group_cluster_env CHECK (env_type IN ('test', 'prod'))
 );
+ALTER TABLE istio_group_cluster ADD COLUMN IF NOT EXISTS variables jsonb NOT NULL DEFAULT '{}';
 
 -- 单个 VS 在组里的手动决定,优先于组的包含 / 忽略规则
 CREATE TABLE IF NOT EXISTS istio_group_vs_override (

@@ -23,6 +23,14 @@ import {
   suggestRouteName,
   toYaml
 } from "../utils";
+import {
+  type HeaderOpsForm,
+  buildHeaderOps,
+  defaultHeaderOps,
+  headerVarRefs,
+  parseHeaderOps
+} from "../headerOps";
+import HeaderOpsEditor from "./HeaderOpsEditor.vue";
 
 defineOptions({ name: "IstioRouteDialog" });
 
@@ -30,10 +38,13 @@ interface ClusterOption {
   k8s_name: string;
   env_type: EnvType;
   hosts: string[];
+  /** 该集群在组里的变量:Header 修改的值里写 ${名称},下发时代入 */
+  variables?: Record<string, string>;
 }
 
 /** 新增 / 编辑组标准的一条 http 规则。表单不认识的字段(其他匹配条件、目标字段等)编辑时原样保留;
- *  域名条件按集群设置:每个已纳入的集群从自己的 hosts 里选,下发时每个域名展开成一个匹配条目 */
+ *  域名条件按集群设置:每个已纳入的集群从自己的 hosts 里选,下发时每个域名展开成一个匹配条目;
+ *  请求头 / 响应头的修改可以设在规则上(所有转发目标)或单个转发目标上 */
 const props = defineProps<{
   vsId: number | null;
   /** 编辑的规则;为空是新增 */
@@ -48,8 +59,19 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: "saved"): void }>();
 const visible = defineModel<boolean>({ default: false });
 
-const DEFAULT_HEADERS = '{"request": {"set": {"X-Forwarded-Proto": "https"}}}';
 const TIMEOUT_PATTERN = /^\d+(\.\d+)?(ns|us|µs|ms|s|m|h)$/;
+
+/** 请求头 / 响应头的修改;没勾选时 ops 是勾选后的默认内容 */
+interface HeadersForm {
+  enabled: boolean;
+  ops: HeaderOpsForm;
+}
+
+/** 有 headers 时解析成表单,没有时勾选后带出默认内容(请求头 set X-Forwarded-Proto: https) */
+const headersForm = (headers: unknown): HeadersForm => ({
+  enabled: !!headers,
+  ops: headers ? parseHeaderOps(headers) : defaultHeaderOps()
+});
 
 interface DomainForm {
   enabled: boolean;
@@ -78,7 +100,8 @@ interface TargetForm {
   port: number | null;
   subset: { enabled: boolean; value: string };
   weight: { enabled: boolean; value: number };
-  headers: { enabled: boolean; value: string };
+  /** 只对这个目标生效的请求头 / 响应头修改 */
+  headers: HeadersForm;
   rest: Record<string, any>;
   destRest: Record<string, any>;
 }
@@ -104,7 +127,7 @@ const emptyTarget = (): TargetForm => ({
   port: null,
   subset: { enabled: false, value: "" },
   weight: { enabled: false, value: 100 },
-  headers: { enabled: false, value: DEFAULT_HEADERS },
+  headers: headersForm(null),
   rest: {},
   destRest: {}
 });
@@ -118,7 +141,9 @@ const form = reactive({
   forward_type: "route" as "route" | "delegate",
   forward_detail: [emptyTarget()],
   delegate_name: "",
-  delegate_namespace: ""
+  delegate_namespace: "",
+  /** 规则上的请求头 / 响应头修改(对所有转发目标生效) */
+  headers: headersForm(null)
 });
 const saving = ref(false);
 const namespaceOptions = ref<string[]>([]);
@@ -130,6 +155,12 @@ const extraYaml = computed(() =>
 );
 const hasDomainBlock = computed(() =>
   form.match_rules.some(rule => rule.domain.enabled)
+);
+/** 已纳入的集群里设置过的变量名(Header 修改的值里可以引用) */
+const varNames = computed(() =>
+  Array.from(
+    new Set(props.clusters.flatMap(c => Object.keys(c.variables ?? {})))
+  ).sort()
 );
 
 function omit(obj: Record<string, any> | null | undefined, keys: string[]) {
@@ -194,10 +225,7 @@ function parseTarget(entry: Record<string, any>): TargetForm {
     enabled: entry.weight !== undefined,
     value: entry.weight ?? 100
   };
-  item.headers = {
-    enabled: !!entry.headers,
-    value: entry.headers ? JSON.stringify(entry.headers) : DEFAULT_HEADERS
-  };
+  item.headers = headersForm(entry.headers);
   item.rest = omit(entry, ["destination", "weight", "headers"]);
   item.destRest = omit(dest, ["host", "port", "subset"]);
   return item;
@@ -241,6 +269,7 @@ watch(
       r?.forward_type === "delegate" ? (r.forward_detail?.name ?? "") : "";
     form.delegate_namespace =
       r?.forward_type === "delegate" ? (r.forward_detail?.namespace ?? "") : "";
+    form.headers = headersForm(r?.headers);
     Object.assign(copy, { from: "", to: "", find: "", replace: "" });
     if (!namespaceOptions.value.length) loadNamespaces();
   },
@@ -447,12 +476,10 @@ function buildPayload(): RoutePayload | string {
         destination.subset = t.subset.value.trim();
       const item: Record<string, any> = { ...t.rest, destination };
       if (t.weight.enabled) item.weight = t.weight.value;
-      if (t.headers.enabled && t.headers.value.trim()) {
-        try {
-          item.headers = JSON.parse(t.headers.value);
-        } catch {
-          return `转发目标 ${index + 1} 的 Headers 不是合法的 JSON`;
-        }
+      if (t.headers.enabled) {
+        const built = buildHeaderOps(t.headers.ops, `转发目标 ${index + 1} 的`);
+        if (built.error) return built.error;
+        if (built.value) item.headers = built.value;
       }
       detail.push(item);
     }
@@ -466,6 +493,12 @@ function buildPayload(): RoutePayload | string {
       namespace: form.delegate_namespace.trim()
     };
   }
+  let headers: Record<string, any> | null = null;
+  if (form.headers.enabled) {
+    const built = buildHeaderOps(form.headers.ops);
+    if (built.error) return built.error;
+    headers = built.value;
+  }
   return {
     name: rewrite ? name : null,
     priority: form.priority || null,
@@ -474,6 +507,7 @@ function buildPayload(): RoutePayload | string {
     forward_type: form.forward_type,
     forward_detail: detail,
     timeout: timeout || null,
+    headers,
     domains
   };
 }
@@ -491,6 +525,23 @@ function emptyDomainBlocks() {
   return gaps;
 }
 
+/** Header 修改里用到、已纳入的集群还没设置的变量:这些集群保存后「缺少变量」,不能下发 */
+function missingVariables(payload: RoutePayload) {
+  const targets = Array.isArray(payload.forward_detail)
+    ? payload.forward_detail
+    : [];
+  const refs = new Set([
+    ...headerVarRefs(payload.headers),
+    ...targets.flatMap((t: any) => headerVarRefs(t?.headers))
+  ]);
+  const gaps: string[] = [];
+  for (const c of props.clusters) {
+    const missing = [...refs].filter(name => !c.variables?.[name]);
+    if (missing.length) gaps.push(`${c.k8s_name} 没有 ${missing.join("、")}`);
+  }
+  return gaps;
+}
+
 async function save() {
   if (props.vsId === null) return;
   const payload = buildPayload();
@@ -503,6 +554,14 @@ async function save() {
     await ElMessageBox.confirm(
       `${gaps.join("、")} 没选域名,这些条件在对应集群不生效。继续保存?`,
       "部分条件没选域名",
+      { type: "warning" }
+    );
+  }
+  const varGaps = missingVariables(payload);
+  if (varGaps.length) {
+    await ElMessageBox.confirm(
+      `${varGaps.join(";")}。这些集群保存后状态是「缺少变量」、不能下发,要先在列表页「集群变量」里设置。继续保存?`,
+      "部分集群没有设置变量",
       { type: "warning" }
     );
   }
@@ -530,7 +589,7 @@ async function save() {
     top="5vh"
     :close-on-click-modal="false"
   >
-    <el-form label-width="90px">
+    <el-form label-width="100px">
       <el-row :gutter="16">
         <el-col :span="8">
           <el-form-item label="优先级">
@@ -922,13 +981,16 @@ async function save() {
                 style="width: 110px"
               />
             </div>
-            <div class="inline mt-2">
-              <el-checkbox v-model="target.headers.enabled" label="Headers" />
-              <el-input
-                v-model="target.headers.value"
-                :disabled="!target.headers.enabled"
-                type="textarea"
-                :rows="1"
+            <div class="mt-2">
+              <el-checkbox
+                v-model="target.headers.enabled"
+                label="修改请求头 / 响应头(只对这个目标)"
+              />
+              <HeaderOpsEditor
+                v-if="target.headers.enabled"
+                v-model="target.headers.ops"
+                :var-names="varNames"
+                class="mt-1"
               />
             </div>
             <div
@@ -968,6 +1030,28 @@ async function save() {
           </el-form-item>
         </el-col>
       </el-row>
+
+      <el-form-item label="Header 修改">
+        <div class="block">
+          <div class="inline">
+            <el-checkbox
+              v-model="form.headers.enabled"
+              label="修改请求头 / 响应头"
+            />
+            <span class="inline-hint">{{
+              form.forward_type === "route"
+                ? "对这条规则的所有转发目标生效;只对某个目标生效的,在上面的转发目标里设置"
+                : "对这条规则生效"
+            }}</span>
+          </div>
+          <HeaderOpsEditor
+            v-if="form.headers.enabled"
+            v-model="form.headers.ops"
+            :var-names="varNames"
+            class="mt-1"
+          />
+        </div>
+      </el-form-item>
 
       <el-form-item v-if="extraYaml" label="其他字段">
         <div class="block">
@@ -1055,6 +1139,11 @@ async function save() {
   font-size: 12px;
   color: var(--el-text-color-secondary);
   word-break: break-all;
+}
+
+.inline-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .extra {

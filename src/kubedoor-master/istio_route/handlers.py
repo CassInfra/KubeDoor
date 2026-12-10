@@ -384,6 +384,18 @@ class GroupRequest(ScopeRules):
         return self
 
 
+class VariablesRequest(BaseModel):
+    """组里各集群的变量:{集群: {名称: 值}},给出的集群整体替换,没给的不变;值为空的去掉(算没设置)。"""
+
+    group_id: int
+    variables: Dict[str, Dict[str, str]]
+
+    @field_validator('variables')
+    @classmethod
+    def _variables(cls, value):
+        return {k8s_name: S.clean_variables(items, k8s_name) for k8s_name, items in value.items()}
+
+
 class VSKey(BaseModel):
     namespace: str = Field(min_length=1, max_length=255)
     name: str = Field(min_length=1, max_length=255)
@@ -542,6 +554,8 @@ class RouteRequest(BaseModel):
     forward_type: str
     forward_detail: Union[Dict, List[Dict]]
     timeout: Optional[str] = None
+    # 请求头 / 响应头的修改(Istio 的 headers),存在规则的 extra 里;修改时不传就保持原样(还没刷新的旧页面不会清掉它)
+    headers: Optional[Dict] = None
     priority: Optional[int] = None
     # match_rules 里 {"$domains": true} 的条目是域名块,各集群在每块里要匹配的域名:{k8s_name: [[域名, ...], ...]}
     domains: Dict[str, DomainLists] = {}
@@ -577,6 +591,11 @@ class RouteRequest(BaseModel):
     def _route_timeout(cls, value):
         return _timeout(value)
 
+    @field_validator('headers')
+    @classmethod
+    def _headers(cls, value):
+        return S.clean_headers(value)
+
     @model_validator(mode='after')
     def _name_follows_rewrite(self):
         self.rewrite_rules = self.rewrite_rules or None
@@ -598,8 +617,11 @@ class RouteRequest(BaseModel):
 
 
 def _route_payload(req: RouteRequest, standard: dict) -> dict:
-    """规则 + 各集群的域名 → 入库的内容。有域名条件时,已纳入该 VS 的集群都要设置,且至少匹配一个域名。"""
+    """规则 + 各集群的域名 → 入库的内容。有域名条件时,已纳入该 VS 的集群都要设置,且至少匹配一个域名。
+    请求里没有 headers 时不带这个键(修改时保持原样)。"""
     route = req.model_dump(exclude={'domains'})
+    if 'headers' not in req.model_fields_set:
+        route.pop('headers')
     route['domains'] = {}
     if not S.domain_block_count(req.match_rules):
         return route
@@ -830,6 +852,18 @@ async def delete_group(request):
 
 
 @handler
+async def save_variables(request):
+    """集群变量:组里各集群的 {名称: 值},Header 修改的值里写 ${名称},下发到该集群时代入。组级修改;
+    只改花折里的数据,用到它的 VirtualService 下发后生效。"""
+    req = VariablesRequest(**await _body(request))
+    group = await _group(req.group_id)
+    await _require_group(request, group)
+    _members(group, list(req.variables))
+    await store.save_variables(group['id'], req.variables)
+    return _ok(msg='集群变量已保存,用到它的 VirtualService 下发后生效')
+
+
+@handler
 async def preview_group(request):
     """组管理里预览包含 / 忽略规则的效果:按所选集群已采集的现状,哪些 VS 归本组、哪些被忽略、哪些和其他组冲突。"""
     query = request.query
@@ -965,7 +999,8 @@ async def _compare_side(request, group: dict, visible: List[str], namespace: str
         spec, rendered_for = _standard_view(standard, k8s_name)
         return {'side': side, 'label': f'组标准 · {k8s_name}' if k8s_name else '组标准', 'exists': True,
                 'vs_id': standard['id'], 'spec': spec, 'version': S.spec_hash(spec),
-                'missing_domains': S.missing_domains(standard, rendered_for) if rendered_for else []}
+                'missing_domains': S.missing_domains(standard, rendered_for) if rendered_for else [],
+                'missing_vars': S.missing_vars(standard, rendered_for) if rendered_for else []}
     if kind == 'cluster' and k8s_name:
         snapshots = await store.load_snapshots([k8s_name], namespace, name)
         spec = snapshots.get((k8s_name, namespace, name))
@@ -1108,7 +1143,8 @@ async def bind_clusters(request):
 async def reset_standard(request):
     """以某个集群的现状更新组标准的共用部分(规则、默认路由、gateways),各集群 hosts 不变。
 
-    规则里的域名:该集群取自己现状里的;其他集群保持原来对应规则的域名,新出现的规则取各自现状里对应规则的。"""
+    规则里的域名:该集群取自己现状里的;其他集群保持原来对应规则的域名,新出现的规则取各自现状里对应规则的。
+    Header 修改的值正好等于组标准代入该集群变量后的值的,保留 ${名称}。"""
     body = await _body(request)
     standard = await _standard(_int(body.get('vs_id'), 'vs_id'))
     k8s_name = body.get('k8s_name') or ''
@@ -1120,7 +1156,7 @@ async def reset_standard(request):
     live = snapshots.get((k8s_name, namespace, name))
     if live is None:
         raise IstioError(f'集群 {k8s_name} 的现状里没有这个 VirtualService,请先刷新现状')
-    parsed = S.parse_spec(live)
+    parsed = S.parse_spec(S.keep_variables(standard, k8s_name, live))
     routes = parsed['routes']
     entries = S.split_http(live.get('http'))[0]
     old_routes = S.sort_routes(standard['routes'])
@@ -1212,12 +1248,14 @@ def _cluster_rows(clusters: List[dict], standard: dict, snapshots: Dict[tuple, d
                 applied_at=binding['applied_at'],
                 applied_by=binding['applied_by'],
                 missing_domains=S.missing_domains(standard, k8s_name),
+                missing_vars=S.missing_vars(standard, k8s_name),
                 lint=S.lint_domains(rendered, f'{k8s_name}:') if status != S.INCOMPLETE else [],
                 domain_issues=S.domain_issues(rendered, hosts, k8s_name, key),
             )
         else:
             row.update(hosts=list((live or {}).get('hosts') or []), status=S.UNBOUND if live else S.NONE,
-                       applied_at=None, applied_by='', missing_domains=[], lint=[], domain_issues=[])
+                       applied_at=None, applied_by='', missing_domains=[], missing_vars=[], lint=[],
+                       domain_issues=[])
         # 集群现状里对应规则的域名:部署到该集群、补设置域名时用作默认值
         row['live_domains'] = S.live_domains(standard, k8s_name, live)
         # 回退用的备份有几份;最近一次下发之后又回退过、集群里也不是下发的内容了,就说明是谁、什么时候回退的
@@ -1241,6 +1279,15 @@ async def _group_hosts(group_id: int, view: GroupView, snapshots: Dict[tuple, di
     return S.hosts_index(snapshots, planned)
 
 
+def _route_view(route: dict, names: Iterable[str]) -> dict:
+    """详情页的一条规则:headers 存在 extra 里,单独给出(规则弹框可以改),extra 只剩表单不支持的字段;
+    只给能看到的集群的域名。"""
+    headers, extra = S.split_extra(route.get('extra'))
+    return {**route, 'headers': headers, 'extra': extra,
+            'issue': S.route_issue(route['name'], route['rewrite_rules']),
+            'domains': {k: v for k, v in route['domains'].items() if k in names}}
+
+
 @handler
 async def get_vs(request):
     standard = await _standard(_int(request.query.get('vs_id'), 'vs_id'))
@@ -1254,9 +1301,7 @@ async def get_vs(request):
     view = await _view_of(group)
     hosts = await _group_hosts(group['id'], view, snapshots, vs_key)
     shared = S.standard_spec(standard)
-    routes = [{**route, 'issue': S.route_issue(route['name'], route['rewrite_rules']),
-               'domains': {k: v for k, v in route['domains'].items() if k in names}}
-              for route in S.sort_routes(standard['routes'])]
+    routes = [_route_view(route, names) for route in S.sort_routes(standard['routes'])]
     clusters = _cluster_rows(visible, standard, snapshots, backups, hosts)
     principal = principal_of(request)
     for row in clusters:
@@ -1655,7 +1700,7 @@ async def reorder_routes(request):
 # ---------------------------------------------------------------------------
 async def _prepare(items: List[ApplyItem]) -> List[dict]:
     """每一项都必须是组标准已纳入的集群;生成要下发的 spec。不能下发的(在本组被忽略、和其他组冲突、
-    规则的域名没设置全)error 说明原因。"""
+    规则的域名没设置全、用到的集群变量没设置)error 说明原因。"""
     standards: Dict[int, dict] = {}
     views: Dict[int, GroupView] = {}
     prepared = []
@@ -1673,12 +1718,15 @@ async def _prepare(items: List[ApplyItem]) -> List[dict]:
         key = (standard['namespace'], standard['name'])
         scope, conflicts = view.classify(key), view.conflicts([key]).get(key)
         missing = S.missing_domains(standard, item.k8s_name)
+        missing_vars = S.spec_var_refs(rendered)  # 代入之后还剩下的 ${名称} 就是该集群没设置的
         if not scope['visible']:
             error = f'{_scope_text(scope)},不能下发;如需下发,先在「查看忽略」里取消忽略'
         elif conflicts:
             error = _conflict_error(key, conflicts)
         elif missing:
             error = f"还没设置 {item.k8s_name} 的域名:{'、'.join(missing)}"
+        elif missing_vars:
+            error = f"还没设置 {item.k8s_name} 的变量:{'、'.join(missing_vars)}(在列表页「集群变量」里设置)"
         else:
             error = None
         prepared.append({
@@ -1834,6 +1882,7 @@ def register_routes(app, call_agent_api):
     router.add_put('/api/istio/groups', update_group)
     router.add_delete('/api/istio/groups', delete_group)
     router.add_get('/api/istio/groups/preview', preview_group)
+    router.add_put('/api/istio/groups/variables', save_variables)
     router.add_get('/api/istio/matrix', group_matrix)
     router.add_post('/api/istio/collect', collect)
     router.add_get('/api/istio/compare', compare)

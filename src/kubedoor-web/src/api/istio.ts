@@ -11,6 +11,7 @@ export type CellStatus =
   | "diff"
   | "missing"
   | "incomplete"
+  | "novars"
   | "unknown"
   | "unbound"
   | "unmanaged"
@@ -41,6 +42,8 @@ export interface IstioGroupCluster {
   vs_count: number;
   /** 当前账号在这个集群有「Istio 修改」权限:下发、回退、删除集群里的 VirtualService、刷新现状 */
   can_istio?: boolean;
+  /** 集群变量 {名称: 值}:Header 修改的值里写 ${名称},下发到这个集群时代入(按组,同一个集群在不同组里可以不同) */
+  variables?: Record<string, string>;
 }
 
 /** 组的包含 / 忽略规则:glob 通配符(* 任意多个字符,? 一个字符)或 regex 正则(全匹配);
@@ -183,6 +186,8 @@ export interface MatrixRow {
   /** 全文搜索用:组标准(按各集群展开域名)和各集群现状里除 hosts 外的内容,
    *  一个字段一行「字段路径: 值」并去重,如 match.uri.prefix: /api、route.destination.port.number: 8080 */
   search_lines: string[];
+  /** 组标准的 Header 修改里用到的集群变量 */
+  var_refs?: string[];
 }
 
 export interface IstioMatrix {
@@ -203,6 +208,8 @@ export interface IstioRoute {
   forward_type: "route" | "delegate" | null;
   forward_detail: any;
   timeout: string | null;
+  /** 请求头 / 响应头的修改(Istio 的 headers:request / response 各有 set、add、remove),规则弹框里可以改 */
+  headers: Record<string, any> | null;
   /** 没建模的字段(retries、corsPolicy 等),只读,下发时原样带上 */
   extra: Record<string, any> | null;
   /** 各集群在域名块里要匹配的域名 */
@@ -221,6 +228,8 @@ export interface VSClusterRow extends IstioGroupCluster {
   applied_by: string;
   /** 还没设置该集群域名的规则(状态是「缺少域名」时不为空) */
   missing_domains: string[];
+  /** 用到了、该集群还没设置的变量(状态是「缺少变量」时不为空) */
+  missing_vars: string[];
   /** 集群现状里对应规则的域名(规则 id → 域名),部署到该集群、补设置域名时做默认值 */
   live_domains: Record<string, DomainLists>;
   /** 回退用的备份有几份(花折改集群里的这个 VirtualService 之前做的) */
@@ -286,6 +295,8 @@ export interface RoutePayload {
   forward_type: "route" | "delegate";
   forward_detail: any;
   timeout: string | null;
+  /** 请求头 / 响应头的修改;null 表示不修改(后端在没传这个字段时保持原样) */
+  headers: Record<string, any> | null;
   /** 有域名块时,已纳入的集群都要给:集群 → 各域名块的域名 */
   domains: Record<string, DomainLists>;
 }
@@ -300,6 +311,8 @@ export interface CompareSide {
   vs_id?: number;
   /** 组标准 · 集群:还没设置该集群域名的规则 */
   missing_domains?: string[];
+  /** 组标准 · 集群:用到了、该集群还没设置的变量 */
+  missing_vars?: string[];
 }
 
 export interface RouteDiffRow {
@@ -503,6 +516,15 @@ export const updateIstioGroup = (id: number, data: GroupPayload) =>
 
 export const deleteIstioGroup = (id: number) =>
   http.request<Done>("delete", "/api/istio/groups", { params: { id } });
+
+/** 保存集群变量:{集群: {名称: 值}},给出的集群整体替换,值为空的算没设置 */
+export const saveIstioVariables = (
+  groupId: number,
+  variables: Record<string, Record<string, string>>
+) =>
+  http.request<Done>("put", "/api/istio/groups/variables", {
+    data: { group_id: groupId, variables }
+  });
 
 /** 组管理里预览包含 / 忽略规则的效果(按所选集群已采集的现状,不保存) */
 export const previewIstioGroup = (params: {

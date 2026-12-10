@@ -13,6 +13,7 @@ import { refDebounced } from "@vueuse/core";
 import { ElMessageBox } from "element-plus";
 import {
   Clock,
+  Collection,
   Hide,
   Plus,
   Refresh,
@@ -82,6 +83,9 @@ const IgnoredDialog = defineAsyncComponent(
 const LiveDialog = defineAsyncComponent(
   () => import("./components/LiveDialog.vue")
 );
+const VariablesDialog = defineAsyncComponent(
+  () => import("./components/VariablesDialog.vue")
+);
 
 const route = useRoute();
 const router = useRouter();
@@ -112,7 +116,14 @@ const FILTERS = [
   { value: "test_only", label: "只在测试环境" },
   { value: "prod_only", label: "只在生产环境" }
 ];
-const ACTION_STATUSES = ["pending", "diff", "missing", "incomplete", "unbound"];
+const ACTION_STATUSES = [
+  "pending",
+  "diff",
+  "missing",
+  "incomplete",
+  "novars",
+  "unbound"
+];
 
 const group = computed(() => matrix.value?.group ?? null);
 const clusters = computed(() => group.value?.clusters ?? []);
@@ -350,13 +361,32 @@ const opened = reactive({
   bind: false,
   apply: false,
   hosts: false,
-  live: false
+  live: false,
+  vars: false
 });
 
 function openGroupDialog() {
   opened.group = true;
   groupDialog.value = true;
 }
+
+/** 集群变量:Header 修改的值里写 ${名称},各集群代入自己的值 */
+const varsDialog = ref(false);
+function openVariables() {
+  opened.vars = true;
+  varsDialog.value = true;
+}
+
+/** 各变量被哪些 VirtualService 引用(组标准的 Header 修改里用到的):{名称: [命名空间/名称]} */
+const varUsage = computed(() => {
+  const usage: Record<string, string[]> = {};
+  for (const row of rows.value) {
+    for (const name of row.var_refs ?? []) {
+      usage[name] = [...(usage[name] ?? []), `${row.namespace}/${row.name}`];
+    }
+  }
+  return usage;
+});
 
 function openVSDialog() {
   opened.vs = true;
@@ -731,6 +761,13 @@ watch(
       >
       <el-button v-if="group" :icon="Hide" @click="openIgnored"
         >查看忽略({{ summary.ignored }})</el-button
+      >
+      <el-button
+        v-if="group"
+        :icon="Collection"
+        title="Header 修改的值里写 ${名称},下发到哪个集群就代入哪个集群的值"
+        @click="openVariables"
+        >集群变量</el-button
       >
       <template v-if="group">
         <el-button
@@ -1235,6 +1272,16 @@ watch(
       @saved="onGroupSaved"
     />
     <template v-if="group">
+      <VariablesDialog
+        v-if="opened.vars"
+        v-model="varsDialog"
+        :group-id="group.id"
+        :group-name="group.name"
+        :clusters="clusters"
+        :usage="varUsage"
+        :can-manage="canManage"
+        @saved="loadMatrix"
+      />
       <IgnoredDialog
         v-if="opened.ignored"
         v-model="ignoredDialog"

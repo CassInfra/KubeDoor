@@ -74,6 +74,11 @@ export const STATUS_META: Record<
     type: "danger",
     desc: "有规则的域名条件还没设置该集群的域名:在「编辑 hosts 和域名」里补上后才能下发"
   },
+  novars: {
+    label: "缺少变量",
+    type: "danger",
+    desc: "Header 修改的值里用了该集群还没设置的变量(${名称}):在列表页「集群变量」里补上后才能下发"
+  },
   unknown: {
     label: "未采集",
     type: "info",
@@ -207,6 +212,7 @@ export function displayRoute(route: {
   forward_type: string | null;
   forward_detail: any;
   timeout: string | null;
+  headers?: Record<string, any> | null;
   extra: Record<string, any> | null;
 }) {
   const entry: Record<string, any> = {};
@@ -224,6 +230,7 @@ export function displayRoute(route: {
   if (route.forward_type && route.forward_detail)
     entry[route.forward_type] = route.forward_detail;
   if (route.timeout) entry.timeout = route.timeout;
+  if (route.headers) entry.headers = route.headers;
   return { ...entry, ...(route.extra ?? {}) };
 }
 
