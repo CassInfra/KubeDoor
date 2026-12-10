@@ -15,6 +15,7 @@ import {
   type ImageUpdatesPayload
 } from "@/api/image-updates";
 import { usePermission } from "@/utils/usePermission";
+import { buildUpdateAllTasks, type UpdateAllTask } from "./update-all";
 
 defineOptions({ name: "LayImageUpdate" });
 
@@ -26,6 +27,11 @@ const loading = ref(false);
 const checking = ref(false);
 const applyingKey = ref("");
 
+const updateAllRunning = ref(false);
+const updateAllTotal = ref(0);
+const updateAllDone = ref(0);
+const submittedKeys = ref<string[]>([]);
+
 const batchVisible = ref(false);
 const batchApplying = ref(false);
 const batchTableRef = ref();
@@ -36,6 +42,16 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
 const rows = computed(() => data.value?.rows ?? []);
 const iconRed = computed(() => !!data.value?.icon_red);
+
+const updateAllText = computed(() => {
+  if (updateAllRunning.value && updateAllTotal.value > 0) {
+    return t("imageUpdate.updateAllProgress", {
+      done: updateAllDone.value,
+      total: updateAllTotal.value
+    });
+  }
+  return t("imageUpdate.updateAll");
+});
 
 const checkedAt = computed(() => {
   const value = data.value?.checked_at;
@@ -97,6 +113,7 @@ function latestClass(row: { status: string }): string {
 }
 
 async function loadData(background = false) {
+  if (background && updateAllRunning.value) return;
   if (!background) loading.value = true;
   try {
     // 后台加载(打开站点后的首次加载、定时刷新)静默:不拉进度条,失败也不弹提示
@@ -123,22 +140,239 @@ function scheduleRefresh() {
   }, 30000);
 }
 
-async function handleCheck() {
-  if (checking.value) return;
+const sleep = (ms: number) =>
+  new Promise<void>(resolve => setTimeout(resolve, ms));
+
+function isAgentUnavailable(message: string): boolean {
+  return /不在线|未收到.*响应|响应超时|客户端未响应/.test(message);
+}
+
+/** master 更新前确认控制端可访问（web 可能正在滚动更新） */
+async function waitForApi(attempts = 12, delayMs = 5000): Promise<boolean> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const res = await getImageUpdates({ silent: true });
+      if (res.success) return true;
+    } catch {
+      // 控制端可能正在重启，继续等待
+    }
+    if (attempt < attempts - 1) await sleep(delayMs);
+  }
+  return false;
+}
+
+function markRowUpdated(key: string) {
+  const row = data.value?.rows.find(item => item.key === key);
+  if (row) row.can_update = false;
+  if (!submittedKeys.value.includes(key)) {
+    submittedKeys.value = [...submittedKeys.value, key];
+  }
+}
+
+function taskLabel(task: UpdateAllTask): string {
+  if (task.kind === "agents") {
+    return task.local
+      ? t("imageUpdate.updateAllLocalAgentTask", {
+          env: task.envs.join("、")
+        })
+      : t("imageUpdate.updateAllAgentTask", { count: task.envs.length });
+  }
+  return (
+    data.value?.rows.find(row => row.component === task.component)?.label ||
+    task.component
+  );
+}
+
+async function runCheck(notify: boolean): Promise<ImageUpdatesPayload | null> {
   checking.value = true;
   try {
     const res = await checkImageUpdates();
     if (!res.success) {
       ElMessage.error(res.message || res.error || t("imageUpdate.checkFailed"));
-      return;
+      return null;
     }
     data.value = res.data;
-    ElMessage.success(t("imageUpdate.checkSuccess"));
+    submittedKeys.value = [];
+    if (notify) ElMessage.success(t("imageUpdate.checkSuccess"));
+    return res.data;
   } catch (error) {
     ElMessage.error(errorText(error));
+    return null;
   } finally {
     checking.value = false;
   }
+}
+
+async function handleCheck() {
+  if (checking.value || updateAllRunning.value) return;
+  await runCheck(true);
+}
+
+async function applyMasterUpdate(component: string): Promise<void> {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    try {
+      const res = await applyImageUpdate(component);
+      if (res.success) return;
+      lastError = res.message || res.error || t("imageUpdate.applyFailed");
+      if (!isAgentUnavailable(lastError)) throw new Error(lastError);
+    } catch (error) {
+      lastError = errorText(error);
+      if (!isAgentUnavailable(lastError)) throw error;
+    }
+    if (attempt < 6) await sleep(10000);
+  }
+  throw new Error(lastError || t("imageUpdate.applyFailed"));
+}
+
+async function applyOneClickTask(task: UpdateAllTask): Promise<void> {
+  if (task.kind === "agents") {
+    // 本集群 agent 要等 web/master 恢复后再更新，否则请求发不出去
+    if (task.local && !(await waitForApi())) {
+      throw new Error(t("imageUpdate.updateAllUnavailable"));
+    }
+    applyingKey.value = "kubedoor-agent";
+    const res = await applyAgentImageUpdates(task.envs);
+    if (!res.success) {
+      throw new Error(res.message || res.error || t("imageUpdate.applyFailed"));
+    }
+    const results = Array.isArray(res.data) ? res.data : [];
+    const failed = results.filter(item => !item.success);
+    if (failed.length) {
+      throw new Error(
+        failed
+          .map(
+            item =>
+              `${item.env}（${
+                item.error || item.message || t("imageUpdate.applyFailed")
+              }）`
+          )
+          .join("；")
+      );
+    }
+    return;
+  }
+
+  if (!(await waitForApi())) {
+    throw new Error(t("imageUpdate.updateAllUnavailable"));
+  }
+  applyingKey.value = task.component;
+  if (task.master) {
+    await applyMasterUpdate(task.component);
+    markRowUpdated("master");
+    return;
+  }
+  const res = await applyImageUpdate(task.component);
+  if (!res.success) {
+    throw new Error(res.message || res.error || t("imageUpdate.applyFailed"));
+  }
+  markRowUpdated(task.component);
+}
+
+async function handleUpdateAll() {
+  if (
+    updateAllRunning.value ||
+    checking.value ||
+    loading.value ||
+    applyingKey.value
+  )
+    return;
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  updateAllRunning.value = true;
+  updateAllTotal.value = 0;
+  updateAllDone.value = 0;
+
+  const payload = await runCheck(false);
+  if (!payload) {
+    updateAllRunning.value = false;
+    return;
+  }
+
+  let tasks = buildUpdateAllTasks(payload);
+  if (!tasks.length) {
+    updateAllRunning.value = false;
+    ElMessage.success(t("imageUpdate.updateAllUpToDate"));
+    return;
+  }
+
+  const names = tasks.map(task => taskLabel(task)).join("、");
+  const masterLast = tasks.some(
+    task => task.kind === "component" && task.master
+  );
+  try {
+    await ElMessageBox.confirm(
+      t(
+        masterLast
+          ? "imageUpdate.updateAllConfirm"
+          : "imageUpdate.updateAllConfirmNoMaster",
+        { names }
+      ),
+      t("imageUpdate.updateAllTitle"),
+      {
+        type: "warning",
+        confirmButtonText: t("imageUpdate.updateAll"),
+        cancelButtonText: t("buttons.pureCancel")
+      }
+    );
+  } catch {
+    updateAllRunning.value = false;
+    return;
+  }
+
+  tasks = buildUpdateAllTasks(payload);
+  updateAllTotal.value = tasks.length;
+  updateAllDone.value = 0;
+  const failures: string[] = [];
+  const failedTasks: UpdateAllTask[] = [];
+  for (const task of tasks) {
+    const label = taskLabel(task);
+    try {
+      await applyOneClickTask(task);
+    } catch (error) {
+      failures.push(
+        task.kind === "component" && task.master
+          ? t("imageUpdate.updateAllMasterFailed", {
+              detail: errorText(error)
+            })
+          : `${label}（${errorText(error)}）`
+      );
+      failedTasks.push(task);
+    } finally {
+      applyingKey.value = "";
+      updateAllDone.value += 1;
+    }
+  }
+
+  // 只有所有 agent 集群都更新成功才禁用汇总行，部分失败时还能重新选择集群重试
+  const agentTasks = tasks.filter(task => task.kind === "agents");
+  const agentFailed = failedTasks.some(task => task.kind === "agents");
+  if (agentTasks.length && !agentFailed) markRowUpdated("kubedoor-agent");
+
+  updateAllRunning.value = false;
+  if (failures.length) {
+    ElMessage.error({
+      message: t("imageUpdate.updateAllPartial", {
+        detail: failures.join("；")
+      }),
+      duration: 8000,
+      showClose: true
+    });
+  } else {
+    ElMessage.success({
+      message: t(
+        masterLast
+          ? "imageUpdate.updateAllMasterSuccess"
+          : "imageUpdate.updateAllSuccess",
+        { count: tasks.length }
+      ),
+      duration: 6000,
+      showClose: true
+    });
+  }
+  scheduleRefresh();
 }
 
 function openBatch(row: ImageUpdateRow) {
@@ -167,7 +401,12 @@ function batchRowClassName({ row }: { row: AgentClusterUpdate }): string {
 }
 
 async function handleUpdate(row: ImageUpdateRow) {
-  if (!row.can_update) return;
+  if (
+    !row.can_update ||
+    updateAllRunning.value ||
+    submittedKeys.value.includes(row.key)
+  )
+    return;
   if (row.key === "kubedoor-agent") {
     openBatch(row);
     return;
@@ -205,6 +444,7 @@ async function handleUpdate(row: ImageUpdateRow) {
     ElMessage.success(
       res.message || t("imageUpdate.applySuccess", { name: row.label })
     );
+    markRowUpdated(row.key);
     scheduleRefresh();
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -215,6 +455,7 @@ async function handleUpdate(row: ImageUpdateRow) {
 
 async function submitBatch() {
   if (!selectedAgents.value.length || batchApplying.value) return;
+  if (updateAllRunning.value) return;
   batchApplying.value = true;
   try {
     const res = await applyAgentImageUpdates(
@@ -252,6 +493,7 @@ async function submitBatch() {
       );
     }
     if (ok.length) {
+      if (!failed.length) markRowUpdated("kubedoor-agent");
       batchVisible.value = false;
       scheduleRefresh();
     }
@@ -338,14 +580,28 @@ onBeforeUnmount(() => {
               {{ t("imageUpdate.subtitle", { time: checkedAt }) }}
             </div>
           </div>
-          <el-button
-            type="primary"
-            size="small"
-            :loading="checking"
-            @click="handleCheck"
-          >
-            {{ checking ? t("imageUpdate.checking") : t("imageUpdate.check") }}
-          </el-button>
+          <div class="image-update-actions">
+            <el-button
+              type="success"
+              size="small"
+              :loading="updateAllRunning"
+              :disabled="checking || loading || !!applyingKey"
+              @click="handleUpdateAll"
+            >
+              {{ updateAllText }}
+            </el-button>
+            <el-button
+              type="primary"
+              size="small"
+              :loading="checking"
+              :disabled="updateAllRunning"
+              @click="handleCheck"
+            >
+              {{
+                checking ? t("imageUpdate.checking") : t("imageUpdate.check")
+              }}
+            </el-button>
+          </div>
         </div>
 
         <el-table
@@ -403,7 +659,11 @@ onBeforeUnmount(() => {
                 type="primary"
                 size="small"
                 link
-                :disabled="!row.can_update"
+                :disabled="
+                  !row.can_update ||
+                  updateAllRunning ||
+                  submittedKeys.includes(row.key)
+                "
                 :loading="applyingKey === row.key"
                 @click="handleUpdate(row)"
               >
@@ -521,6 +781,17 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   margin-bottom: 10px;
+}
+
+.image-update-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+  align-items: center;
+
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
 }
 
 .image-update-heading {

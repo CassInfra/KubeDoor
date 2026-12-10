@@ -253,6 +253,19 @@ imageUpdate:
   subtitle: "Auto check every 4 hours · Last check: {time}"
   check: Check now
   checking: "Checking..."
+  updateAll: Update All
+  updateAllTitle: Update All Images
+  updateAllProgress: "Updating {done}/{total}"
+  updateAllConfirm: "Check completed. Update: {names}. master will be updated last; the control plane will be briefly interrupted and the page may need a refresh. Continue?"
+  updateAllConfirmNoMaster: "Check completed. Update: {names}. The control plane may be briefly interrupted and the page may need a refresh. Continue?"
+  updateAllUpToDate: All components are up to date
+  updateAllSuccess: "Update all completed: {count} task(s) submitted"
+  updateAllMasterSuccess: "Update all completed: {count} task(s) submitted. master was updated last; the control plane may be briefly unavailable while it restarts. Please check again later"
+  updateAllPartial: "Some components failed to update: {detail}"
+  updateAllMasterFailed: "master update failed: {detail}; if the control plane is restarting, please refresh later"
+  updateAllAgentTask: "kubedoor-agent ({count} clusters)"
+  updateAllLocalAgentTask: "kubedoor-agent (local cluster {env})"
+  updateAllUnavailable: The control plane is temporarily unavailable. Please refresh and try again later
   checkSuccess: Check completed
   checkFailed: Check failed
   loadFailed: Failed to load image updates

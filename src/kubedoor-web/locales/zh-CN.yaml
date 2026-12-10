@@ -253,6 +253,19 @@ imageUpdate:
   subtitle: 每 4 小时自动检查 · 上次检查：{time}
   check: 手动检查
   checking: "检查中..."
+  updateAll: 一键更新
+  updateAllTitle: 一键更新镜像
+  updateAllProgress: "更新中 {done}/{total}"
+  updateAllConfirm: "检查完成，将更新：{names}。master 会最后更新，期间控制端会短暂中断，页面可能需要刷新。确定继续吗？"
+  updateAllConfirmNoMaster: "检查完成，将更新：{names}。期间控制端可能短暂中断，页面可能需要刷新。确定继续吗？"
+  updateAllUpToDate: 所有组件均为最新版本
+  updateAllSuccess: "一键更新完成：{count} 项已提交"
+  updateAllMasterSuccess: "一键更新完成：{count} 项已提交。master 已最后更新，控制端重启期间页面可能短暂不可用，请稍后手动检查"
+  updateAllPartial: "部分组件更新失败：{detail}"
+  updateAllMasterFailed: "master 更新失败：{detail}；若控制端正在重启，请稍后刷新"
+  updateAllAgentTask: "kubedoor-agent（{count} 个集群）"
+  updateAllLocalAgentTask: "kubedoor-agent（本集群 {env}）"
+  updateAllUnavailable: 控制端暂时不可用，请稍后刷新重试
   checkSuccess: 检查完成
   checkFailed: 检查失败
   loadFailed: 读取镜像更新失败
