@@ -253,6 +253,11 @@ def _pop_forward(entry: dict) -> Tuple[Optional[str], object]:
     return None, None
 
 
+# 规则里有自己字段的部分(其余放进 extra);没有 route / delegate 时可以用 extra 里的这些转发
+ROUTE_KEYS = ('name', 'match', 'rewrite', *FORWARD_TYPES, 'timeout', 'headers')
+OTHER_FORWARDS = ('redirect', 'directResponse')
+
+
 def is_default_entry(entry) -> bool:
     """没有匹配条件的规则(match 省略或为空)匹配所有请求,放在最后就是默认路由。"""
     return isinstance(entry, dict) and not entry.get('match')

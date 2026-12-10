@@ -144,7 +144,7 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 采集只建模了 hosts、gateways、http 规则的 `name / match / rewrite / route|delegate / timeout` 和默认路由。
 其他字段(`retries`、`corsPolicy`、`redirect`、`fault`、`mirror`、`tcp`、`tls`、`exportTo` 等)原样存进
 `extra` / `df_extra` / `extra_spec`,渲染时原样带回,所以「采集 → 纳管 → 下发」不会丢配置。
-页面上这些字段只读展示(规则的 `headers` 除外,见下一节);规则编辑表单不认识的匹配条件、目标字段也原样保留。
+页面上这些字段只读展示(规则的 `headers` 除外,见下一节;用 YAML 新增规则时可以写任何字段);规则编辑表单不认识的匹配条件、目标字段也原样保留。
 
 - 默认路由 = 最后一条没有 match 的规则;中间没有 match 的规则保持原位,当普通规则处理。
 - 归一化:省略和空值(`null` / `[]` / `{}`)视为相同,键顺序无关;列表顺序有意义(规则顺序决定命中)。
@@ -163,6 +163,21 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
   HTTP token 字符;`Host` / `:authority` 只能在请求头的 set / add 里(改写域名),其他冒号开头的伪头部不能改;同一侧
   同一个操作里头名(不区分大小写)不能重复;值不能有换行等控制字符,`%` 本身要写成 `%%`(Envoy 把 `%XXX%` 当变量)。
   表单不认识的键原样保留。
+
+### 用 YAML 新增规则
+
+详情页「新增规则」可以选「YAML」:直接贴 VirtualService 里 `spec.http` 下的规则(一条,或以「- 」开头的几条),再填优先级。
+
+- 识别格式(前端 `views/istio/level1-vs/routeYaml.ts`):统一换行符,行首的 Tab 换成空格;去掉每行开头统一的空格
+  (从集群里直接复制的一段);第一行少了缩进(从行中间开始选的)时按下面几行补齐。几种整理方式依次试,用第一个能正确
+  解析的;都不行时提示第几行、什么问题,并在编辑框里标红。「整理格式」把编辑框换成整理后的内容。
+- 任何字段都能写:表单不支持的(retries、corsPolicy、fault、mirror 等)原样存进 `extra`;没有 route / delegate 时
+  可以用 redirect / directResponse。规则名称同样跟着重写走;没有 match 的(默认路由)在「共用配置」里设置。
+- 按域名区分的条件(match 里的 authority / headers.host)和表单一样按集群设置:拆成域名块(和 `spec.split_match` 一致),
+  每个集群选域名;YAML 里写的域名在哪个集群的 hosts 里就给哪个集群预选上(前缀、正则写法的各集群都选上)。
+- 优先级:填了第一条用它、后面的依次 +1(有被占用的整批不加);不填依次追加到最后(间隔 10)。几条规则在一个事务里
+  新增,要么都加上,要么都不加(`POST /api/istio/httproute/batch`)。
+- 编辑已有的规则仍用表单(表单不支持的字段只读,保存时原样保留)。
 
 ### 集群变量
 
@@ -296,8 +311,9 @@ http 规则从规则里的字段写起(`match.uri.prefix: /api/`、`route.destin
 | POST | `/api/istio/vs` | 新建:`{group_id, namespace, name, gateways, df_*, clusters:[{k8s_name, hosts}], force_include?}`;集群里已有同名 VS 时要求用纳管,其他组里已有的拒绝;名称被本组排除的要 `force_include`(单独纳入) |
 | PUT / DELETE | `/api/istio/vs?vs_id=` | 修改 gateways 和默认路由 / 删除组标准(名称、命名空间不可改) |
 | PUT / DELETE | `/api/istio/vs/cluster` | 部署到某集群并设置 hosts:`{vs_id, k8s_name, hosts, domains?: {规则 id: [[域名]]}}`,新部署且集群里已有同名 VirtualService 时(纳入)把它当时的现状哈希记为「上次下发」/ 不再部署(`?vs_id=&k8s_name=`,该集群的域名一并删除) |
-| POST | `/api/istio/httproute?vs_id=` | 新增规则;`priority` 不传追加到最后,传了检查是否占用;有域名块时带 `domains: {集群: [[域名]]}`,已纳入的集群都要给;`headers` 是请求头 / 响应头修改(见「请求头 / 响应头修改」) |
-| PUT / DELETE | `/api/istio/httproute?route_id=` | 修改(`priority` 不传保持原位置,`headers` 不传保持原样,其他未建模字段保留,各集群域名整体替换)/ 删除(删除后重排优先级) |
+| POST | `/api/istio/httproute?vs_id=` | 新增规则;`priority` 不传追加到最后,传了检查是否占用;有域名块时带 `domains: {集群: [[域名]]}`,已纳入的集群都要给;`headers` 是请求头 / 响应头修改(见「请求头 / 响应头修改」);`extra` 是表单不支持的其他字段,这时 `forward_type` 可以为空(用 extra 里的 redirect / directResponse) |
+| POST | `/api/istio/httproute/batch?vs_id=` | 一次新增几条规则(YAML 模式),一个事务:`{priority?, routes: [同上的请求体]}`,第一条用 `priority`、后面的依次 +1(有被占用的整批拒绝),不传依次追加到最后 |
+| PUT / DELETE | `/api/istio/httproute?route_id=` | 修改(`priority` 不传保持原位置,`headers` 不传保持原样,`extra` 不传保持原样、传了整体替换,各集群域名整体替换)/ 删除(删除后重排优先级) |
 | POST | `/api/istio/httproute/reorder?vs_id=` | 优先级重排为 10、20、30…… |
 | POST | `/api/istio/apply/preview` | `{items:[{vs_id, k8s_name}]}`:从集群取最新现状(顺便刷新快照),逐项给出现状、将要下发的 spec 和结构化差异;不能下发的项(在本组被忽略、和其他组冲突、缺少域名、缺少变量)给出 error;`domain_issues: [{text, new}]` 是列表里能下发的都下发之后这一项的域名冲突,`new` = 集群里原来没有、是这次下发带来的(这样的不能下发) |
 | POST | `/api/istio/apply` | 下发:同一集群依次、不同集群并行;有不能下发的项整个请求拒绝;先取各集群最新现状,有这次下发带来的域名冲突就整批拒绝(409,见「域名冲突检查」),再用它备份(取不到就不下发这个集群,内容不会变的项不备份);成功的记下发人和内容哈希,完成后重新采集该集群现状;每项记审计 `istio.apply` |

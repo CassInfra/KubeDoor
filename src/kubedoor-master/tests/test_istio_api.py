@@ -466,6 +466,74 @@ async def test_cluster_variables(env):
 
 
 @pytest.mark.asyncio
+async def test_add_rules_from_yaml(env):
+    """规则弹框的 YAML 模式:一次新增几条(一个事务),第一条用给的优先级、后面依次 +1;任何字段都能写。"""
+    client, agent, _ = env
+    group_id = await setup_group(client, agent)
+    created = await call(client, 'POST', '/api/istio/vs', {
+        'group_id': group_id, 'namespace': NS, 'name': 'yaml-int', 'gateways': ['istio-system/internal'],
+        'clusters': [{'k8s_name': 'beta-k', 'hosts': ['y-beta.x.com']}, {'k8s_name': 'prod-a', 'hosts': ['y.x.com']}]})
+    vs_id = created['data']['id']
+    target = [{'destination': {'host': 'y', 'port': {'number': 80}}}]
+    for prefix in ('/a/', '/b/'):
+        await call(client, 'POST', f'/api/istio/httproute?vs_id={vs_id}', {
+            'match_rules': [{'uri': {'prefix': prefix}}], 'forward_type': 'route', 'forward_detail': target})
+    path = f'/api/istio/httproute/batch?vs_id={vs_id}'
+    headers = {'response': {'set': {'content-security-policy': "frame-ancestors 'self'"}}}
+    first = {'match_rules': [{'uri': {'prefix': '/h5/'}}], 'forward_type': 'route', 'forward_detail': target,
+             'timeout': '30s', 'headers': headers, 'extra': {'retries': {'attempts': 3}}}
+    second = {'match_rules': [{'uri': {'prefix': '/api/'}, '$domains': True}], 'forward_type': 'route',
+              'forward_detail': target, 'domains': {
+                  'beta-k': [[{'field': 'authority', 'op': 'exact', 'value': 'y-beta.x.com'}]],
+                  'prod-a': [[{'field': 'authority', 'op': 'exact', 'value': 'y.x.com'}]]}}
+
+    async def routes():
+        return (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']['routes']
+
+    # 15 起依次 +1:放在 10 和 20 之间
+    result = await call(client, 'POST', path, {'priority': 15, 'routes': [first, second]})
+    assert len(result['data']['ids']) == 2 and '已添加 2 条规则' in result['msg']
+    current = await routes()
+    assert [r['priority'] for r in current] == [10, 15, 16, 20]
+    assert current[1]['headers'] == headers and current[1]['extra'] == {'retries': {'attempts': 3}}
+    assert current[2]['domains']['prod-a'] == [[{'field': 'authority', 'op': 'exact', 'value': 'y.x.com'}]]
+
+    # 第二条会撞上已有的 20:整批不加
+    conflict = await call(client, 'POST', path, {'priority': 19, 'routes': [first, second]}, status=400)
+    assert '优先级 20 已被其他规则占用' in conflict['error'] and '依次 +1' in conflict['error']
+    assert len(await routes()) == 4
+    # 不给优先级:依次追加到最后;没有 route / delegate,用 redirect 也行
+    redirect = {'match_rules': [{'uri': {'exact': '/old'}}], 'extra': {'redirect': {'uri': '/new'}}}
+    await call(client, 'POST', path, {'routes': [redirect, {**first, 'extra': None}]})
+    current = await routes()
+    assert [r['priority'] for r in current][-2:] == [30, 40]
+    assert current[-2]['forward_type'] is None and current[-2]['extra'] == {'redirect': {'uri': '/new'}}
+    preview = (await call(client, 'POST', '/api/istio/apply/preview', {
+        'items': [{'vs_id': vs_id, 'k8s_name': 'beta-k'}]}))['data'][0]
+    assert {'match': [{'uri': {'exact': '/old'}}], 'redirect': {'uri': '/new'}} in preview['rendered']['http']
+
+    # 写错的:没有转发、route 和 redirect 一起用、其他字段里写了有自己字段的键
+    bad = [
+        ({'match_rules': [{'uri': {'prefix': '/x/'}}]}, '转发详情不能为空'),
+        ({**redirect, 'forward_type': 'route', 'forward_detail': target}, 'route 和 redirect 只能用一个'),
+        ({**first, 'extra': {'match': []}}, '其他字段里不能有 match'),
+    ]
+    for body, text in bad:
+        error = await call(client, 'POST', path, {'routes': [body]}, status=400)
+        assert text in error['error'], error
+    assert len(await routes()) == 6
+
+    # 修改时带 extra:其他字段整体替换;不带 headers 时 headers 保持原样
+    rule = current[1]
+    body = {key: rule[key] for key in ('match_rules', 'rewrite_rules', 'forward_type', 'forward_detail', 'timeout')}
+    await call(client, 'PUT', f"/api/istio/httproute?route_id={rule['id']}", {**body, 'extra': {'fault': {'abort': {
+        'httpStatus': 503, 'percentage': {'value': 1}}}}})
+    updated = next(r for r in await routes() if r['id'] == rule['id'])
+    assert updated['extra'] == {'fault': {'abort': {'httpStatus': 503, 'percentage': {'value': 1}}}}
+    assert updated['headers'] == headers
+
+
+@pytest.mark.asyncio
 async def test_group_membership_rules(env, monkeypatch):
     client, agent, _ = env
     import utils

@@ -597,32 +597,49 @@ async def _renumber(conn, vs_id: int) -> None:
 
 
 async def create_route(vs_id: int, route: dict, username: str) -> int:
-    """新增规则;route['domains'] 是各集群的域名(集群必须已纳入该 VS),route['headers'] 存进 extra。"""
+    """新增规则;priority 不传追加到最后,传了检查是否占用。见 create_routes。"""
+    return (await create_routes(vs_id, [route], route.get('priority'), username))[0]
+
+
+async def create_routes(vs_id: int, routes: List[dict], priority: Optional[int], username: str) -> List[int]:
+    """新增几条规则,一个事务(要么都加上,要么都不加)。priority 为空时依次追加到最后(间隔 10);给了时第一条用它、
+    后面的依次 +1,都不能被占用。每条的 domains 是各集群的域名(集群必须已纳入该 VS),headers 和 extra 存进 extra。"""
     async with db.get_pool().acquire() as conn:
         async with conn.transaction():
             if await conn.fetchval('SELECT 1 FROM istio_vs WHERE id = $1 FOR UPDATE', vs_id) is None:
                 raise IstioError('VirtualService 不存在', 404)
-            priority = route.get('priority')
             if priority is None:
-                priority = await conn.fetchval(
-                    'SELECT COALESCE(MAX(priority), 0) + 10 FROM istio_vs_route WHERE vs_id = $1', vs_id)
+                last = await conn.fetchval(
+                    'SELECT COALESCE(MAX(priority), 0) FROM istio_vs_route WHERE vs_id = $1', vs_id)
+                priorities = [last + 10 * (index + 1) for index in range(len(routes))]
             else:
-                await _check_priority(conn, vs_id, priority)
-            route_id = await conn.fetchval(
-                'INSERT INTO istio_vs_route (vs_id, priority, name, match_rules, rewrite_rules, forward_type, '
-                'forward_detail, timeout, extra) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7::jsonb, $8, $9::jsonb) '
-                'RETURNING id',
-                vs_id, priority, route.get('name'), _dump(route.get('match_rules')), _dump(route.get('rewrite_rules')),
-                route.get('forward_type'), _dump(route.get('forward_detail')), route.get('timeout'),
-                _dump(S.merge_extra(None, route.get('headers'))))
-            await _save_domains(conn, route_id, route.get('domains') or {})
+                priorities = [priority + index for index in range(len(routes))]
+                taken = await conn.fetch(
+                    'SELECT priority FROM istio_vs_route WHERE vs_id = $1 AND priority = ANY($2::int[]) '
+                    'ORDER BY priority', vs_id, priorities)
+                if taken and len(routes) > 1:
+                    raise IstioError(f"优先级 {'、'.join(str(row['priority']) for row in taken)} 已被其他规则占用:"
+                                     f'{len(routes)} 条规则从 {priority} 开始依次 +1,换一个优先级,或先「整理优先级」')
+                if taken:
+                    raise IstioError(f'优先级 {priority} 已被其他规则占用')
+            ids = []
+            for route, value in zip(routes, priorities):
+                route_id = await conn.fetchval(
+                    'INSERT INTO istio_vs_route (vs_id, priority, name, match_rules, rewrite_rules, forward_type, '
+                    'forward_detail, timeout, extra) '
+                    'VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7::jsonb, $8, $9::jsonb) RETURNING id',
+                    vs_id, value, route.get('name'), _dump(route.get('match_rules')),
+                    _dump(route.get('rewrite_rules')), route.get('forward_type'), _dump(route.get('forward_detail')),
+                    route.get('timeout'), _dump(S.merge_extra(route.get('extra'), route.get('headers'))))
+                await _save_domains(conn, route_id, route.get('domains') or {})
+                ids.append(route_id)
             await _touch_vs(conn, vs_id, username)
-    return route_id
+    return ids
 
 
 async def update_route(route_id: int, route: dict, username: str) -> int:
-    """修改规则;规则里未建模的字段(extra)保持不变,只有 route 里带了 headers 时替换 extra 里的 headers。
-    priority 不传就保持原位置;各集群的域名整体替换。返回所属 VS。"""
+    """修改规则;规则里未建模的字段(extra)保持不变:route 里带了 extra(YAML 模式)时整体替换其他字段,
+    带了 headers 时替换 extra 里的 headers。priority 不传就保持原位置;各集群的域名整体替换。返回所属 VS。"""
     async with db.get_pool().acquire() as conn:
         async with conn.transaction():
             vs_id = await _route_vs_id(conn, route_id)
@@ -630,6 +647,8 @@ async def update_route(route_id: int, route: dict, username: str) -> int:
             if priority is not None:
                 await _check_priority(conn, vs_id, priority, route_id)
             extra = _load(await conn.fetchval('SELECT extra FROM istio_vs_route WHERE id = $1', route_id))
+            if 'extra' in route:
+                extra = S.merge_extra(route['extra'], S.split_extra(extra)[0])
             if 'headers' in route:
                 extra = S.merge_extra(extra, route['headers'])
             await conn.execute(

@@ -292,11 +292,14 @@ export interface RoutePayload {
   priority?: number | null;
   match_rules: any[];
   rewrite_rules: Record<string, any> | null;
-  forward_type: "route" | "delegate";
+  /** route / delegate;YAML 模式里用 redirect / directResponse(写在 extra 里)时为空 */
+  forward_type: "route" | "delegate" | null;
   forward_detail: any;
   timeout: string | null;
   /** 请求头 / 响应头的修改;null 表示不修改(后端在没传这个字段时保持原样) */
   headers: Record<string, any> | null;
+  /** YAML 模式:表单不支持的其他字段(retries、corsPolicy、redirect 等),整体替换;不传就保持原样 */
+  extra?: Record<string, any> | null;
   /** 有域名块时,已纳入的集群都要给:集群 → 各域名块的域名 */
   domains: Record<string, DomainLists>;
 }
@@ -723,6 +726,17 @@ export const createIstioRoute = (vsId: number, data: RoutePayload) =>
     params: { vs_id: vsId },
     data
   });
+
+/** 一次新增几条规则(YAML 模式,一个事务):priority 是第一条的优先级,后面的依次 +1;为空时依次追加到最后 */
+export const createIstioRoutes = (
+  vsId: number,
+  data: { priority: number | null; routes: RoutePayload[] }
+) =>
+  http.request<Result<{ ids: number[] }>>(
+    "post",
+    "/api/istio/httproute/batch",
+    { params: { vs_id: vsId }, data }
+  );
 
 export const updateIstioRoute = (routeId: number, data: RoutePayload) =>
   http.request<Done>("put", "/api/istio/httproute", {

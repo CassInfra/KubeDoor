@@ -551,11 +551,15 @@ class RouteRequest(BaseModel):
     name: Optional[str] = None
     match_rules: List[Dict]
     rewrite_rules: Optional[Dict] = None
-    forward_type: str
-    forward_detail: Union[Dict, List[Dict]]
+    # route / delegate;YAML 模式里也可以都不用,改用 extra 里的 redirect / directResponse
+    forward_type: Optional[str] = None
+    forward_detail: Union[Dict, List[Dict], None] = None
     timeout: Optional[str] = None
     # 请求头 / 响应头的修改(Istio 的 headers),存在规则的 extra 里;修改时不传就保持原样(还没刷新的旧页面不会清掉它)
     headers: Optional[Dict] = None
+    # YAML 模式:表单不认识的其他字段(retries、corsPolicy、redirect 等),整体替换规则的 extra(headers 另算);
+    # 不传就保持原样
+    extra: Optional[Dict] = None
     priority: Optional[int] = None
     # match_rules 里 {"$domains": true} 的条目是域名块,各集群在每块里要匹配的域名:{k8s_name: [[域名, ...], ...]}
     domains: Dict[str, DomainLists] = {}
@@ -575,16 +579,31 @@ class RouteRequest(BaseModel):
     @field_validator('forward_type')
     @classmethod
     def _forward_type(cls, value):
-        if value not in S.FORWARD_TYPES:
+        if value is not None and value not in S.FORWARD_TYPES:
             raise ValueError('转发类型只能是 route 或 delegate')
         return value
 
-    @field_validator('forward_detail')
+    @field_validator('extra')
     @classmethod
-    def _forward_detail(cls, value):
-        if not value:
+    def _extra(cls, value):
+        reserved = [key for key in value or {} if key in S.ROUTE_KEYS]
+        if reserved:
+            raise ValueError(f"其他字段里不能有 {'、'.join(reserved)}(这些有自己的字段)")
+        return value or None
+
+    @model_validator(mode='after')
+    def _forward(self):
+        others = [key for key in S.OTHER_FORWARDS if key in (self.extra or {})]
+        if self.forward_type is None:
+            if not others:
+                raise ValueError('转发详情不能为空：请完整填写服务名、命名空间和端口，或委托的 VS 名称和命名空间'
+                                 '(YAML 里也可以用 redirect / directResponse)')
+            self.forward_detail = None
+        elif others:
+            raise ValueError(f"{self.forward_type} 和 {'、'.join(others)} 只能用一个")
+        elif not self.forward_detail:
             raise ValueError('转发详情不能为空：请完整填写服务名、命名空间和端口，或委托的 VS 名称和命名空间')
-        return value
+        return self
 
     @field_validator('timeout')
     @classmethod
@@ -618,10 +637,11 @@ class RouteRequest(BaseModel):
 
 def _route_payload(req: RouteRequest, standard: dict) -> dict:
     """规则 + 各集群的域名 → 入库的内容。有域名条件时,已纳入该 VS 的集群都要设置,且至少匹配一个域名。
-    请求里没有 headers 时不带这个键(修改时保持原样)。"""
+    请求里没有 headers / extra 时不带这个键(修改时保持原样)。"""
     route = req.model_dump(exclude={'domains'})
-    if 'headers' not in req.model_fields_set:
-        route.pop('headers')
+    for key in ('headers', 'extra'):
+        if key not in req.model_fields_set:
+            route.pop(key)
     route['domains'] = {}
     if not S.domain_block_count(req.match_rules):
         return route
@@ -639,6 +659,14 @@ def _route_payload(req: RouteRequest, standard: dict) -> dict:
         domains[k8s_name] = lists
     route['match_rules'], route['domains'] = S.merge_domain_blocks(req.match_rules, domains)
     return route
+
+
+class RoutesRequest(BaseModel):
+    """一次新增几条规则(规则弹框的 YAML 模式):priority 是第一条的优先级,后面的依次 +1;不传就依次追加到最后。
+    各条里的 priority 不用。"""
+
+    priority: Optional[int] = Field(default=None, ge=1, le=1000000)
+    routes: List[RouteRequest] = Field(min_length=1, max_length=50)
 
 
 class ImportItem(BaseModel):
@@ -1660,6 +1688,18 @@ async def create_route(request):
     return _ok({'id': route_id}, msg='规则已添加,下发后生效')
 
 
+@handler
+async def create_routes(request):
+    """一次新增几条规则(YAML 模式),一个事务:要么都加上,要么都不加。"""
+    vs_id = _int(request.query.get('vs_id'), 'vs_id')
+    req = RoutesRequest(**await _body(request))
+    standard, group = await _vs_group(vs_id)
+    await _require_group(request, group)
+    routes = [_route_payload(route, standard) for route in req.routes]
+    ids = await store.create_routes(vs_id, routes, req.priority, _username(request))
+    return _ok({'ids': ids}, msg=f'已添加 {len(ids)} 条规则,下发后生效')
+
+
 async def _route_group(route_id: int) -> Tuple[int, dict, dict]:
     """规则所属的 (vs_id, 组标准, 组)。"""
     vs_id = await store.route_vs_id(route_id)
@@ -1905,6 +1945,7 @@ def register_routes(app, call_agent_api):
     router.add_put('/api/istio/vs/cluster', save_vs_cluster)
     router.add_delete('/api/istio/vs/cluster', remove_vs_cluster)
     router.add_post('/api/istio/httproute', create_route)
+    router.add_post('/api/istio/httproute/batch', create_routes)
     router.add_put('/api/istio/httproute', update_route)
     router.add_delete('/api/istio/httproute', delete_route)
     router.add_post('/api/istio/httproute/reorder', reorder_routes)
