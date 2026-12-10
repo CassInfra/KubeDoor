@@ -444,8 +444,17 @@ async def test_cluster_variables(env):
     assert members == {'beta-k': {'origins': 'https://t.x.com https://d.x.com'}, 'beta-p': {},
                        'prod-a': {'origins': 'https://m.x.com'}}
     detail = (await call(client, 'GET', '/api/istio/vs', vs_id=vs_id))['data']
-    assert detail['routes'][0]['headers'] == template
+    assert detail['routes'][0]['headers'] == template and detail['var_refs'] == ['origins']
     assert {c['k8s_name']: c['missing_vars'] for c in detail['clusters']} == {'beta-k': [], 'beta-p': [], 'prod-a': []}
+    # 查看:变量和引用它的 VirtualService;只给能看到的集群
+    data = (await call(client, 'GET', path, group_id=group_id))['data']
+    assert data['usage'] == {'origins': [f'{NS}/h']} and data['can_manage']
+    assert [c['k8s_name'] for c in data['clusters']] == ['beta-k', 'beta-p', 'prod-a']
+    reader = {'X-Test-Role': 'none', 'X-Test-Clusters': json.dumps({'beta-k': 'read'})}
+    data = (await call(client, 'GET', path, group_id=group_id, headers=reader))['data']
+    assert data['clusters'] == [{'k8s_name': 'beta-k', 'env_type': 'test', 'remark': '',
+                                 'variables': {'origins': 'https://t.x.com https://d.x.com'}}]
+    assert not data['can_manage']
 
     # 改生产的值 → 待下发,下发的是代入后的值
     await call(client, 'PUT', path, {'group_id': group_id, 'variables': {'prod-a': {'origins': 'https://m2.x.com'}}})

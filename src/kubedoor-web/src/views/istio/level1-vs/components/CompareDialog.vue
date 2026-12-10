@@ -656,7 +656,7 @@ function rowClass({ row }: { row: RouteDiffRow }) {
           type="error"
           :closable="false"
           show-icon
-          :title="`还没设置这些集群变量,不能下发(在列表页「集群变量」里设置)—— ${item}`"
+          :title="`还没设置这些集群变量,不能下发(在 VirtualService 详情页的「集群变量」里设置)—— ${item}`"
           class="mb-2"
         />
 

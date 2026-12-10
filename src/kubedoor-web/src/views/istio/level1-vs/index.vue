@@ -12,6 +12,7 @@ import { useRoute, useRouter } from "vue-router";
 import { refDebounced } from "@vueuse/core";
 import { ElMessageBox } from "element-plus";
 import {
+  ArrowDown,
   Clock,
   Collection,
   Hide,
@@ -24,6 +25,7 @@ import { message } from "@/utils/message";
 import { useIstioPermission } from "./useIstioPermission";
 import {
   type ApplyItem,
+  type CellStatus,
   type IstioGroup,
   type IstioGroupList,
   type IstioMatrix,
@@ -124,6 +126,10 @@ const ACTION_STATUSES = [
   "novars",
   "unbound"
 ];
+/** 状态图例:「不部署」的格子不显示状态,图例里不列 */
+const LEGEND = (Object.keys(STATUS_META) as CellStatus[]).filter(
+  status => status !== "none"
+);
 
 const group = computed(() => matrix.value?.group ?? null);
 const clusters = computed(() => group.value?.clusters ?? []);
@@ -370,23 +376,24 @@ function openGroupDialog() {
   groupDialog.value = true;
 }
 
-/** 集群变量:Header 修改的值里写 ${名称},各集群代入自己的值 */
+/** 集群变量:Header 修改的值里写 ${名称},各集群代入自己的值;这里只读,在 VirtualService 详情页编辑 */
 const varsDialog = ref(false);
 function openVariables() {
   opened.vars = true;
   varsDialog.value = true;
 }
 
-/** 各变量被哪些 VirtualService 引用(组标准的 Header 修改里用到的):{名称: [命名空间/名称]} */
-const varUsage = computed(() => {
-  const usage: Record<string, string[]> = {};
-  for (const row of rows.value) {
-    for (const name of row.var_refs ?? []) {
-      usage[name] = [...(usage[name] ?? []), `${row.namespace}/${row.name}`];
-    }
-  }
-  return usage;
-});
+/** 工具栏「更多」菜单 */
+function onMore(command: string) {
+  const selected = selectedRows.value;
+  if (command === "ignored") openIgnored();
+  else if (command === "vars") openVariables();
+  else if (command === "import")
+    openImport(selected.filter(r => r.vs_id === null));
+  else if (command === "bind") openBind(selected);
+  else if (command === "apply") applySelected();
+  else if (command === "ignore") ignoreRows(selected);
+}
 
 function openVSDialog() {
   opened.vs = true;
@@ -731,7 +738,7 @@ watch(
         placeholder="VS 名称 / host / 规则内容,如路径、端口、超时"
         title="不区分大小写,空格分开的多个关键字要全部命中。规则内容(组标准和各集群现状)按「字段路径: 值」匹配,如 match.uri.prefix: /api、route.destination.port.number: 8080、timeout: 30s"
         clearable
-        style="width: 360px"
+        style="flex: 1 1 160px; max-width: 360px"
       />
       <el-select v-model="filter" style="width: 150px">
         <el-option
@@ -759,16 +766,6 @@ watch(
       <el-button :icon="Refresh" :loading="loading" @click="loadMatrix"
         >刷新</el-button
       >
-      <el-button v-if="group" :icon="Hide" @click="openIgnored"
-        >查看忽略({{ summary.ignored }})</el-button
-      >
-      <el-button
-        v-if="group"
-        :icon="Collection"
-        title="Header 修改的值里写 ${名称},下发到哪个集群就代入哪个集群的值"
-        @click="openVariables"
-        >集群变量</el-button
-      >
       <template v-if="group">
         <el-button
           v-if="istioClusters.length"
@@ -777,40 +774,67 @@ watch(
           @click="collect"
           >刷新现状</el-button
         >
-        <template v-if="canManage">
-          <el-button type="primary" :icon="Plus" @click="openVSDialog"
-            >新建 VS</el-button
-          >
-          <el-button
-            :disabled="!selectedRows.some(r => r.vs_id === null)"
-            @click="openImport(selectedRows.filter(r => r.vs_id === null))"
-          >
-            纳管所选
-          </el-button>
-          <el-button
-            :disabled="!selectedRows.some(hasUnbound)"
-            title="已有组标准、在显示的集群里「未纳入」的,组标准部署到这些集群,hosts 和规则里的域名取各自的现状"
-            @click="openBind(selectedRows)"
-          >
-            纳入所选
-          </el-button>
-        </template>
-        <el-button
-          v-if="istioClusters.length"
-          type="warning"
-          plain
-          :disabled="!selectedRows.some(r => r.vs_id !== null)"
-          @click="applySelected"
-        >
-          下发所选
-        </el-button>
         <el-button
           v-if="canManage"
-          :disabled="!selectedRows.length"
-          @click="ignoreRows(selectedRows)"
+          type="primary"
+          :icon="Plus"
+          @click="openVSDialog"
+          >新建 VS</el-button
         >
-          忽略所选
-        </el-button>
+        <el-dropdown trigger="click" class="more" @command="onMore">
+          <el-button
+            class="more-btn"
+            :title="
+              selectedRows.length
+                ? `已勾选 ${selectedRows.length} 个,纳管、纳入、下发、忽略所选都在这里`
+                : ''
+            "
+            >更多<el-icon class="el-icon--right"><ArrowDown /></el-icon
+            ><sup v-if="selectedRows.length" class="more-count">{{
+              selectedRows.length
+            }}</sup></el-button
+          >
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="ignored" :icon="Hide"
+                >查看忽略({{ summary.ignored }})</el-dropdown-item
+              >
+              <el-dropdown-item
+                command="vars"
+                :icon="Collection"
+                title="Header 修改的值里写 ${名称},下发到哪个集群就代入哪个集群的值"
+                >集群变量</el-dropdown-item
+              >
+              <template v-if="canManage">
+                <el-dropdown-item
+                  divided
+                  command="import"
+                  :disabled="!selectedRows.some(r => r.vs_id === null)"
+                  >纳管所选</el-dropdown-item
+                >
+                <el-dropdown-item
+                  command="bind"
+                  :disabled="!selectedRows.some(hasUnbound)"
+                  title="已有组标准、在显示的集群里「未纳入」的,组标准部署到这些集群,hosts 和规则里的域名取各自的现状"
+                  >纳入所选</el-dropdown-item
+                >
+              </template>
+              <el-dropdown-item
+                v-if="istioClusters.length"
+                :divided="!canManage"
+                command="apply"
+                :disabled="!selectedRows.some(r => r.vs_id !== null)"
+                >下发所选</el-dropdown-item
+              >
+              <el-dropdown-item
+                v-if="canManage"
+                command="ignore"
+                :disabled="!selectedRows.length"
+                >忽略所选</el-dropdown-item
+              >
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </template>
     </div>
 
@@ -866,18 +890,17 @@ watch(
         >
         <span class="legend">
           <el-tooltip
-            v-for="(meta, status) in STATUS_META"
+            v-for="status in LEGEND"
             :key="status"
-            :content="meta.desc"
+            :content="STATUS_META[status].desc"
             placement="top"
           >
             <el-tag
-              v-if="status !== 'none'"
               size="small"
-              :type="meta.type"
+              :type="STATUS_META[status].type"
               effect="plain"
               disable-transitions
-              >{{ meta.label }}</el-tag
+              >{{ STATUS_META[status].label }}</el-tag
             >
           </el-tooltip>
         </span>
@@ -1277,10 +1300,7 @@ watch(
         v-model="varsDialog"
         :group-id="group.id"
         :group-name="group.name"
-        :clusters="clusters"
-        :usage="varUsage"
-        :can-manage="canManage"
-        @saved="loadMatrix"
+        :editable="false"
       />
       <IgnoredDialog
         v-if="opened.ignored"
@@ -1392,6 +1412,32 @@ watch(
 
 .toolbar .el-button + .el-button {
   margin-left: 0;
+}
+
+/* 「更多」右上角的已勾选数:角标不占宽度,勾选时工具栏不会因按钮变宽而折行;右边留出角标伸出去的位置 */
+.more {
+  margin-right: 10px;
+}
+
+.more-btn {
+  position: relative;
+}
+
+.more-count {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--el-color-white);
+  text-align: center;
+  background: var(--el-color-primary);
+  border: 1px solid var(--el-bg-color);
+  border-radius: 9px;
+  transform: translate(50%, -50%);
 }
 
 .cluster-strip {

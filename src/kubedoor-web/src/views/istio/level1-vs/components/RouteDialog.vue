@@ -33,7 +33,8 @@ import {
   defaultHeaderOps,
   headerOpsBrief,
   headerVarRefs,
-  parseHeaderOps
+  parseHeaderOps,
+  variableOptions
 } from "../headerOps";
 import { type ParsedRule, parseRulesYaml } from "../routeYaml";
 import HeaderOpsEditor from "./HeaderOpsEditor.vue";
@@ -64,7 +65,11 @@ const props = defineProps<{
   /** 已纳入该 VS 的集群和各自的 hosts */
   clusters: ClusterOption[];
 }>();
-const emit = defineEmits<{ (e: "saved"): void }>();
+const emit = defineEmits<{
+  (e: "saved"): void;
+  /** Header 修改里点了「管理集群变量」:打开详情页的集群变量 */
+  (e: "manage-vars"): void;
+}>();
 const visible = defineModel<boolean>({ default: false });
 
 const TIMEOUT_PATTERN = /^\d+(\.\d+)?(ns|us|µs|ms|s|m|h)$/;
@@ -164,12 +169,8 @@ const extraYaml = computed(() =>
 const hasDomainBlock = computed(() =>
   form.match_rules.some(rule => rule.domain.enabled)
 );
-/** 已纳入的集群里设置过的变量名(Header 修改的值里可以引用) */
-const varNames = computed(() =>
-  Array.from(
-    new Set(props.clusters.flatMap(c => Object.keys(c.variables ?? {})))
-  ).sort()
-);
+/** 已纳入的集群里设置过的变量和各集群的值:Header 修改的值里「插入变量」用 */
+const varOptions = computed(() => variableOptions(props.clusters));
 
 // ---------------------------------------------------------------- YAML 模式(只在新增时)
 /** 填写方式:表单,或直接写 YAML(VirtualService 里 spec.http 下的一条或几条规则,任何字段都行) */
@@ -639,7 +640,7 @@ async function confirmGaps(domainGaps: string[], varGaps: string[]) {
   }
   if (varGaps.length) {
     await ElMessageBox.confirm(
-      `${varGaps.join(";")}。这些集群保存后状态是「缺少变量」、不能下发,要先在列表页「集群变量」里设置。继续保存?`,
+      `${varGaps.join(";")}。这些集群保存后状态是「缺少变量」、不能下发,要在「集群变量」里设置(详情页「集群与 Hosts」右上角,或 Header 修改的「插入变量」菜单里的「管理集群变量」)。继续保存?`,
       "部分集群没有设置变量",
       { type: "warning" }
     );
@@ -1302,8 +1303,9 @@ async function saveYaml(vsId: number) {
                 <HeaderOpsEditor
                   v-if="target.headers.enabled"
                   v-model="target.headers.ops"
-                  :var-names="varNames"
+                  :variables="varOptions"
                   class="mt-1"
+                  @manage-vars="emit('manage-vars')"
                 />
               </div>
               <div
@@ -1363,8 +1365,9 @@ async function saveYaml(vsId: number) {
             <HeaderOpsEditor
               v-if="form.headers.enabled"
               v-model="form.headers.ops"
-              :var-names="varNames"
+              :variables="varOptions"
               class="mt-1"
+              @manage-vars="emit('manage-vars')"
             />
           </div>
         </el-form-item>

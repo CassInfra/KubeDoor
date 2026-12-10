@@ -880,6 +880,27 @@ async def delete_group(request):
 
 
 @handler
+async def get_variables(request):
+    """集群变量(只给能看到的集群)和各变量被哪些 VirtualService 引用(组标准的 Header 修改里用到的),
+    矩阵页只读查看、详情页编辑时用。"""
+    group = await _group(_int(request.query.get('group_id'), 'group_id'))
+    visible = _visible(request, group)
+    await permissions.load_policy()  # 返回 can_manage 用
+    standards = await store.list_standards(group['id'])
+
+    def usage() -> Dict[str, List[str]]:
+        found: Dict[str, List[str]] = {}
+        for standard in standards:
+            for name in S.spec_var_refs(S.standard_spec(standard)):
+                found.setdefault(name, []).append(f"{standard['namespace']}/{standard['name']}")
+        return found
+
+    clusters = [{key: c[key] for key in ('k8s_name', 'env_type', 'remark', 'variables')} for c in visible]
+    return _ok({'clusters': clusters, 'usage': await asyncio.to_thread(usage),
+                'can_manage': _can_manage(principal_of(request), group)})
+
+
+@handler
 async def save_variables(request):
     """集群变量:组里各集群的 {名称: 值},Header 修改的值里写 ${名称},下发到该集群时代入。组级修改;
     只改花折里的数据,用到它的 VirtualService 下发后生效。"""
@@ -1345,6 +1366,7 @@ async def get_vs(request):
         domain_issues=S.by_cluster((row['k8s_name'], text) for row in clusters for text in row.pop('domain_issues')),
         scope=view.classify(vs_key),
         conflicts=view.conflicts([vs_key]).get(vs_key, []),
+        var_refs=S.spec_var_refs(shared),  # 组标准的 Header 修改里用到的集群变量
         can_manage=_can_manage(principal, group),
     )
     return _ok(data)
@@ -1766,7 +1788,8 @@ async def _prepare(items: List[ApplyItem]) -> List[dict]:
         elif missing:
             error = f"还没设置 {item.k8s_name} 的域名:{'、'.join(missing)}"
         elif missing_vars:
-            error = f"还没设置 {item.k8s_name} 的变量:{'、'.join(missing_vars)}(在列表页「集群变量」里设置)"
+            error = (f"还没设置 {item.k8s_name} 的变量:{'、'.join(missing_vars)}"
+                     "(在 VirtualService 详情页的「集群变量」里设置)")
         else:
             error = None
         prepared.append({
@@ -1922,6 +1945,7 @@ def register_routes(app, call_agent_api):
     router.add_put('/api/istio/groups', update_group)
     router.add_delete('/api/istio/groups', delete_group)
     router.add_get('/api/istio/groups/preview', preview_group)
+    router.add_get('/api/istio/groups/variables', get_variables)
     router.add_put('/api/istio/groups/variables', save_variables)
     router.add_get('/api/istio/matrix', group_matrix)
     router.add_post('/api/istio/collect', collect)

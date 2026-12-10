@@ -153,3 +153,56 @@ test("集群变量:变量名和值的检查", () => {
   assert.ok(H.variableValueIssue("50%").includes("单独的 %"));
   assert.ok(H.variableValueIssue("x".repeat(H.VAR_VALUE_MAX + 1)).includes("太长"));
 });
+
+test("插入变量:插到光标处,有选中的文字就替换;位置不对按末尾算", () => {
+  const token = H.varToken("mall_origins");
+  assert.equal(token, "${mall_origins}");
+  const text = "frame-ancestors 'self' ";
+  // 没点过输入框:光标在末尾
+  assert.deepEqual(H.insertText(text, text.length, text.length, token), {
+    value: "frame-ancestors 'self' ${mall_origins}",
+    caret: text.length + token.length
+  });
+  // 插在中间
+  assert.deepEqual(H.insertText("ab", 1, 1, "${x}"), { value: "a${x}b", caret: 5 });
+  // 替换选中的文字
+  assert.deepEqual(H.insertText("a OLD b", 2, 5, "${x}"), { value: "a ${x} b", caret: 6 });
+  // 空值
+  assert.deepEqual(H.insertText("", 0, 0, "${x}"), { value: "${x}", caret: 4 });
+  // 越界、倒序、不是整数
+  assert.deepEqual(H.insertText("ab", 9, 9, "${x}"), { value: "ab${x}", caret: 6 });
+  assert.deepEqual(H.insertText("abcd", 3, 1, "${x}"), { value: "abc${x}d", caret: 7 });
+  assert.deepEqual(H.insertText("ab", NaN, NaN, "${x}"), { value: "ab${x}", caret: 6 });
+  assert.deepEqual(H.insertText("ab", -1, 1, "${x}"), { value: "ab${x}", caret: 6 });
+});
+
+test("插入变量的菜单:变量名排序,每个变量列出每个集群的值", () => {
+  const clusters = [
+    { k8s_name: "beta-k", env_type: "test", variables: { origins: "https://t.example.com", env: "beta" } },
+    { k8s_name: "prod-a", env_type: "prod", variables: { origins: "https://www.example.com" } },
+    { k8s_name: "prod-b", env_type: "prod" },
+    { k8s_name: "prod-c", env_type: "prod", variables: null }
+  ];
+  assert.deepEqual(H.variableOptions(clusters), [
+    {
+      name: "env",
+      values: [
+        { k8s_name: "beta-k", env_type: "test", value: "beta" },
+        { k8s_name: "prod-a", env_type: "prod", value: "" },
+        { k8s_name: "prod-b", env_type: "prod", value: "" },
+        { k8s_name: "prod-c", env_type: "prod", value: "" }
+      ]
+    },
+    {
+      name: "origins",
+      values: [
+        { k8s_name: "beta-k", env_type: "test", value: "https://t.example.com" },
+        { k8s_name: "prod-a", env_type: "prod", value: "https://www.example.com" },
+        { k8s_name: "prod-b", env_type: "prod", value: "" },
+        { k8s_name: "prod-c", env_type: "prod", value: "" }
+      ]
+    }
+  ]);
+  assert.deepEqual(H.variableOptions([]), []);
+  assert.deepEqual(H.variableOptions([{ k8s_name: "a", env_type: "test", variables: {} }]), []);
+});

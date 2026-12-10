@@ -9,7 +9,13 @@ import {
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
-import { ArrowLeft, Edit, Plus, Warning } from "@element-plus/icons-vue";
+import {
+  ArrowLeft,
+  Collection,
+  Edit,
+  Plus,
+  Warning
+} from "@element-plus/icons-vue";
 import { message } from "@/utils/message";
 import { useIstioPermission } from "./useIstioPermission";
 import {
@@ -39,7 +45,7 @@ import {
   scopeText,
   toYaml
 } from "./utils";
-import { describeHeaderOps, headerOpsBrief } from "./headerOps";
+import { describeHeaderOps, headerOpsBrief, varToken } from "./headerOps";
 
 defineOptions({ name: "Level1VirtualServiceDetail" });
 
@@ -64,6 +70,9 @@ const LiveDialog = defineAsyncComponent(
 );
 const RollbackDialog = defineAsyncComponent(
   () => import("./components/RollbackDialog.vue")
+);
+const VariablesDialog = defineAsyncComponent(
+  () => import("./components/VariablesDialog.vue")
 );
 
 const route = useRoute();
@@ -166,8 +175,16 @@ const opened = reactive({
   vs: false,
   hosts: false,
   compare: false,
-  apply: false
+  apply: false,
+  vars: false
 });
+
+/** 集群变量(本组共用):Header 修改的值里写 ${名称},各集群代入自己的值;规则弹框里也能打开 */
+const varsDialog = ref(false);
+function openVariables() {
+  opened.vars = true;
+  varsDialog.value = true;
+}
 
 // ---------------------------------------------------------------- 规则
 const routeDialog = ref({ visible: false, route: null as IstioRoute | null });
@@ -405,8 +422,19 @@ onMounted(load);
           <div class="card-head">
             <b>集群与 Hosts</b>
             <span class="sub"
-              >hosts 和规则里的域名各集群独立;规则其余部分、默认路由、gateways
+              >hosts、规则里的域名、集群变量的值各集群独立;规则其余部分、默认路由、gateways
               用组标准</span
+            >
+            <div class="spacer" />
+            <span v-if="vs.var_refs.length" class="sub"
+              >用到变量 {{ vs.var_refs.map(varToken).join("、") }}</span
+            >
+            <el-button
+              size="small"
+              :icon="Collection"
+              title="Header 修改的值里写 ${名称},下发到哪个集群就代入哪个集群的值;本组所有 VirtualService 共用"
+              @click="openVariables"
+              >集群变量</el-button
             >
           </div>
         </template>
@@ -773,6 +801,7 @@ onMounted(load);
         :vs-namespace="vs.namespace"
         :clusters="boundClusters"
         @saved="load"
+        @manage-vars="openVariables"
       />
       <VSDialog
         v-if="opened.vs"
@@ -833,6 +862,15 @@ onMounted(load);
         :items="applyState.items"
         :clusters="vs.clusters"
         @done="load"
+      />
+      <VariablesDialog
+        v-if="opened.vars"
+        v-model="varsDialog"
+        :group-id="vs.group_id"
+        :group-name="vs.group.name"
+        :editable="true"
+        :focus="vs.var_refs"
+        @saved="load"
       />
     </template>
   </div>

@@ -192,6 +192,52 @@ export function variableValueIssue(value: string): string {
   return headerValueIssue(value);
 }
 
+/** 引用变量的写法 ${名称} */
+export const varToken = (name: string) => "${" + name + "}";
+
+/** 「插入变量」菜单的一项:变量名和它在各集群的值(没设置的是空串) */
+export interface VariableOption<E extends string = string> {
+  name: string;
+  values: { k8s_name: string; env_type: E; value: string }[];
+}
+
+/** 各集群的变量 → 「插入变量」菜单:变量名按字母排序,每个变量列出每个集群的值 */
+export function variableOptions<E extends string>(
+  clusters: {
+    k8s_name: string;
+    env_type: E;
+    variables?: Record<string, string> | null;
+  }[]
+): VariableOption<E>[] {
+  const names = Array.from(
+    new Set(clusters.flatMap(c => Object.keys(c.variables ?? {})))
+  ).sort();
+  return names.map(name => ({
+    name,
+    values: clusters.map(c => ({
+      k8s_name: c.k8s_name,
+      env_type: c.env_type,
+      value: c.variables?.[name] ?? ""
+    }))
+  }));
+}
+
+/** 在光标处插入(有选中的文字就替换掉),返回新值和插入后的光标位置;位置不对时按末尾算 */
+export function insertText(
+  text: string,
+  start: number,
+  end: number,
+  insert: string
+): { value: string; caret: number } {
+  const valid = (n: number) => Number.isInteger(n) && n >= 0;
+  const from = valid(start) ? Math.min(start, text.length) : text.length;
+  const to = valid(end) ? Math.min(Math.max(end, from), text.length) : from;
+  return {
+    value: text.slice(0, from) + insert + text.slice(to),
+    caret: from + insert.length
+  };
+}
+
 /** 值里的换行(粘贴进来的)换成空格,去掉首尾空白:头的值不能换行 */
 export function normalizeHeaderValue(value: string) {
   return value.replace(/\s*[\r\n]+\s*/g, " ").trim();

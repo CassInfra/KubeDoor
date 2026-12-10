@@ -264,6 +264,8 @@ export interface VSDetail extends VSFields {
   /** 在本组的范围判断:被忽略时不显示在列表里,也不能下发 */
   scope: VSScopeResult;
   conflicts: VSConflict[];
+  /** 组标准的 Header 修改里用到的集群变量 */
+  var_refs: string[];
   /** 所属组的组级修改权限 */
   can_manage?: boolean;
 }
@@ -519,6 +521,23 @@ export const updateIstioGroup = (id: number, data: GroupPayload) =>
 
 export const deleteIstioGroup = (id: number) =>
   http.request<Done>("delete", "/api/istio/groups", { params: { id } });
+
+/** 集群变量(能看到的集群)和各变量被哪些 VirtualService 引用 */
+export interface IstioVariables {
+  clusters: Pick<
+    IstioGroupCluster,
+    "k8s_name" | "env_type" | "remark" | "variables"
+  >[];
+  /** 变量名 → 引用它的 VirtualService(命名空间/名称) */
+  usage: Record<string, string[]>;
+  /** 组级修改权限:能不能改变量 */
+  can_manage: boolean;
+}
+
+export const getIstioVariables = (groupId: number) =>
+  http.request<Result<IstioVariables>>("get", "/api/istio/groups/variables", {
+    params: { group_id: groupId }
+  });
 
 /** 保存集群变量:{集群: {名称: 值}},给出的集群整体替换,值为空的算没设置 */
 export const saveIstioVariables = (

@@ -77,7 +77,7 @@ export const STATUS_META: Record<
   novars: {
     label: "缺少变量",
     type: "danger",
-    desc: "Header 修改的值里用了该集群还没设置的变量(${名称}):在列表页「集群变量」里补上后才能下发"
+    desc: "Header 修改的值里用了该集群还没设置的变量(${名称}):在 VirtualService 详情页的「集群变量」里补上后才能下发"
   },
   unknown: {
     label: "未采集",
