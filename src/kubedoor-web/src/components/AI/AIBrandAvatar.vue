@@ -4,7 +4,7 @@ import { computed } from "vue";
 import { IconifyIconOffline } from "@/components/ReIcon";
 
 /**
- * 花折 AI 的头像：和顶栏「AI 助手」按钮同一套渐变、机器人图标和光泽，带轻微动效
+ * 花折 AI 的头像：蓝紫渐变底、机器人图标和光泽，带轻微动效
  * （渐变流动、光泽扫过、机器人轻微浮动、角上的星光闪烁；系统设置减少动态效果时都关掉）。
  */
 const props = withDefaults(defineProps<{ size?: number }>(), { size: 32 });

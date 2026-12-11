@@ -328,7 +328,7 @@ onBeforeUnmount(() => {
   }
 }
 
-// 「访问 花折 AI」：和顶栏「AI 助手」按钮同一套渐变，颜色流动、光泽扫过、外圈光晕呼吸，悬停时上浮、箭头前移
+// 「访问 花折 AI」：蓝紫渐变，颜色流动、光泽扫过、外圈光晕呼吸，悬停时上浮、箭头前移
 .visit-ai {
   position: relative;
   display: inline-flex;

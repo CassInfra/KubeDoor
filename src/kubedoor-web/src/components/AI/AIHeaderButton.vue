@@ -1,7 +1,19 @@
-<script setup lang="ts">
-import RobotIcon from "@iconify-icons/ri/robot-2-line";
-import { IconifyIconOffline } from "@/components/ReIcon";
+<script lang="ts">
+/**
+ * 顶栏「花折 AI」按钮：assets/ai-header-button 里的每张图是一种外观（212×68 的 2 倍图，显示成 106×34，
+ * 高度和原来的渐变按钮一样）。在模块里只选一次：刷新页面随机换一张，切换路由、顶栏重新渲染都不变
+ */
+const skins = Object.values(
+  import.meta.glob<string>("@/assets/ai-header-button/*.webp", {
+    eager: true,
+    import: "default"
+  })
+);
+const skin = skins[Math.floor(Math.random() * skins.length)];
+const skinMask = `url("${skin}")`;
+</script>
 
+<script setup lang="ts">
 defineProps<{ expanded: boolean }>();
 const emit = defineEmits<{ open: [] }>();
 </script>
@@ -14,18 +26,13 @@ const emit = defineEmits<{ open: [] }>();
     aria-label="打开 AI 助手"
     aria-haspopup="dialog"
     :aria-expanded="expanded"
+    :style="{ '--ai-skin': skinMask }"
     @click="emit('open')"
   >
-    <span class="ai-header-effects" aria-hidden="true">
-      <span class="ai-header-flow" />
-      <span class="ai-header-tint" />
+    <img class="ai-header-image" :src="skin" alt="" draggable="false" />
+    <span class="ai-header-gloss" aria-hidden="true">
       <span class="ai-header-sheen" />
-      <span class="ai-header-spark">✦</span>
     </span>
-    <span class="ai-header-robot" aria-hidden="true">
-      <IconifyIconOffline :icon="RobotIcon" width="22" height="22" />
-    </span>
-    <span class="ai-header-label">AI 助手</span>
   </button>
 </template>
 
@@ -35,58 +42,22 @@ const emit = defineEmits<{ open: [] }>();
   top: 7px;
   left: 50%;
   z-index: 1;
-  display: inline-flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
+  display: block;
+  width: 106px;
   height: 34px;
-  padding: 0 16px 0 10px;
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-  white-space: nowrap;
+  padding: 0;
   cursor: pointer;
-  isolation: isolate;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  box-shadow: 0 4px 12px rgb(92 61 201 / 25%);
-  transition:
-    transform 200ms ease,
-    box-shadow 200ms ease;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  transition: transform 200ms ease;
   transform: translateX(-50%);
 
-  &::before {
-    position: absolute;
-    inset: -3px;
-    z-index: -1;
-    pointer-events: none;
-    content: "";
-    background: linear-gradient(110deg, #22b9e8, #8b5cf6 50%, #ed5cba);
-    filter: blur(7px);
-    border-radius: inherit;
-    opacity: 0.3;
-    animation: ai-halo-pulse 4.5s ease-in-out infinite;
-  }
-
-  /* 白色描边和顶部内高光画在渐变层上面(渐变层是子元素,会盖住按钮自身的边框和内阴影) */
-  &::after {
-    position: absolute;
-    inset: -1px;
-    z-index: 1;
-    pointer-events: none;
-    content: "";
-    border: 1px solid rgb(255 255 255 / 35%);
-    border-radius: inherit;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 20%);
-    transition: box-shadow 200ms ease;
-  }
-
   &:hover {
-    box-shadow: 0 6px 18px rgb(92 61 201 / 38%);
     transform: translate(-50%, -1px) scale(1.03);
 
-    &::after {
-      box-shadow: inset 0 1px 0 rgb(255 255 255 / 30%);
+    .ai-header-image {
+      filter: drop-shadow(0 5px 9px rgb(0 0 0 / 30%)) brightness(1.06);
     }
   }
 
@@ -96,49 +67,27 @@ const emit = defineEmits<{ open: [] }>();
 
   &:focus-visible {
     outline: 2px solid var(--el-color-primary);
-    outline-offset: 4px;
+    outline-offset: 3px;
   }
 }
 
-.ai-header-effects {
-  /* inset -1px:盖到 1px 边框底下(渐变底色原来是按钮自身背景,默认铺满含边框的区域) */
+.ai-header-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+  filter: drop-shadow(0 3px 5px rgb(0 0 0 / 22%));
+  transition: filter 200ms ease;
+}
+
+.ai-header-gloss {
+  /* 光泽每 6 秒扫过一次。用按钮图本身做遮罩：只落在按钮上，不会出现在切角外的透明处 */
   position: absolute;
-  inset: -1px;
+  inset: 0;
   overflow: hidden;
   pointer-events: none;
-  border-radius: inherit;
-}
-
-.ai-header-flow {
-  /*
-   * 流动的渐变底色。以前是按钮自身 background-position 动画,浏览器没法交给合成线程,
-   * 空闲时主线程也每秒重绘约 60 次;现在放到一个 240% 大小的层上用 transform 平移,
-   * 位置和节奏与原来的 background-position 0% → 100% 一致(平移 140% / 240%)
-   */
-  position: absolute;
-  top: -70%;
-  left: 0;
-  width: 240%;
-  height: 240%;
-  background: linear-gradient(
-    115deg,
-    #075bc6,
-    #6341ce 42%,
-    #b92789 76%,
-    #ba315f
-  );
-  animation: ai-color-flow 9s ease-in-out infinite;
-}
-
-.ai-header-tint {
-  /* 原来叠在底色上的光晕色调:光晕 ::before 在底色层下面,按钮内部这部分在这里补上 */
-  position: absolute;
-  inset: -3px;
-  background: linear-gradient(110deg, #22b9e8, #8b5cf6 50%, #ed5cba);
-  filter: blur(7px);
-  border-radius: 999px;
-  opacity: 0.3;
-  animation: ai-halo-pulse 4.5s ease-in-out infinite;
+  mask: var(--ai-skin) center / 100% 100% no-repeat;
 }
 
 .ai-header-sheen {
@@ -157,60 +106,6 @@ const emit = defineEmits<{ open: [] }>();
   animation: ai-sheen-sweep 6s ease-in-out infinite;
 }
 
-.ai-header-spark {
-  position: absolute;
-  top: 4px;
-  right: 8px;
-  font-size: 8px;
-  color: #e1faff;
-  opacity: 0.75;
-  animation: ai-spark-twinkle 3.2s ease-in-out infinite;
-}
-
-.ai-header-robot {
-  position: relative;
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  color: #fff;
-  background: rgb(255 255 255 / 14%);
-  border: 1px solid rgb(255 255 255 / 24%);
-  border-radius: 9px;
-  box-shadow: 0 3px 6px rgb(28 27 91 / 22%);
-  animation: ai-robot-float 3.6s ease-in-out infinite;
-}
-
-.ai-header-label {
-  position: relative;
-  text-shadow: 0 1px 2px rgb(24 18 68 / 20%);
-  letter-spacing: 0.5px;
-}
-
-@keyframes ai-color-flow {
-  0%,
-  100% {
-    transform: translateX(0);
-  }
-
-  50% {
-    transform: translateX(-58.3333%);
-  }
-}
-
-@keyframes ai-halo-pulse {
-  0%,
-  100% {
-    opacity: 0.25;
-  }
-
-  50% {
-    opacity: 0.5;
-  }
-}
-
 @keyframes ai-sheen-sweep {
   0%,
   65% {
@@ -222,38 +117,10 @@ const emit = defineEmits<{ open: [] }>();
   }
 }
 
-@keyframes ai-spark-twinkle {
-  0%,
-  100% {
-    opacity: 0.4;
-    transform: scale(0.8);
-  }
-
-  50% {
-    opacity: 1;
-    transform: scale(1.15);
-  }
-}
-
-@keyframes ai-robot-float {
-  0%,
-  100% {
-    transform: translateY(1px) rotate(-3deg);
-  }
-
-  50% {
-    transform: translateY(-2px) rotate(3deg);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ai-header-button,
-  .ai-header-button::before,
-  .ai-header-flow,
-  .ai-header-tint,
-  .ai-header-sheen,
-  .ai-header-spark,
-  .ai-header-robot {
+  .ai-header-image,
+  .ai-header-sheen {
     transition: none;
     animation: none;
   }
