@@ -33,12 +33,13 @@ ACTION = {
 class QueryPool:
     """Use the real Store's SQL and authorization, with controllable local I/O."""
 
-    def __init__(self, active=ACTIVE, owner="owner", usage=None, queued=None, resume_seq=0):
+    def __init__(self, active=ACTIVE, owner="owner", usage=None, queued=None, resume_seq=0, messages=None):
         self.active = copy.deepcopy(active)
         self.owner = owner
         self.usage = usage
         self.queued = queued or []
         self.resume_seq = resume_seq
+        self.messages = copy.deepcopy(messages or MESSAGES)
         self.calls = []
         self.started = {name: asyncio.Event() for name in ("owner", "history", "active", "usage", "pending", "create", "patch", "delete", "queued", "resume")}
         self.gates = {}
@@ -86,7 +87,7 @@ class QueryPool:
             return copy.deepcopy(self.queued)
         if "FROM kubedoor_ai_messages" in sql:
             await self.wait_query("history", sql, args)
-            return copy.deepcopy(MESSAGES)
+            return copy.deepcopy(self.messages)
         if "FROM kubedoor_ai_actions" in sql:
             await self.wait_query("pending", sql, args)
             return [copy.deepcopy(ACTION)]
@@ -209,6 +210,29 @@ async def test_session_without_active_run_does_not_fetch_pending_actions():
     assert result["active_run"] is None
     assert len(result["messages"]) == 2
     assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage"}
+
+
+@pytest.mark.asyncio
+async def test_reply_elapsed_is_kept_only_on_the_last_assistant_message_of_a_run():
+    messages = [
+        {**MESSAGES[0], "run_id": "run-1"},
+        # 同一轮被补充切成两段：两段共用 run-1，耗时只应该显示在最后一段
+        {**MESSAGES[1], "run_id": "run-1", "elapsed_ms": 4200},
+        {"id": "message-3", "role": "user", "content": "只看 demo", "kind": "steer",
+         "steer_state": "delivered", "created_at": NOW},
+        {"id": "message-4", "role": "assistant", "content": "回答补充", "created_at": NOW,
+         "run_id": "run-1", "elapsed_ms": 4200},
+        {"id": "message-5", "role": "user", "content": "第二个问题", "created_at": NOW},
+        {"id": "message-6", "role": "assistant", "content": "第二个回答", "created_at": NOW,
+         "run_id": "run-2", "elapsed_ms": 900},
+    ]
+    result = await service_for(QueryPool(messages=messages)).session_detail(
+        Identity("owner", "read"), "session-1")
+    assert "elapsed_ms" not in result["messages"][1]
+    assert result["messages"][3]["elapsed_ms"] == 4200
+    assert result["messages"][5]["elapsed_ms"] == 900
+    # 用户消息不带耗时
+    assert all("elapsed_ms" not in message for message in result["messages"] if message["role"] == "user")
 
 
 @pytest.mark.asyncio

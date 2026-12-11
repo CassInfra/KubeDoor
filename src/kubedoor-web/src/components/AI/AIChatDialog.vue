@@ -19,6 +19,7 @@ import {
   canReplaceLastTurn,
   composerKey,
   contextShare,
+  formatAIElapsed,
   formatAIStatus,
   formatJsonContent,
   isSteerMessage,
@@ -1795,15 +1796,27 @@ watch(
                   {{ redact(block.text) }}
                 </p>
               </details>
-              <AIMessageFeedback
+              <div
                 v-if="message.role === 'assistant' && message.content"
-                :message-id="message.id"
-                :feedback="message.feedback ?? null"
-                :disabled="
-                  readOnlyActive || (ai.busy && message === viewMessages.at(-1))
-                "
-                @update="value => (message.feedback = value)"
-              />
+                class="message-footer"
+              >
+                <span
+                  v-if="message.elapsed_ms != null"
+                  class="message-duration"
+                >
+                  回复耗时 {{ formatAIElapsed(message.elapsed_ms) }}
+                </span>
+                <AIMessageFeedback
+                  class="message-feedback"
+                  :message-id="message.id"
+                  :feedback="message.feedback ?? null"
+                  :disabled="
+                    readOnlyActive ||
+                    (ai.busy && message === viewMessages.at(-1))
+                  "
+                  @update="value => (message.feedback = value)"
+                />
+              </div>
               <div v-else-if="mcpRequests.get(message.id)" class="mcp-request">
                 <div class="mcp-request-head">
                   <span class="mcp-request-title"
@@ -2722,6 +2735,31 @@ watch(
 .thinking {
   font-size: 13px;
   color: var(--el-text-color-secondary);
+}
+
+.message-footer {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin-top: 8px;
+}
+
+.message-footer :deep(.ai-feedback) {
+  margin-top: 0;
+}
+
+.message-feedback {
+  margin-left: auto;
+}
+
+.message-duration {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 // 任务结束时还没交给 AI 的补充：弱化显示

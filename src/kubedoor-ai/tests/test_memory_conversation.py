@@ -144,7 +144,8 @@ class ConversationStore(FakeStore):
             return [projected(sql, row) for row in rows]
         if "FROM kubedoor_ai_messages" in sql:
             rows = [row for row in self.messages if row["session_id"] == args[0]]
-            if "JOIN kubedoor_ai_runs" in sql:
+            # 总结记忆用的历史查询（会话详情里的 LEFT JOIN 不带 r.status 过滤，不走这里）
+            if "JOIN kubedoor_ai_runs" in sql and "r.status='completed'" in sql:
                 rows = [row for row in rows if self.runs[row["run_id"]]["status"] == "completed"]
                 rows = list(reversed(rows))[:args[1]]
             return copy.deepcopy(rows)

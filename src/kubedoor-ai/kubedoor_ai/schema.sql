@@ -50,6 +50,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS kubedoor_ai_one_active_run ON kubedoor_ai_runs
     WHERE status IN ('running', 'waiting_approval');
 -- 本轮模型用量（runtime.UsageMiddleware）：调用次数、输入/输出/缓存命中/推理 token、最近一次输入和模型窗口
 ALTER TABLE kubedoor_ai_runs ADD COLUMN IF NOT EXISTS usage jsonb;
+-- 本轮从发送（任务创建）到结束的耗时（毫秒）：只有已结束的任务有值，前端在回答下方显示「回复耗时」
+ALTER TABLE kubedoor_ai_runs ADD COLUMN IF NOT EXISTS elapsed_ms integer;
 -- 这一轮的用户消息在检查点里的 id 是 user-<run id>，重新生成 / 编辑后重发靠它找到要删掉的那一轮；之前的旧 run 没有
 ALTER TABLE kubedoor_ai_runs ADD COLUMN IF NOT EXISTS rewindable boolean NOT NULL DEFAULT false;
 -- 企微提问里 AI 判断用户问的是另一个集群：这一轮结束时记下目标，wecom.py 在那个集群上重新处理这个问题

@@ -44,6 +44,11 @@ def pg_dsn() -> str:
 # 运行中补充：每个任务最多排队这么多条还没交给 AI 的
 STEER_QUEUE_LIMIT = 10
 STEER_ACTIVE = ("running", "waiting_approval")
+# 任务终态：到这里就不再执行，写入本轮耗时（回复耗时 = 任务创建到结束的墙钟时间）
+RUN_FINISHED = ("completed", "failed", "cancelled")
+RUN_ELAPSED_SQL = (
+    "GREATEST(1,floor(EXTRACT(epoch FROM (clock_timestamp()-created_at))*1000))::integer"
+)
 # 本任务还没落进任何一条消息 tools 里的动作：补充把一轮切成几段后，每段只带自己那段的工具卡片。
 # 消息表没有 run_id 索引，先按任务所在的会话缩小范围（走 kubedoor_ai_messages_session），否则每次都全表扫描
 UNASSIGNED_ACTIONS = (
@@ -125,7 +130,11 @@ class Store:
             return {"seq": seq, "type": kind, "data": clean}
 
     async def status(self, rid: str, status: str, error: str | None = None):
-        await self.execute("UPDATE kubedoor_ai_runs SET status=$2,error=$3,updated_at=now() WHERE id=$1::uuid", rid, status, error)
+        if status in RUN_FINISHED:
+            await self.execute("UPDATE kubedoor_ai_runs SET status=$2,error=$3,updated_at=now(),"
+                               f"elapsed_ms=COALESCE(elapsed_ms,{RUN_ELAPSED_SQL}) WHERE id=$1::uuid", rid, status, error)
+        else:
+            await self.execute("UPDATE kubedoor_ai_runs SET status=$2,error=$3,updated_at=now() WHERE id=$1::uuid", rid, status, error)
         await self.event(rid, "status", {"status": status, "error": error})
 
     async def message(self, run: dict, role: str, content: str, tools=None, memories=None, reasoning=None):
@@ -234,7 +243,7 @@ class Store:
             if row is None or row["cancel_requested"]:
                 return None
             await conn.execute("UPDATE kubedoor_ai_runs SET status='completed',error=NULL,switch_env=COALESCE($2,switch_env),"
-                               "updated_at=now() WHERE id=$1::uuid", run["id"], switch_env)
+                               f"updated_at=now(),elapsed_ms=COALESCE(elapsed_ms,{RUN_ELAPSED_SQL}) WHERE id=$1::uuid", run["id"], switch_env)
             if not promote:
                 rows = await conn.fetch("UPDATE kubedoor_ai_messages SET steer_state='dropped' WHERE session_id=$1::uuid "
                                         "AND run_id=$2::uuid AND steer_state='queued' RETURNING id", run["session_id"], run["id"])

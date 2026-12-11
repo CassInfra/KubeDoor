@@ -223,6 +223,11 @@ SESSION_LIST_COLUMNS = ("s.id,s.title,s.created_at,s.updated_at,s.share_code IS 
                         "a.status AS active_status,a.id AS active_run_id")
 # 会话详情、导出里的消息：排队中的补充不在对话流里（会话详情放在 active_run.queued）
 MESSAGE_FIELDS = "id,role,content,scope,tools,memories,reasoning,created_at,run_id,kind,steer_state,queued_at"
+# 会话详情多带任务的耗时；其它导出 / 校验用的查询不带
+MESSAGE_FIELDS_WITH_ELAPSED = (
+    "m.id,m.role,m.content,m.scope,m.tools,m.memories,m.reasoning,m.created_at,"
+    "m.run_id,m.kind,m.steer_state,m.queued_at,r.elapsed_ms"
+)
 NOT_QUEUED = "steer_state IS DISTINCT FROM 'queued'"
 
 
@@ -813,7 +818,11 @@ class Service:
 
         # Ownership must be established before starting either data query.
         # History can load while the independent active-run/approval chain runs.
-        messages_task = asyncio.create_task(self.store.fetch(f"SELECT {MESSAGE_FIELDS} FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL AND {NOT_QUEUED} ORDER BY created_at,id", sid))
+        messages_task = asyncio.create_task(self.store.fetch(
+            f"SELECT {MESSAGE_FIELDS_WITH_ELAPSED} FROM kubedoor_ai_messages m "
+            f"LEFT JOIN kubedoor_ai_runs r ON r.id=m.run_id "
+            f"WHERE m.session_id=$1::uuid AND m.replaced_at IS NULL AND m.{NOT_QUEUED} "
+            f"ORDER BY m.created_at,m.id", sid))
         active_task = asyncio.create_task(active_run())
         # 最近一轮的用量、提示词版本和启用的 Skills；状态和错误给 MCP 请求记录显示「为什么没有返回」
         latest_task = asyncio.create_task(self.store.one("SELECT usage,prompt_hash,skill_ids,id,status,error,origin FROM kubedoor_ai_runs WHERE session_id=$1::uuid ORDER BY created_at DESC LIMIT 1", sid))
@@ -824,6 +833,15 @@ class Service:
                 task.cancel()
             await asyncio.gather(messages_task, active_task, latest_task, return_exceptions=True)
             raise
+        # 回复耗时只挂在每轮最后一段回答上：执行中补充会把一轮切成几段，它们共用同一个 run
+        last_reply = {}
+        for message in messages:
+            if message["role"] == "assistant" and message.get("run_id"):
+                last_reply[message["run_id"]] = message["id"]
+        for message in messages:
+            if (message.get("elapsed_ms") is not None
+                    and last_reply.get(message.get("run_id")) != message["id"]):
+                message.pop("elapsed_ms", None)
         session["messages"] = messages
         session["active_run"] = active
         session["usage"] = (latest or {}).get("usage")

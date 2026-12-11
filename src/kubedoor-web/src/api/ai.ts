@@ -303,6 +303,8 @@ export interface AIMessage {
   steer_state?: AISteerState | null;
   /** 补充的发送时间；送达后 created_at 是送达时间（AI 在这个位置看到它） */
   queued_at?: string | null;
+  /** 本轮回复耗时（毫秒）：服务端在任务结束时记录，只带在该轮最后一段回答上 */
+  elapsed_ms?: number;
 }
 
 /** 会话来源：chat 网页对话（含批量执行的独立会话），mcp 外部 MCP 客户端调用（每次调用一个会话） */

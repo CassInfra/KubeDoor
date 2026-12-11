@@ -423,6 +423,23 @@ export function formatAIStatus(status: string) {
   return labels[status] || status;
 }
 
+/** 回复耗时：一分钟内保留一位小数，更长时显示分秒，避免日志里出现很长的秒数 */
+export function formatAIElapsed(value: number) {
+  if (!Number.isFinite(value) || value < 0) return "";
+  const roundedSeconds = Math.round(value / 100) / 10;
+  if (roundedSeconds < 60) {
+    return roundedSeconds < 0.1
+      ? "< 0.1 秒"
+      : `${roundedSeconds.toFixed(1)} 秒`;
+  }
+  const totalSeconds = Math.max(1, Math.round(value / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours) return `${hours} 小时 ${String(minutes).padStart(2, "0")} 分`;
+  return `${minutes} 分 ${String(seconds).padStart(2, "0")} 秒`;
+}
+
 const isRecord = (value: unknown): value is Record<string, any> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const textList = (value: unknown) =>

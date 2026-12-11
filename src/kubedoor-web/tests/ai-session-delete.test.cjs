@@ -125,6 +125,7 @@ function mount(t, { admin = false } = {}) {
       CONTEXT_HINT_RATIO: 0.6,
       aiRoleLabel: () => "",
       contextShare: () => 0,
+      formatAIElapsed: () => "",
       formatAIStatus: () => "",
       normalizeAIMessages: value => value || [],
       shareLink: () => ""

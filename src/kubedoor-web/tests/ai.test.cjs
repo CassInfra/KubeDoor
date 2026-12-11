@@ -98,6 +98,15 @@ test("persisted uncertain actions retain source/freshness and display their real
   );
 });
 
+test("reply elapsed times have a compact, readable format", () => {
+  assert.equal(utils.formatAIElapsed(0), "< 0.1 秒");
+  assert.equal(utils.formatAIElapsed(850), "0.9 秒");
+  assert.equal(utils.formatAIElapsed(12340), "12.3 秒");
+  assert.equal(utils.formatAIElapsed(65000), "1 分 05 秒");
+  assert.equal(utils.formatAIElapsed(3660000), "1 小时 01 分");
+  assert.equal(utils.formatAIElapsed(-1), "");
+});
+
 test("credential field rendering is redacted and browser profiles are username-specific", () => {
   const text = utils.safeAIText({
     api_key: "secret-key",

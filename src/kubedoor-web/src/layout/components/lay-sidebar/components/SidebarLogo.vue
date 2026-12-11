@@ -62,7 +62,7 @@ const { title, getLogo } = useNav();
 
     img {
       display: inline-block;
-      height: 32px;
+      height: 40px;
     }
 
     .sidebar-title {
