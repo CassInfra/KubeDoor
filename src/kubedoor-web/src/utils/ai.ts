@@ -1,8 +1,10 @@
 import type {
+  AIActiveRun,
   AIMessage,
   AIProviderMode,
   AIScope,
   AISharedModel,
+  AISteerItem,
   AITool
 } from "@/api/ai";
 
@@ -645,4 +647,196 @@ export function deploymentQuestion(
     scope: { env, namespace, deployment: resource(namespace, deployment) },
     prompt: `检查 Deployment ${namespace}/${deployment}：副本是否都正常、资源使用和最近的事件有没有异常，有问题给出处理建议。`
   };
+}
+
+// —— 多会话并行、执行中补充、MCP 调用记录 ——
+
+/** 会话列表徽标：进行中的任务只分执行中和待批准，结束的返回 null */
+export type AIActivity = "running" | "waiting_approval";
+
+export function aiActivity(status?: string | null): AIActivity | null {
+  if (!status || isTerminalRun(status)) return null;
+  return ["waiting_approval", "awaiting_approval", "interrupted"].includes(
+    status
+  )
+    ? "waiting_approval"
+    : "running";
+}
+
+export const aiActivityLabel = (activity: AIActivity) =>
+  activity === "waiting_approval" ? "待批准" : "执行中";
+
+/** 执行中补充的消息（role=user、kind=steer） */
+export const isSteerMessage = (message: Pick<AIMessage, "role" | "kind">) =>
+  message.role === "user" && message.kind === "steer";
+
+/** 最后一条提问（不算执行中补充）的位置，没有时 -1 */
+export function lastQuestionIndex(messages: AIMessage[]) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role === "user" && !isSteerMessage(message)) return index;
+  }
+  return -1;
+}
+
+/** 最后一轮里有已经交给 AI 的补充：重新生成 / 编辑会把它们丢掉 */
+export function turnHasFollowups(messages: AIMessage[]) {
+  const start = lastQuestionIndex(messages);
+  return (
+    start >= 0 &&
+    messages
+      .slice(start + 1)
+      .some(
+        message =>
+          isSteerMessage(message) && message.steer_state === "delivered"
+      )
+  );
+}
+
+/** 最后一轮能不能重新生成 / 编辑：最后一条是助手回答，这一轮没有已送达的补充（服务端还会再检查） */
+export function canReplaceLastTurn(messages: AIMessage[]) {
+  return (
+    lastQuestionIndex(messages) >= 0 &&
+    messages[messages.length - 1]?.role === "assistant" &&
+    !turnHasFollowups(messages)
+  );
+}
+
+/** 排队区里一条补充的状态说明；runStatus 是当前任务的状态 */
+export function steerStatusText(
+  state: AISteerItem["state"],
+  runStatus?: string | null
+) {
+  if (state === "sending") return "发送中…";
+  if (state === "dropped") return "未送达";
+  return aiActivity(runStatus) === "waiting_approval"
+    ? "批准或拒绝后交给 AI"
+    : "等待 AI 读取";
+}
+
+/** 撤回、未送达的补充放回输入框：放在已经输入的内容前面，空行分隔 */
+export function prependInput(current: string, text: string) {
+  const head = text.trim();
+  if (!head) return current;
+  return current.trim() ? `${head}\n\n${current}` : head;
+}
+
+/**
+ * 输入框按下回车做什么：Enter 发送（任务进行中是补充），Shift + Enter 换行，输入法组字时不处理；
+ * Ctrl + Enter（Mac 上 Cmd + Enter）在当前任务可补充时是「立即发送」，其它时候和 Enter 一样
+ */
+export function composerKey(
+  event: Pick<
+    KeyboardEvent,
+    "key" | "shiftKey" | "ctrlKey" | "metaKey" | "isComposing"
+  >,
+  steering: boolean
+): "send" | "steer-now" | null {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return null;
+  return steering && (event.ctrlKey || event.metaKey) ? "steer-now" : "send";
+}
+
+/**
+ * 立即发送（Ctrl + Enter）先做什么：输入框有草稿时先把它作为补充入队（同 Enter），服务端收下后再立即发送；
+ * 没有草稿、排队区有等 AI 读取的补充时直接立即发送；都没有时不做
+ */
+export function steerNowStep(
+  draft: string,
+  queued: Pick<AISteerItem, "state">[]
+): "enqueue" | "send" | null {
+  if (draft.trim()) return "enqueue";
+  return queued.some(item => item.state === "queued") ? "send" : null;
+}
+
+/** 外部 MCP 调用记录里的请求消息：{"operation","source","arguments"} */
+export interface AIMcpRequest {
+  operation: string;
+  source: string;
+  arguments: unknown;
+}
+
+export function parseMcpRequest(content: string): AIMcpRequest | null {
+  const text = (content || "").trim();
+  if (!text.startsWith("{")) return null;
+  try {
+    const value = JSON.parse(text);
+    if (
+      !isRecord(value) ||
+      typeof value.operation !== "string" ||
+      !value.operation
+    )
+      return null;
+    return {
+      operation: value.operation,
+      source: typeof value.source === "string" ? value.source : "",
+      arguments: value.arguments ?? {}
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 旧版 MCP 调用记录把整段返回 JSON 放在正文：能解析成对象或数组时返回缩进后的文本，否则 null */
+export function formatJsonContent(content: string): string | null {
+  const text = (content || "").trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object"
+      ? JSON.stringify(value, null, 2)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 两次轮询进行中任务的对比。上次有、这次没有的任务：同一会话这次有别的任务时，是服务端在轮末用剩下的补充
+ * 开了新的一轮（不算结束，接着跟踪新任务），否则是已结束。这次待批准、上次不是待批准的是新进入待批准
+ */
+export function diffActiveRuns(previous: AIActiveRun[], next: AIActiveRun[]) {
+  const current = new Set(next.map(run => run.run_id));
+  const sessions = new Set(next.map(run => run.session_id));
+  const before = new Map(previous.map(run => [run.run_id, run.status]));
+  return {
+    finished: previous.filter(
+      run => !current.has(run.run_id) && !sessions.has(run.session_id)
+    ),
+    waiting: next.filter(
+      run =>
+        aiActivity(run.status) === "waiting_approval" &&
+        aiActivity(before.get(run.run_id)) !== "waiting_approval"
+    )
+  };
+}
+
+const sessionName = (title?: string) => `会话『${title || "新会话"}』`;
+
+/** 后台会话结束的提醒；status 取不到时说「已结束」 */
+export function finishedNoticeText(title?: string, status?: string | null) {
+  const name = sessionName(title);
+  if (status === "completed" || status === "complete" || status === "done")
+    return `${name}已完成`;
+  if (status === "failed" || status === "error") return `${name}执行失败`;
+  if (status === "cancelled" || status === "canceled") return `${name}已停止`;
+  return `${name}已结束`;
+}
+
+/** 后台会话进入待批准的提醒 */
+export const waitingNoticeText = (title?: string) =>
+  `${sessionName(title)}有操作等待批准`;
+
+/** 后台会话的操作被自动批准的提醒 */
+export const autoApprovedNoticeText = (title?: string, operation?: string) =>
+  `${sessionName(title)}已自动批准：${operation || "待批准的操作"}`;
+
+/** MCP 调用记录没有返回时的说明：升级前的版本出错、被停止时不写结果 */
+export function mcpMissingReplyText(
+  lastRun?: { status?: string | null; error?: string | null } | null
+) {
+  const status = lastRun?.status
+    ? formatAIStatus(lastRun.status)
+    : "没有执行记录";
+  const reason = lastRun?.error ? `，原因：${lastRun.error}` : "";
+  return `没有返回记录：${status}${reason}（升级前的版本出错时不保存结果）`;
 }

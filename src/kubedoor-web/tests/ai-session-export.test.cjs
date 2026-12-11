@@ -139,6 +139,7 @@ test("sessions / session 带 all=1 查所有用户（含已删除），不带 al
     { body: JSON.stringify({ sessions: [] }) },
     { body: JSON.stringify({ sessions: [] }) },
     { body: JSON.stringify({ sessions: [] }) },
+    { body: JSON.stringify({ sessions: [] }) },
     { body: JSON.stringify({ id: "s-1", title: "t" }) },
     { body: JSON.stringify({ id: "s-1", title: "t" }) }
   ]);
@@ -147,14 +148,17 @@ test("sessions / session 带 all=1 查所有用户（含已删除），不带 al
   await api.aiApi.sessions();
   await api.aiApi.sessions("wms", true);
   await api.aiApi.sessions("wms");
+  await api.aiApi.sessions("", true, "mcp");
   await api.aiApi.session("s-1", undefined, true);
   await api.aiApi.session("s-1");
+  // 会话来源由服务端过滤：默认只要对话，勾了「查看 MCP 请求」只要 MCP 调用记录
   assert.deepEqual(
     http.calls.map(call => call.url),
     [
-      "/api/ai/sessions",
-      "/api/ai/sessions?q=wms&all=1",
-      "/api/ai/sessions?q=wms",
+      "/api/ai/sessions?origin=chat",
+      "/api/ai/sessions?q=wms&all=1&origin=chat",
+      "/api/ai/sessions?q=wms&origin=chat",
+      "/api/ai/sessions?all=1&origin=mcp",
       "/api/ai/sessions/s-1?all=1",
       "/api/ai/sessions/s-1"
     ]

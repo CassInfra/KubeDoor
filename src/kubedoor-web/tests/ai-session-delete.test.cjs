@@ -66,6 +66,16 @@ function mount(t, { admin = false } = {}) {
     globalWritable: true,
     clusterPermission: () => true,
     autoApprove: false,
+    // 多会话并行 / 执行中补充 / MCP 视图
+    listOrigin: "chat",
+    currentIsMcp: false,
+    canSteer: false,
+    queuedSteers: [],
+    restoredInput: "",
+    notices: [],
+    takeNotices: () => [],
+    activityOf: () => null,
+    setListOrigin: async () => {},
     deleteSession: async id => {
       deleted.push(id);
     },

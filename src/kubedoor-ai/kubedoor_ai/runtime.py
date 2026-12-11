@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Provider keys stay in the ephemeral model object, outside graph state and any
@@ -22,12 +23,14 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, Remove
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, Overwrite
 
-from .domain import AIError, Identity, Provider, beijing_now, redact, redact_values, redact_tool_rows
+from .domain import BEIJING_TZ, AIError, Identity, Provider, beijing_now, redact, redact_values, redact_tool_rows
 from .gateway import IM_ORIGINS, RunContext, tool_catalog
 from .models import apply_model_limits, make_model, without_thinking
+from .storage import UNASSIGNED_ACTIONS
 from .user_mcp import turn_catalogue
 
 
+LOGGER = logging.getLogger(__name__)
 SKILLS_ROOT = Path(__file__).resolve().parent.parent / "skills"
 SKILLS = [{"id": "kubedoor-k8s", "name": "KubeDoor K8S 运维", "description": "优先使用 KubeDoor 已有查询、资源管控与立即/定时/周期运维接口；补充 K8S API、kubectl、istioctl 与 Pod exec 排障，含 Ingress / Istio 入口路由排查。"},
           {"id": "kubedoor-code", "name": "服务源码分析", "description": "查服务当前镜像和代码链接；排障时下载源码，按异常堆栈和报错搜索、阅读代码定位原因（下载源码要管理员允许）。"},
@@ -235,10 +238,43 @@ def escape_turn_context(text: str) -> str:
     return FORGED_TURN_CONTEXT.sub("＜", text)
 
 
+# 运行中补充（网页 AI 执行中发的消息）：作为一条用户消息追加进对话，不带本轮上下文块（同一轮，范围不变）。
+# 每条补充一块，块之间空一行；时间是发送时间（queued_at）的北京时间
+STEER_ID_PREFIX = "steer-"
+STEER_HEADER = "[用户在你执行过程中补充 · 北京时间 {time}]"
+# 停下这一轮时补在对话里的说明：「立即发送」打断的要说清楚是改去处理补充，不是用户点了「停止」
+STOPPED_NOTE = "任务已停止。已经提交的修改请核验实际状态。"
+STEERED_NOTE = "已打断，改为处理你的补充。已经提交的修改请核验实际状态。"
+
+
+def is_steer(message) -> bool:
+    return isinstance(message, HumanMessage) and str(message.id or "").startswith(STEER_ID_PREFIX)
+
+
+def _beijing_time(value) -> str:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(BEIJING_TZ).isoformat(timespec="seconds")
+    return beijing_now().isoformat(timespec="seconds")
+
+
+def steer_message(rows, secrets=()) -> HumanMessage:
+    """领取到的补充（kubedoor_ai_messages 行，按发送顺序）合成一条用户消息；id 用第一条补充的 id，回放和测试按它认。"""
+    blocks = [STEER_HEADER.format(time=_beijing_time(row.get("queued_at"))) + "\n" + escape_turn_context(str(row.get("content") or ""))
+              for row in rows]
+    return HumanMessage(content=redact("\n\n".join(blocks), secrets), id=f"{STEER_ID_PREFIX}{rows[0]['id']}")
+
+
 def latest_turn_context(messages):
     """The context block of the turn being resumed, as checkpointed with its user message."""
     for message in reversed(messages):
-        if isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") != "summarization":
+        # 补充（steer-）是本轮中途追加的用户消息，不带上下文块；往前找这一轮开头的提问
+        if (isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") != "summarization"
+                and not is_steer(message)):
             content = text_content(message)
             end = content.find(TURN_CONTEXT_CLOSE)
             return content[:end + len(TURN_CONTEXT_CLOSE)] if content.startswith(TURN_CONTEXT_OPEN + "\n") and end > 0 else None
@@ -537,12 +573,56 @@ class SkillFilterMiddleware(AgentMiddleware):
         return self.before_model(state, runtime)
 
 
+class SteeringMiddleware(AgentMiddleware):
+    """把网页用户在执行中发的补充，在主 Agent 下一次调模型之前追加成一条用户消息。
+
+    before_model 时上一批工具结果都已写回，追加的用户消息排在它们之后（OpenAI 兼容协议允许 tool 之后跟 user）；
+    只追加这一条，已经发过的历史、系统提示、工具定义都不变，前缀缓存照常命中（tests/test_cache_stability.py）。
+    领取时把这之前的输出落成一条助手消息（Store.claim_steers），要发给浏览器的事件放进 ctx.steer_outbox，
+    由 run_graph 在发下一个 token 之前按顺序发出。
+
+    ctx.steer_pending 为 False 时不查库：每轮开始、审批恢复时查一次，之后只有收到补充（Service.add_steer）
+    才再查。找本段输出只从末尾往前看到最后一条用户消息，不扫描整个历史。
+    子 Agent 不挂：它们是独立的调查任务，主 Agent 等子 Agent 返回后下一次调模型时就能看到补充。
+    """
+    def __init__(self, ctx, store):
+        self.ctx, self.store = ctx, store
+
+    def before_model(self, state, runtime):
+        return None   # run_graph 只用 astream，走下面的异步钩子
+
+    async def abefore_model(self, state, runtime):
+        ctx = self.ctx
+        if not ctx.steer_pending:
+            return None
+        ctx.steer_pending = False
+        messages = state.get("messages", [])
+        start = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), -1) + 1
+        replies = [m for m in messages[start:] if isinstance(m, AIMessage)]
+        content = "\n\n".join(text for text in (redact(text_content(m), ctx.secrets).strip() for m in replies) if text)
+        try:
+            saved, claimed = await self.store.claim_steers(ctx.run, {"content": content, "reasoning": reasoning_blocks(replies, ctx.secrets)})
+        except Exception:
+            # 补充是锦上添花，读库失败不能让这一轮失败；下一次调模型前再试
+            LOGGER.warning("领取运行中补充失败", exc_info=True)
+            ctx.steer_pending = True
+            return None
+        if not claimed:
+            return None
+        ctx.steer_outbox.append({"segment": saved, "messages": claimed})
+        return {"messages": [steer_message(claimed, ctx.secrets)]}
+
+
 class Runtime:
     def __init__(self, store, gateway, checkpointer, model_factory=make_model):
         self.store, self.gateway, self.checkpointer = store, gateway, checkpointer
         self.model_factory = model_factory
         self.tasks: dict[str, asyncio.Task] = {}
         self.contexts: dict[str, RunContext] = {}
+        # 轮末把还没交给 AI 的补充转成新一轮后，由它准备并启动新任务（Service 构造时设成 start_followup）：
+        # followup(新任务, 身份, provider, 新提问行)。为 None 时轮末不开新一轮，补充照旧标成未送达
+        self.followup = None
+        self.closing = False   # 服务关闭中：不再启动新一轮
 
     def graph(self, ctx, provider, turn_context=None):
         @tool
@@ -607,10 +687,11 @@ class Runtime:
         # child gets its own instances of the same middleware.
         # 本轮生效的 Skill 由 SkillFilterMiddleware 过滤进 system prompt；主 Agent 和子 Agent 各一份
         skill_filter = SkillFilterMiddleware(ctx)
+        # 运行中补充只追加到主 Agent 的对话（SteeringMiddleware），子 Agent 不挂
         return create_deep_agent(model=model, tools=[kubedoor_tool, mcp_tool], system_prompt=prompt,
                                  backend=backend, skills=["/skills/"],
                                  permissions=[FilesystemPermission(operations=["write"], paths=["/skills/**"], mode="deny")],
-                                 checkpointer=self.checkpointer, middleware=[summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), skill_filter, UsageMiddleware(ctx)],
+                                 checkpointer=self.checkpointer, middleware=[summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), skill_filter, UsageMiddleware(ctx), SteeringMiddleware(ctx, self.store)],
                                  subagents=[{"name": "general-purpose", "description": "在当前资源范围内并行调查 Kubernetes 问题，使用统一网关与 Skills。", "system_prompt": child_prompt, "model": model, "tools": [kubedoor_tool, mcp_tool],
                                              "middleware": [summarization(model, backend, provider, ctx), sanitizer, GenerationRetryMiddleware(), SkillFilterMiddleware(ctx), UsageMiddleware(ctx, primary=False)]}])
 
@@ -643,18 +724,58 @@ class Runtime:
 
     async def run_graph(self, ctx, provider, message, resume):
         run, rid = ctx.run, ctx.run["id"]
-        config = {"configurable": {"thread_id": run["session_id"]}, "recursion_limit": 300, "callbacks": []}
+        # 步数上限是兜底，要比模型调用预算（MAX_MODEL_CALLS）宽：主 Agent 每调一次模型约走 5 个图节点
+        # （3 个 before_model 中间件、模型、工具），预算先到时报 model_call_limit，比步数超限的说明更准确
+        config = {"configurable": {"thread_id": run["session_id"]}, "recursion_limit": 375, "callbacks": []}
         stream = SecretStreamRedactor(ctx.secrets)
         ctx.usage = {**dict.fromkeys(USAGE_FIELDS, 0), **(run.get("usage") or {})}
+        # 只有网页对话收运行中补充（Service.add_steer 也只收这种）；每轮开始、审批恢复时先查一次库
+        steering = run.get("origin", "chat") == "chat"
+        ctx.steer_pending = steering
+        # 轮末把还没交给 AI 的补充转成的新一轮（Store.finish_turn）：本轮清理完之后交给 self.followup 启动
+        next_turn = None
+        # 轮末已经改成终态：之后只有服务关闭会取消到这里，不能再改写成 cancelled / failed
+        settled = False
 
         async def flush_stream():
             content = stream.flush()
             if content:
                 await self.store.event(rid, "token", {"content": content})
 
+        async def emit_steers():
+            """中间件领取补充时记下的事件：先发完这之前的 token，再发落成消息的那段输出、补充本身。"""
+            while ctx.steer_outbox:
+                item = ctx.steer_outbox.pop(0)
+                await flush_stream()
+                if item.get("segment"):
+                    await self.store.event(rid, "message", item["segment"])
+                await self.store.event(rid, "steer", {"messages": item["messages"]})
+
+        async def drop_steers():
+            """任务停止 / 失败：还没交给 AI 的补充标成未送达，在 status、done 之前告诉浏览器。
+            「立即发送」停止的（ctx.keep_steers）留着，停下之后由 Service.steer_now 转成新的一轮。"""
+            if steering and not ctx.keep_steers:
+                ids = await self.store.drop_steers(run)
+                if ids:
+                    await self.store.event(rid, "steer_dropped", {"ids": ids})
+
         async def partial_findings():
-            """本轮已记录的工具调用；回答、停止和步数超限都随消息保存，作为部分发现。"""
-            return redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", rid))
+            """本轮还没落进消息的工具调用；回答、停止和步数超限都随消息保存，作为部分发现。
+            补充把一轮切成几段时，前面几段的工具卡片已经随那几段保存，这里不再重复。"""
+            return redact_tool_rows(await self.store.fetch(UNASSIGNED_ACTIONS, rid))
+
+        async def stopped(note=True):
+            """停止：还没落进消息的工具卡片随「任务已停止」一起保存；note=False 时这一轮已经保存了最终回答，不再补这句。"""
+            await flush_stream()
+            await emit_steers()
+            if note:
+                tools = await partial_findings()
+                saved = await self.store.message(run, "assistant", STEERED_NOTE if ctx.keep_steers else STOPPED_NOTE, tools)
+                await self.store.event(rid, "message", saved)
+            usage = await self.save_usage(ctx)
+            await drop_steers()
+            await self.store.status(rid, "cancelled")
+            await self.store.event(rid, "done", {"status": "cancelled", "usage": usage})
 
         try:
             if resume is None:
@@ -696,6 +817,7 @@ class Runtime:
             await self.store.status(rid, "running")
             interrupted = False
             async for event in graph.astream(graph_input, config, stream_mode=["messages", "updates"], subgraphs=True):
+                await emit_steers()
                 await self.gateway.check_cancel(ctx)
                 namespace, kind, data = event if len(event) == 3 else ((), *event)
                 if kind == "messages":
@@ -715,15 +837,19 @@ class Runtime:
                             interrupted = True
                             await self.store.execute("UPDATE kubedoor_ai_actions SET interrupt_id=$2 WHERE id=$1::uuid AND run_id=$3::uuid", value["action_id"], item.id, rid)
                             await self.store.event(rid, "approval", redact(value, ctx.secrets))
+            await emit_steers()
             await flush_stream()
             if interrupted:
                 await self.save_usage(ctx)
                 await self.store.status(rid, "waiting_approval")
                 return
+            # 网页对话从这里开始收尾：Runtime.cancel 不再打断它（否则可能停在「已经改成 completed、新一轮还没启动」），
+            # 这之前已经请求停止的，由 finish_turn 锁住任务行时发现、按停止处理。IM 对话照旧可以打断
+            ctx.finalizing = steering
             snapshot = await graph.aget_state(config)
             messages = snapshot.values.get("messages", [])
             # Only this turn's replies: a turn without a text answer must not
-            # show the previous turn's answer again.
+            # show the previous turn's answer again. 补充（也是用户消息）之后的才算这一段的回答
             start = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), -1) + 1
             replies = [m for m in messages[start:] if isinstance(m, AIMessage)]
             last = next((m for m in reversed(replies) if not m.tool_calls and text_content(m)), None)
@@ -736,63 +862,134 @@ class Runtime:
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
             done = {"status": "completed", "usage": usage}
+            if steering:
+                # 锁住任务行改成 completed。模型已经在写最终回答、没有下一次调模型时才到的补充不在这一轮里接着处理：
+                # 本轮照常结束，服务端用它们开新的一轮（Store.finish_turn → _promote），本轮清理完后另起协程启动
+                # （finally 里的 self.followup）。收补充的接口锁同一行，不会「刚完成又收进一条」
+                outcome = await self.store.finish_turn(run, ctx.switch_env, promote=self.followup is not None)
+                if outcome is None:
+                    # 收尾之前已经请求停止（停止或立即发送）：最终回答已经保存，按停止结束，不再补「任务已停止」
+                    await stopped(note=False)
+                    return
+                settled = True
+                if outcome["dropped"]:
+                    LOGGER.warning("轮末没有开新一轮，%d 条补充标成未送达 run=%s", len(outcome["dropped"]), rid)
+                    await self.store.event(rid, "steer_dropped", {"ids": outcome["dropped"]})
+                await self.store.event(rid, "status", {"status": "completed", "error": None})
+                next_turn = outcome["next"]
+                if next_turn:
+                    done["next_run_id"] = next_turn["run"]["id"]
+            else:
+                if ctx.switch_env:
+                    # 企微里 AI 判断用户问的是另一个集群：wecom.py 在那个集群上重新处理这个问题。
+                    # 在状态改成 completed 之前记进任务行，只看状态的轮询也拿得到
+                    await self.store.execute("UPDATE kubedoor_ai_runs SET switch_env=$2 WHERE id=$1::uuid", rid, ctx.switch_env)
+                await self.store.status(rid, "completed")
+                settled = True
             if ctx.switch_env:
-                # 企微里 AI 判断用户问的是另一个集群：wecom.py 在那个集群上重新处理这个问题。
-                # 在状态改成 completed 之前记进任务行，只看状态的轮询也拿得到
-                await self.store.execute("UPDATE kubedoor_ai_runs SET switch_env=$2 WHERE id=$1::uuid", rid, ctx.switch_env)
                 done["switch_env"] = ctx.switch_env
-            await self.store.status(rid, "completed")
             await self.store.event(rid, "done", done)
         except asyncio.CancelledError:
-            await flush_stream()
-            tools = await partial_findings()
-            saved = await self.store.message(run, "assistant", "任务已停止。已经提交的修改请核验实际状态。", tools)
-            await self.store.event(rid, "message", saved)
-            usage = await self.save_usage(ctx)
-            await self.store.status(rid, "cancelled")
-            await self.store.event(rid, "done", {"status": "cancelled", "usage": usage})
+            if settled:
+                raise
+            # 收尾不再被 Runtime.cancel 打断（gateway.check_cancel 自己抛出的取消之后，cancel 还会再取消一次）
+            ctx.finalizing = True
+            await stopped()
         except GraphRecursionError:
+            ctx.finalizing = True
             # 检查点停在超限前的那一步：用户回复「继续」时从这里接着查，不用从头再来
             await flush_stream()
+            await emit_steers()
             tools = await partial_findings()
             message = redact(f"本轮调查步数超限：模型调用 {ctx.usage.get('model_calls', 0)} 次、工具调用 {len(tools)} 次。"
                              "请缩小问题范围，或回复「继续」，我会从当前发现接着查。", ctx.secrets)
             saved = await self.store.message(run, "assistant", message, tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
+            await drop_steers()
             await self.store.status(rid, "failed", message)
             await self.store.event(rid, "error", {"message": message, "code": "step_limit_exceeded"})
             await self.store.event(rid, "done", {"status": "failed", "usage": usage})
         except Exception as exc:
+            if settled:
+                # 已经改成 completed，只是之后的事件没写成：不改写成失败
+                LOGGER.warning("任务收尾失败 run=%s", rid, exc_info=True)
+                return
+            ctx.finalizing = True
             await flush_stream()
+            await emit_steers()
             message = str(exc) if isinstance(exc, AIError) else f"AI 执行失败（{type(exc).__name__}），请检查模型、工具能力和连接。"
             message = redact(message, ctx.secrets)
             tools = await partial_findings()
             saved = await self.store.message(run, "assistant", message, tools)
             await self.store.event(rid, "message", saved)
             usage = await self.save_usage(ctx)
+            await drop_steers()
             await self.store.status(rid, "failed", message)
             await self.store.event(rid, "error", {"message": message, "code": getattr(exc, "code", "runtime_error")})
             await self.store.event(rid, "done", {"status": "failed", "usage": usage})
         finally:
             await self.gateway.close_context(ctx)
             self.contexts.pop(rid, None)
+            # 轮末用补充开的新一轮：本轮清理完再启动（另起协程，usage、模型调用预算从零算）；出错只记日志，
+            # 服务关闭中不再启动（新任务留在 running，重启时 Store.recover 改成 failed）
+            if next_turn is not None and self.followup is not None and not self.closing:
+                try:
+                    await self.followup(next_turn["run"], ctx.identity, provider, next_turn["message"])
+                except Exception:
+                    LOGGER.warning("补充开的新一轮没能启动 run=%s next=%s", rid, next_turn["run"]["id"], exc_info=True)
 
-    async def cancel(self, run, identity):
-        await self.store.execute("UPDATE kubedoor_ai_runs SET cancel_requested=true WHERE id=$1::uuid", run["id"])
-        ctx = self.contexts.get(run["id"])
-        if ctx:
+    async def cancel(self, run, identity, keep_steers=False):
+        """停止任务。只停还在进行中的：已经结束的（包括轮末刚改成 completed、把补充开成了新一轮的）不再改写。
+        keep_steers=True（「立即发送」）时排队的补充不标成未送达，停下之后由 Service.steer_now 转成新的一轮。"""
+        rid = run["id"]
+        ctx = self.contexts.get(rid)
+        if ctx is not None and keep_steers:
+            # 在请求停止之前设好：run_graph 一看到 cancel_requested（check_cancel、轮末的 finish_turn）就按它处理补充
+            ctx.keep_steers = True
+        if not await self.store.one("UPDATE kubedoor_ai_runs SET cancel_requested=true WHERE id=$1::uuid "
+                                    "AND status IN ('running','waiting_approval') RETURNING id", rid):
+            return
+        ctx = self.contexts.get(rid)   # 期间可能刚被批准恢复执行
+        if ctx is not None:
+            if keep_steers:
+                ctx.keep_steers = True
             await self.gateway.cancel(ctx)
-        task = self.tasks.get(run["id"])
+        task = self.tasks.get(rid)
+        cancelled = {"success": False, "error": {"code": "cancelled", "message": "用户停止了任务"}}
         if task:
-            task.cancel()
+            # 已经在收尾的（轮末，或停止 / 失败的处理中）不再打断，等它写完；打断会让它停在半中间
+            # （例如已经改成 completed、新一轮还没启动，或「任务已停止」写了一半）
+            current = self.contexts.get(rid)
+            if current is None or not current.finalizing:
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        else:
-            await self.store.status(run["id"], "cancelled")
-            await self.store.event(run["id"], "done", {"status": "cancelled"})
-        await self.store.execute("UPDATE kubedoor_ai_actions SET state='cancelled',result=$2 WHERE run_id=$1::uuid AND state IN ('pending','ready','approved')", run["id"], {"success": False, "error": {"code": "cancelled", "message": "用户停止了任务"}})
+            await self.store.execute("UPDATE kubedoor_ai_actions SET state='cancelled',result=$2 WHERE run_id=$1::uuid AND state IN ('pending','ready','approved')", rid, cancelled)
+            return
+        # 请求停止之后它刚好自己收尾结束了（比如轮末发现已经请求停止、按停止处理完）：不再重复写
+        state = await self.store.one("SELECT status FROM kubedoor_ai_runs WHERE id=$1::uuid", rid)
+        if state is not None and state.get("status") not in ("running", "waiting_approval"):
+            return
+        # 没有在跑的协程（等待批准时停止，网页对话和外部 MCP 都是）：动作先标成已取消，网页会话里再补一条助手
+        # 消息带上工具卡片，否则刷新后这一轮只剩提问（MCP 会话只剩请求）。企微 / IM 传进来的 run 只有部分字段，
+        # 也不在网页上显示，照旧只改状态
+        await self.store.execute("UPDATE kubedoor_ai_actions SET state='cancelled',result=$2 WHERE run_id=$1::uuid AND state IN ('pending','ready','approved')", rid, cancelled)
+        origin = run.get("origin")
+        web = origin in ("chat", "mcp") and bool(run.get("session_id")) and "scope" in run
+        if web:
+            tools = redact_tool_rows(await self.store.fetch(UNASSIGNED_ACTIONS, rid))
+            text = "已停止，操作没有执行。" if origin == "mcp" else (STEERED_NOTE if keep_steers else STOPPED_NOTE)
+            saved = await self.store.message(run, "assistant", text, tools)
+            await self.store.event(rid, "message", saved)
+        if web and origin == "chat" and not keep_steers:
+            dropped = await self.store.drop_steers(run)
+            if dropped:
+                await self.store.event(rid, "steer_dropped", {"ids": dropped})
+        await self.store.status(rid, "cancelled")
+        await self.store.event(rid, "done", {"status": "cancelled"})
 
     async def close(self):
+        self.closing = True
         for rid, task in list(self.tasks.items()):
             ctx = self.contexts.get(rid)
             if ctx:

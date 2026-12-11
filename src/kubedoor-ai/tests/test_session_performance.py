@@ -33,12 +33,14 @@ ACTION = {
 class QueryPool:
     """Use the real Store's SQL and authorization, with controllable local I/O."""
 
-    def __init__(self, active=ACTIVE, owner="owner", usage=None):
+    def __init__(self, active=ACTIVE, owner="owner", usage=None, queued=None, resume_seq=0):
         self.active = copy.deepcopy(active)
         self.owner = owner
         self.usage = usage
+        self.queued = queued or []
+        self.resume_seq = resume_seq
         self.calls = []
-        self.started = {name: asyncio.Event() for name in ("owner", "history", "active", "usage", "pending", "create", "patch", "delete")}
+        self.started = {name: asyncio.Event() for name in ("owner", "history", "active", "usage", "pending", "create", "patch", "delete", "queued", "resume")}
         self.gates = {}
         self.failures = {}
         self.cancelled = set()
@@ -65,16 +67,23 @@ class QueryPool:
         if "FROM kubedoor_ai_sessions" in sql:
             await self.wait_query("owner", sql, args)
             return copy.deepcopy(SESSION) if args == ("session-1", self.owner) else None
-        if "SELECT usage,prompt_hash,skill_ids FROM kubedoor_ai_runs" in sql:
+        if "SELECT usage,prompt_hash,skill_ids" in sql:
             await self.wait_query("usage", sql, args)
-            return ({"usage": copy.deepcopy(self.usage), "prompt_hash": None, "skill_ids": []}
+            return ({"usage": copy.deepcopy(self.usage), "prompt_hash": None, "skill_ids": [],
+                     "id": "run-0", "status": "failed", "error": "没有权限", "origin": "mcp"}
                     if self.usage else None)
+        if "FROM kubedoor_ai_events" in sql:
+            await self.wait_query("resume", sql, args)
+            return {"seq": self.resume_seq}
         if "FROM kubedoor_ai_runs" in sql:
             await self.wait_query("active", sql, args)
             return copy.deepcopy(self.active)
         raise AssertionError("Unexpected fetchrow: " + sql)
 
     async def fetch(self, sql, *args):
+        if "steer_state='queued'" in sql:
+            await self.wait_query("queued", sql, args)
+            return copy.deepcopy(self.queued)
         if "FROM kubedoor_ai_messages" in sql:
             await self.wait_query("history", sql, args)
             return copy.deepcopy(MESSAGES)
@@ -148,11 +157,12 @@ async def test_missing_or_foreign_session_does_not_read_history_runs_or_approval
 @pytest.mark.parametrize("status", ["running", "waiting_approval"])
 async def test_history_and_recovered_pending_approval_keep_existing_response_fields(status):
     active = {**ACTIVE, "status": status}
-    pool = QueryPool(active=active)
+    queued = [{"id": "steer-1", "role": "user", "content": "只看 demo", "kind": "steer", "steer_state": "queued", "queued_at": NOW}]
+    pool = QueryPool(active=active, queued=queued, resume_seq=4)
     result = await service_for(pool).session_detail(Identity("owner", "read"), "session-1")
     assert set(result) == set(SESSION) | {"messages", "active_run", "usage", "read_only", "prompt_hash",
-                                           "skill_ids", "tags", "tag_suggestions"}
-    assert result["usage"] is None
+                                           "skill_ids", "tags", "tag_suggestions", "last_run"}
+    assert result["usage"] is None and result["last_run"] is None
     assert result["read_only"] is False
     assert result["prompt_hash"] is None
     assert result["skill_ids"] == []
@@ -171,11 +181,25 @@ async def test_history_and_recovered_pending_approval_keep_existing_response_fie
             # 升级前建的动作没有 ops / approval_fixed:按空列表和 false 返回
             "approval_fixed": False, "ops": [],
         }],
+        # 运行中补充：排队中的不在对话流里，放回排队区；resume_seq 之前的输出已经落库
+        "queued": [{**queued[0], "queued_at": NOW.isoformat()}],
+        "resume_seq": 4,
     }
     assert "internal-fingerprint" not in str(result)
-    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "pending"}
+    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "pending", "queued", "resume"}
     assert next(call[2] for call in pool.calls if call[0] == "pending") == ("run-1",)
+    assert next(call[2] for call in pool.calls if call[0] == "queued") == ("session-1", "run-1")
     assert "waiting_approval" in next(call[1] for call in pool.calls if call[0] == "active")
+    history = next(call[1] for call in pool.calls if call[0] == "history")
+    assert "steer_state IS DISTINCT FROM 'queued'" in history and "kind" in history and "run_id" in history
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_has_no_steers_to_restore():
+    pool = QueryPool(active={**ACTIVE, "origin": "mcp"})
+    result = await service_for(pool).session_detail(Identity("owner", "rw"), "session-1")
+    assert result["active_run"]["queued"] == [] and result["active_run"]["resume_seq"] == 0
+    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "pending"}
 
 
 @pytest.mark.asyncio
@@ -193,6 +217,8 @@ async def test_session_detail_carries_the_latest_run_usage_for_the_context_share
     pool = QueryPool(active=None, usage=usage)
     result = await service_for(pool).session_detail(Identity("owner", "rw"), "session-1")
     assert result["usage"] == usage
+    # 最近一个任务的状态和错误：MCP 请求记录没有返回时，前端靠它说明原因
+    assert result["last_run"] == {"id": "run-0", "status": "failed", "error": "没有权限", "origin": "mcp"}
     sql, args = next((call[1], call[2]) for call in pool.calls if call[0] == "usage")
     assert "ORDER BY created_at DESC LIMIT 1" in sql and args == ("session-1",)
 
@@ -242,7 +268,8 @@ async def test_new_session_keeps_single_database_round_trip_and_idempotency_cont
     assert len(pool.calls) == 1
     name, sql, args = pool.calls[0]
     assert name == "create"
-    assert args[1:] == ("owner", expected, "browser-request-1")
+    # 网页「新建会话」是对话（origin=chat）；外部 MCP 调用由 mcp_call 传 origin=mcp
+    assert args[1:] == ("owner", expected, "browser-request-1", "chat")
     assert "ON CONFLICT(username,idempotency_key)" in sql
     assert "RETURNING" in sql
     assert result["id"] == args[0]
@@ -269,7 +296,7 @@ def test_real_http_session_get_checks_owner_once_and_restores_pending_actions():
     assert response.status_code == 200
     assert response.json()["active_run"]["pending_actions"][0]["action_id"] == "action-1"
     assert [call[0] for call in pool.calls].count("owner") == 1
-    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "pending"}
+    assert set(call[0] for call in pool.calls) == {"owner", "history", "active", "usage", "pending", "queued", "resume"}
 
 
 @pytest.mark.parametrize("headers,expected", [({}, 401), ({**HTTP_HEADERS, "X-User-Name": "other-user"}, 404)])

@@ -95,9 +95,10 @@ class ConversationStore(FakeStore):
                 self.memory_body_reads += 1
             return projected(sql, row) if row else None
         if sql.startswith("INSERT INTO kubedoor_ai_sessions"):
-            sid, username, title, key = args
+            sid, username, title, key, origin = args
             now = self.stamp()
-            row = {"id": sid, "username": username, "title": title, "idempotency_key": key, "created_at": now, "updated_at": now}
+            row = {"id": sid, "username": username, "title": title, "idempotency_key": key, "origin": origin,
+                   "created_at": now, "updated_at": now}
             self.sessions[sid] = row
             return copy.deepcopy(row)
         if "FROM kubedoor_ai_sessions" in sql:
@@ -162,9 +163,9 @@ class ConversationStore(FakeStore):
             return "UPDATE 1"
         return await super().execute(sql, *args)
 
-    async def status(self, rid, status, error=None):
+    def record_status(self, rid, status, error=None):
         self.runs[rid].update(status=status, error=error)
-        await super().status(rid, status, error)
+        super().record_status(rid, status, error)
 
 
 class RecordingModel(ScriptedModel):

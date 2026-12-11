@@ -27,7 +27,7 @@ from .public_share import (
     CONFIG_AAD, CloudflareShare, PublicShareConfig, build_public_snapshot, public_share_url, render_public_share,
 )
 from .runtime import Runtime, SKILLS, effective_skill_ids, make_model
-from .storage import Store, pg_dsn
+from .storage import STEER_ACTIVE, UNASSIGNED_ACTIONS, Store, pg_dsn
 
 
 LOGGER = logging.getLogger(__name__)
@@ -213,6 +213,45 @@ def with_effective_skills(run: dict) -> dict:
     return run
 
 
+# 会话来源（kubedoor_ai_sessions.origin）：chat = 网页对话（含批量执行），mcp = 外部 MCP 客户端调用
+SESSION_ORIGINS = ("chat", "mcp")
+# 会话列表 / 搜索每项带上进行中的任务（走部分唯一索引 kubedoor_ai_one_active_run）
+ACTIVE_RUN_JOIN = (" LEFT JOIN LATERAL (SELECT r.id,r.status FROM kubedoor_ai_runs r WHERE r.session_id=s.id "
+                   "AND r.status IN ('running','waiting_approval') LIMIT 1) a ON true ")
+SESSION_LIST_COLUMNS = ("s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
+                        "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by,s.origin,"
+                        "a.status AS active_status,a.id AS active_run_id")
+# 会话详情、导出里的消息：排队中的补充不在对话流里（会话详情放在 active_run.queued）
+MESSAGE_FIELDS = "id,role,content,scope,tools,memories,reasoning,created_at,run_id,kind,steer_state,queued_at"
+NOT_QUEUED = "steer_state IS DISTINCT FROM 'queued'"
+
+
+def session_origin(value) -> str:
+    """列表 / 搜索的 origin 参数：缺省是网页对话；只认 chat、mcp。"""
+    if value in (None, ""):
+        return "chat"
+    if value not in SESSION_ORIGINS:
+        raise AIError("origin 只能是 chat 或 mcp", 400, "invalid_origin")
+    return value
+
+
+def path_uuid(value, what="任务"):
+    """路径里的 id 必须是 uuid，不是就按不存在处理（不能把格式错误的 id 送进 ::uuid 变成 500）。"""
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        raise AIError(f"{what}不存在", 404, "not_found") from None
+
+
+def mcp_result_text(result) -> str:
+    """MCP 调用结果的一句话说明，工具卡片里有完整参数和结果。"""
+    if isinstance(result, dict) and result.get("success") is False:
+        error = result.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        return f"调用失败：{message}" if message else "调用失败"
+    return "调用成功"
+
+
 class Service:
     # 企微专用模型的配置（PROVIDER_KEYS 各项，含 API Key）：WeComIntegration 创建时换成它的 shared_settings；None = 没有企微集成
     shared_settings = None
@@ -225,6 +264,9 @@ class Service:
         self._user_names_at = 0.0
         self.memory_library = MemoryLibrary(store, model_factory=lambda provider: self.runtime.model_factory(provider),
                                             provider_parser=self.provider)
+        # 轮末把还没交给 AI 的补充转成新的一轮后，由 start_followup 准备并启动（runtime 是测试替身时也设上）
+        if runtime is not None:
+            runtime.followup = self.start_followup
 
     def available_skills(self):
         """当前可用的 Skills：腾讯云数据库排障要管理员在「AI助手 → 腾讯云凭证」里开启才给。"""
@@ -351,9 +393,9 @@ class Service:
         except Exception as exc:
             raise _provider_failure(exc, provider, stage) from None
 
-    async def new_session(self, identity, title="新会话", key=None):
+    async def new_session(self, identity, title="新会话", key=None, origin="chat"):
         title = str(title).strip()[:200] or "新会话"
-        return await self.store.one("INSERT INTO kubedoor_ai_sessions(id,username,title,idempotency_key) VALUES($1::uuid,$2,$3,$4) ON CONFLICT(username,idempotency_key) DO UPDATE SET username=EXCLUDED.username RETURNING *", str(uuid.uuid4()), identity.username, title, key)
+        return await self.store.one("INSERT INTO kubedoor_ai_sessions(id,username,title,idempotency_key,origin) VALUES($1::uuid,$2,$3,$4,$5) ON CONFLICT(username,idempotency_key) DO UPDATE SET username=EXCLUDED.username RETURNING *", str(uuid.uuid4()), identity.username, title, key, origin)
 
     async def _title_from_message(self, message, provider_raw):
         """用一条消息生成 4~5 个字的标题；模型失败返回 None。"""
@@ -536,29 +578,29 @@ class Service:
         # 本轮模型能看到的 Skill：内置 visual + 选中的；SkillFilterMiddleware 和 build_turn_context 都读它
         return with_effective_skills(run), True
 
-    async def search_sessions(self, identity, text, all=False):
-        """按标题和消息内容搜索网页会话，附上最近一条命中消息的片段；all=True 时管理员搜全部（含已删除）"""
+    async def search_sessions(self, identity, text, all=False, origin="chat"):
+        """按标题和消息内容搜索网页会话，附上最近一条命中消息的片段；all=True 时管理员搜全部（含已删除）。
+        origin 区分网页对话和外部 MCP 调用（左下角「查看 MCP 请求」），在库里过滤，不让前端拿全量再筛"""
         if all:
             identity.require_admin()
+        origin = session_origin(origin)
         pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         if all:
-            sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
-                   "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by,"
+            sql = (f"SELECT {SESSION_LIST_COLUMNS},"
                    "(SELECT m.content FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $1 "
                    "ORDER BY m.created_at DESC LIMIT 1) AS matched "
-                   "FROM kubedoor_ai_sessions s WHERE s.channel='web' AND (s.title ILIKE $1 OR EXISTS "
+                   f"FROM kubedoor_ai_sessions s{ACTIVE_RUN_JOIN}WHERE s.channel='web' AND s.origin=$2 AND (s.title ILIKE $1 OR EXISTS "
                    "(SELECT 1 FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $1)) "
                    "ORDER BY s.updated_at DESC LIMIT 50")
-            params = [pattern]
+            params = [pattern, origin]
         else:
-            sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
-                   "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by,"
+            sql = (f"SELECT {SESSION_LIST_COLUMNS},"
                    "(SELECT m.content FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2 "
                    "ORDER BY m.created_at DESC LIMIT 1) AS matched "
-                   "FROM kubedoor_ai_sessions s WHERE s.username=$1 AND s.channel='web' AND s.deleted_at IS NULL AND (s.title ILIKE $2 OR EXISTS "
+                   f"FROM kubedoor_ai_sessions s{ACTIVE_RUN_JOIN}WHERE s.username=$1 AND s.channel='web' AND s.origin=$3 AND s.deleted_at IS NULL AND (s.title ILIKE $2 OR EXISTS "
                    "(SELECT 1 FROM kubedoor_ai_messages m WHERE m.session_id=s.id AND m.replaced_at IS NULL AND m.content ILIKE $2)) "
                    "ORDER BY s.updated_at DESC LIMIT 50")
-            params = [identity.username, pattern]
+            params = [identity.username, pattern, origin]
         rows = await self.store.fetch(sql, *params)
         for row in rows:
             row["snippet"] = search_snippet(row.pop("matched", None), text)
@@ -583,37 +625,166 @@ class Service:
             row["tags"] = grouped.get(str(row["id"]), [])
         return rows
 
-    async def list_sessions(self, identity, all=False, tag=None):
-        """会话列表；all=True 时管理员看全部用户（含已删除）"""
+    async def list_sessions(self, identity, all=False, tag=None, origin="chat"):
+        """会话列表；all=True 时管理员看全部用户（含已删除）。origin 默认只要网页对话，mcp 只要外部 MCP 调用；
+        每项带上进行中的任务（active_status / active_run_id），前端标「执行中」「待批准」"""
         if all:
             identity.require_admin()
-        sql = ("SELECT s.id,s.title,s.created_at,s.updated_at,s.share_code IS NOT NULL AS shared,"
-               "s.public_share_code IS NOT NULL AS public_shared,s.username,s.deleted_at,s.deleted_by "
-               "FROM kubedoor_ai_sessions s WHERE s.channel='web' "
-               + ("" if all else "AND s.username=$1 AND s.deleted_at IS NULL "))
-        params = [] if all else [identity.username]
+        params = [session_origin(origin)]
+        sql = (f"SELECT {SESSION_LIST_COLUMNS} FROM kubedoor_ai_sessions s{ACTIVE_RUN_JOIN}"
+               "WHERE s.channel='web' AND s.origin=$1 " + ("" if all else "AND s.username=$2 AND s.deleted_at IS NULL "))
+        if not all:
+            params.append(identity.username)
         if tag:
             sql += f"AND EXISTS (SELECT 1 FROM kubedoor_ai_session_tags t WHERE t.session_id=s.id AND t.tag=${len(params) + 1}) "
             params.append(tag)
         sql += "ORDER BY s.updated_at DESC"
         return await self._attach_session_tags(await self.store.fetch(sql, *params))
 
+    async def active_runs(self, identity):
+        """本人网页会话里进行中的任务（含外部 MCP 发起的）。前端在有会话切到后台时每 3 秒查一次：
+        跑完或等待批准时提示，勾了「自动批准执行」的后台批准（外部 MCP 发起的不自动批准）"""
+        return await self.store.fetch(
+            "SELECT r.session_id,r.id AS run_id,r.status,r.origin,s.title,r.updated_at FROM kubedoor_ai_runs r "
+            "JOIN kubedoor_ai_sessions s ON s.id=r.session_id WHERE r.username=$1 AND s.username=$1 AND s.channel='web' "
+            "AND s.deleted_at IS NULL AND r.status IN ('running','waiting_approval') ORDER BY r.updated_at DESC",
+            identity.username)
+
+    async def run_detail(self, identity, rid):
+        """任务状态和待批准的操作（后台自动批准用）；只限本人"""
+        run = await self.store.run(path_uuid(rid), identity)
+        pending = await self.store.pending(run["id"]) if run["status"] == "waiting_approval" else []
+        return {**{key: run.get(key) for key in ("id", "session_id", "status", "origin", "scope", "event_seq")},
+                "pending_actions": pending}
+
+    async def _require_steerable(self, run):
+        """运行中补充、立即发送只给网页对话：任务 origin 是 chat，会话 channel 是 web（企微、MCP 不收）"""
+        if run.get("origin") != "chat":
+            raise AIError("只有网页对话能在执行中补充消息", 400, "steer_unsupported")
+        session = await self.store.one("SELECT channel FROM kubedoor_ai_sessions WHERE id=$1::uuid", run["session_id"])
+        if not session or session.get("channel") != "web":
+            raise AIError("只有网页对话能在执行中补充消息", 400, "steer_unsupported")
+
+    async def add_steer(self, identity, rid, body):
+        """运行中补充：网页对话执行中（或等待批准时）用户发的消息，主 Agent 下一次调模型前交给 AI
+        （runtime.SteeringMiddleware）；这一轮结束时还没交出去的，由服务端用它们开新的一轮（Store.finish_turn），
+        用户也可以「立即发送」（steer_now）。只收本人的网页对话任务"""
+        run = await self.store.run(path_uuid(rid), identity)
+        await self._require_steerable(run)
+        data = body if isinstance(body, dict) else {}
+        try:
+            mid = str(uuid.UUID(str(data.get("id"))))
+        except (ValueError, TypeError, AttributeError):
+            raise AIError("补充消息需要一个 uuid 作为 id") from None
+        message = data.get("message")
+        if not isinstance(message, str) or not message.strip() or len(message) > 100000:
+            raise AIError("消息不能为空，最多 100000 字符")
+        ctx = self.runtime.contexts.get(run["id"]) if self.runtime else None
+        content = redact(message.strip(), ctx.secrets if ctx else ())
+        row, created = await self.store.add_steer(run, mid, content)
+        if created:
+            if ctx:
+                ctx.steer_pending = True
+            await self.store.event(run["id"], "steer_queued", {"message": row})
+        return {"message": row}
+
+    async def withdraw_steer(self, identity, rid, mid):
+        """撤回还没交给 AI 的补充；已经送达（或已标成未送达）的不能撤回"""
+        run = await self.store.run(path_uuid(rid), identity)
+        mid = path_uuid(mid, "补充消息")
+        if await self.store.withdraw_steer(run, mid):
+            await self.store.event(run["id"], "steer_withdrawn", {"id": mid})
+            return {"id": mid, "withdrawn": True}
+        if await self.store.one("SELECT id FROM kubedoor_ai_messages WHERE id=$1::uuid AND run_id=$2::uuid AND kind='steer'", mid, run["id"]):
+            raise AIError("这条补充已经交给 AI，不能撤回", 409, "steer_delivered")
+        raise AIError("补充消息不存在", 404, "not_found")
+
+    async def steer_now(self, identity, rid, body):
+        """「立即发送」：打断当前这一轮，马上用排队的补充开新的一轮。停止旧任务时排队的补充不标成未送达
+        （Runtime.cancel(keep_steers=True)），停下之后锁住旧任务行把它们转成新任务的提问（Store.promote_steers），
+        再和轮末一样准备并启动新任务（start_followup）。旧任务的 done(cancelled) 由停止发出，这里不另发事件"""
+        run = await self.store.run(path_uuid(rid), identity)
+        await self._require_steerable(run)
+        if run["status"] not in STEER_ACTIVE or run.get("cancel_requested"):
+            raise AIError("这一轮已经结束，请作为新的问题发送", 409, "run_finished")
+        data = body if isinstance(body, dict) else {}
+        # 模型配置有问题（例如公共默认模型没配好）先报错：不能停了旧任务却开不了新的
+        provider = self.provider(data.get("provider"))
+        if not await self.store.queued_steers(run):
+            raise AIError("没有待发送的补充", 409, "nothing_queued")
+        await self.runtime.cancel(run, identity, keep_steers=True)
+        promoted = await self.store.promote_steers(run)
+        if promoted and promoted.get("dropped"):
+            # 会话里已经有别的进行中任务（例如另一个标签页刚发了新问题）：补充没处可去，标成未送达
+            await self.store.event(run["id"], "steer_dropped", {"ids": promoted["dropped"]})
+            raise AIError("会话里已经有进行中的任务，排队的补充没有发出", 409, "run_active")
+        if not promoted:
+            # 停止期间被撤回了，或者这一轮刚好自己结束、补充已经被带进轮末开的新一轮：旧任务已经停了，前端刷新即可
+            raise AIError("没有待发送的补充", 409, "nothing_queued")
+        status = await self.start_followup(promoted["run"], identity, provider, promoted["message"])
+        return {"run_id": promoted["run"]["id"], "status": status, "message": promoted["message"]}
+
+    async def start_followup(self, run, identity, provider, message):
+        """启动排队的补充转成的新一轮（轮末由 Runtime.followup 调用，立即发送由 steer_now 调用）。
+
+        和 new_run 一样准备本轮上下文：来源能力和网络架构摘要（scope_context）、用户接入的 MCP 目录、生效的 Skills，
+        再 runtime.start（另起协程）；本轮上下文块和检查点里的用户消息 id 由 run_graph 按新任务生成。准备失败
+        （对集群没有权限了、master 不可用等）给新任务写一条说明、改成 failed，不抛出。返回新任务的状态
+        """
+        rid = run["id"]
+
+        async def stopped_meanwhile():
+            """准备期间新任务已经被停止（前端拿到 next_run_id 就接上了，停止由 Runtime.cancel 写说明）：返回它现在的状态"""
+            state = await self.store.one("SELECT status,cancel_requested FROM kubedoor_ai_runs WHERE id=$1::uuid", rid)
+            if not state or state.get("cancel_requested") or state.get("status") != "running":
+                return (state or {}).get("status") or "cancelled"
+            return None
+
+        try:
+            run.update(await self.scope_context(identity, run["scope"]))
+            run["_mcp"] = await self.gateway.mcp.catalogue(identity)
+            with_effective_skills(run)
+        except Exception as exc:
+            LOGGER.warning("补充开的新一轮准备失败 run=%s: %s", rid, type(exc).__name__)
+            stopped = await stopped_meanwhile()
+            if stopped:
+                return stopped
+            reason = str(exc) if isinstance(exc, AIError) else f"准备新一轮失败（{type(exc).__name__}），请稍后重新发送"
+            text = f"没能开始处理补充的消息：{reason}"
+            saved = await self.store.message(run, "assistant", text)
+            await self.store.event(rid, "message", saved)
+            await self.store.status(rid, "failed", text)
+            await self.store.event(rid, "error", {"message": text, "code": exc.code if isinstance(exc, AIError) else "followup_failed"})
+            await self.store.event(rid, "done", {"status": "failed"})
+            return "failed"
+        # 查完到 start 之间没有 await：之后再停止的由 Runtime.cancel 找到这个协程
+        stopped = await stopped_meanwhile()
+        if stopped:
+            return stopped
+        self.runtime.start(run, identity, provider, message["content"])
+        return "running"
+
     async def replaceable_turn(self, identity, sid):
         """重新生成 / 编辑后重发前的检查，返回被替换那一轮的 run id。
 
         只能替换最后一轮，而且这一轮不能已经改过集群（AI 会忘掉这次修改、可能再做一遍），
-        也不能触发过上下文压缩（摘要事件指向的位置会错开）。
+        也不能触发过上下文压缩（摘要事件指向的位置会错开），也不能有执行中交给 AI 的补充（重做会丢掉它们）。
         """
         await self.store.session(sid, identity)
         if await self.store.one("SELECT id FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') LIMIT 1", sid):
             raise AIError("会话里还有进行中或等待批准的任务，先停止或等它结束", 409, "run_active")
+        # 补充也是 role=user，最后一轮从最后一条正常提问算起
         last = await self.store.one(
             "SELECT m.run_id,r.usage,r.rewindable FROM kubedoor_ai_messages m JOIN kubedoor_ai_runs r ON r.id=m.run_id "
-            "WHERE m.session_id=$1::uuid AND m.role='user' AND m.replaced_at IS NULL ORDER BY m.created_at DESC,m.id DESC LIMIT 1", sid)
+            "WHERE m.session_id=$1::uuid AND m.role='user' AND m.kind IS NULL AND m.replaced_at IS NULL ORDER BY m.created_at DESC,m.id DESC LIMIT 1", sid)
         if not last:
             raise AIError("没有可以重新生成的消息", 409, "nothing_to_replace")
         if not last["rewindable"]:
             raise AIError("这条消息来自升级前的版本，不能重新生成，请直接继续提问", 409, "turn_not_rewindable")
+        if await self.store.one(
+                "SELECT id FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND run_id=$2::uuid AND kind='steer' "
+                "AND steer_state='delivered' AND replaced_at IS NULL LIMIT 1", sid, last["run_id"]):
+            raise AIError("这一轮有执行中补充的消息，重新生成会丢掉这些补充，请直接继续提问", 409, "turn_has_followups")
         if await self.store.one(
                 "SELECT id FROM kubedoor_ai_actions WHERE run_id=$1::uuid AND read_only=false AND "
                 "(state NOT IN ('rejected','failed','pending') OR result->'error'->>'code' IN ('partial_failure','outcome_unknown')) LIMIT 1",
@@ -633,14 +804,19 @@ class Service:
             active = await self.store.one("SELECT id,status,scope,origin,event_seq FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') ORDER BY created_at DESC LIMIT 1", sid)
             if active:
                 active["pending_actions"] = await self.store.pending(active["id"])
+                # 运行中补充（只有网页对话有）：排队中的给前端放回排队区；resume_seq 之前的输出已经落成消息，
+                # 前端恢复时从它之后重放事件，不重复显示
+                steering = active.get("origin", "chat") == "chat"
+                active["queued"] = await self.store.queued_steers({"id": active["id"], "session_id": sid}) if steering else []
+                active["resume_seq"] = await self.store.steer_resume_seq(active["id"]) if steering else 0
             return active
 
         # Ownership must be established before starting either data query.
         # History can load while the independent active-run/approval chain runs.
-        messages_task = asyncio.create_task(self.store.fetch("SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid))
+        messages_task = asyncio.create_task(self.store.fetch(f"SELECT {MESSAGE_FIELDS} FROM kubedoor_ai_messages WHERE session_id=$1::uuid AND replaced_at IS NULL AND {NOT_QUEUED} ORDER BY created_at,id", sid))
         active_task = asyncio.create_task(active_run())
-        # 最近一轮的用量、提示词版本和启用的 Skills
-        latest_task = asyncio.create_task(self.store.one("SELECT usage,prompt_hash,skill_ids FROM kubedoor_ai_runs WHERE session_id=$1::uuid ORDER BY created_at DESC LIMIT 1", sid))
+        # 最近一轮的用量、提示词版本和启用的 Skills；状态和错误给 MCP 请求记录显示「为什么没有返回」
+        latest_task = asyncio.create_task(self.store.one("SELECT usage,prompt_hash,skill_ids,id,status,error,origin FROM kubedoor_ai_runs WHERE session_id=$1::uuid ORDER BY created_at DESC LIMIT 1", sid))
         try:
             messages, active, latest = await asyncio.gather(messages_task, active_task, latest_task)
         except BaseException:
@@ -653,6 +829,7 @@ class Service:
         session["usage"] = (latest or {}).get("usage")
         session["prompt_hash"] = (latest or {}).get("prompt_hash")
         session["skill_ids"] = (latest or {}).get("skill_ids") or []
+        session["last_run"] = {key: latest.get(key) for key in ("id", "status", "error", "origin")} if latest else None
         session["tags"] = []
         session["tag_suggestions"] = []
         for message in messages:
@@ -719,9 +896,10 @@ class Service:
         if not session:
             raise AIError(SHARE_NOT_FOUND, 404, "share_not_found")
         rows = await self.store.fetch(
-            "SELECT m.id,m.role,m.content,m.scope,m.tools,m.memories,m.created_at,r.origin FROM kubedoor_ai_messages m "
+            "SELECT m.id,m.role,m.content,m.scope,m.tools,m.memories,m.created_at,m.kind,r.origin FROM kubedoor_ai_messages m "
             "LEFT JOIN kubedoor_ai_runs r ON r.id=m.run_id WHERE m.session_id=$1::uuid AND m.replaced_at IS NULL "
-            "ORDER BY m.created_at,m.id", session["id"])
+            # 没交给 AI 的补充（排队中、未送达）不给看分享的人
+            "AND (m.steer_state IS NULL OR m.steer_state='delivered') ORDER BY m.created_at,m.id", session["id"])
         active = await self.store.one(
             "SELECT status FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') "
             "ORDER BY created_at DESC LIMIT 1", session["id"])
@@ -815,9 +993,9 @@ class Service:
         if not config:
             raise AIError("管理员还没有配置 Cloudflare 公网分享（系统管理 → AI 公网分享）", 409, "public_share_unconfigured")
         rows = await self.store.fetch(
-            "SELECT m.id,m.role,m.content,m.tools,m.created_at,r.origin FROM kubedoor_ai_messages m "
+            "SELECT m.id,m.role,m.content,m.tools,m.created_at,m.kind,r.origin FROM kubedoor_ai_messages m "
             "LEFT JOIN kubedoor_ai_runs r ON r.id=m.run_id WHERE m.session_id=$1::uuid AND m.replaced_at IS NULL "
-            "ORDER BY m.created_at,m.id", sid)
+            "AND (m.steer_state IS NULL OR m.steer_state='delivered') ORDER BY m.created_at,m.id", sid)
         active = await self.store.one(
             "SELECT status FROM kubedoor_ai_runs WHERE session_id=$1::uuid AND status IN ('running','waiting_approval') "
             "ORDER BY created_at DESC LIMIT 1", sid)
@@ -1039,8 +1217,8 @@ class Service:
         names = await self.user_names(identity, [session.get("username")])
         session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
         messages = await self.store.fetch(
-            "SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages "
-            "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", sid)
+            f"SELECT {MESSAGE_FIELDS} FROM kubedoor_ai_messages "
+            f"WHERE session_id=$1::uuid AND replaced_at IS NULL AND {NOT_QUEUED} ORDER BY created_at,id", sid)
         runs = await self.store.fetch(
             "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
             "WHERE session_id=$1::uuid ORDER BY created_at", sid)
@@ -1058,7 +1236,9 @@ class Service:
                 rounds = max(1, min(50, int(opts.get("rounds") or 5)))
             except (TypeError, ValueError):
                 rounds = 5
-            user_indexes = [index for index, message in enumerate(messages) if message.get("role") == "user"]
+            # 执行中补充属于它所在的那一轮，不单独算一轮
+            user_indexes = [index for index, message in enumerate(messages)
+                            if message.get("role") == "user" and message.get("kind") != "steer"]
             if user_indexes:
                 messages = messages[user_indexes[-rounds] if len(user_indexes) >= rounds else 0:]
         lints = lint_session(messages)
@@ -1095,7 +1275,8 @@ class Service:
             for sid in ids:
                 rows.append(await self.store.session(sid, identity, include_deleted=admin, admin=admin))
         else:
-            rows = await self.list_sessions(identity, all=admin, tag=filters.get("tag") or None)
+            rows = await self.list_sessions(identity, all=admin, tag=filters.get("tag") or None,
+                                            origin=filters.get("origin") or "chat")
             rows = rows[:50]
         if not rows:
             raise AIError("没有可导出的会话", 404, "not_found")
@@ -1104,8 +1285,8 @@ class Service:
         for session in rows:
             session = {**session, "display_name": names.get(session.get("username")) or session.get("username")}
             messages = await self.store.fetch(
-                "SELECT id,role,content,scope,tools,memories,reasoning,created_at FROM kubedoor_ai_messages "
-                "WHERE session_id=$1::uuid AND replaced_at IS NULL ORDER BY created_at,id", session["id"])
+                f"SELECT {MESSAGE_FIELDS} FROM kubedoor_ai_messages "
+                f"WHERE session_id=$1::uuid AND replaced_at IS NULL AND {NOT_QUEUED} ORDER BY created_at,id", session["id"])
             runs = await self.store.fetch(
                 "SELECT id,status,scope,skill_ids,usage,prompt_hash,created_at FROM kubedoor_ai_runs "
                 "WHERE session_id=$1::uuid ORDER BY created_at", session["id"])
@@ -1122,7 +1303,7 @@ class Service:
             latest_scope = next((run.get("scope") or {} for run in reversed(runs) if run.get("scope")), {})
             index_rows.append({**session, "cluster": "、".join(latest_scope.get("envs") or []) or latest_scope.get("env"),
                                "tags": await self.session_tags(session["id"]),
-                               "turns": sum(1 for message in messages if message["role"] == "user"),
+                               "turns": sum(1 for message in messages if message["role"] == "user" and message.get("kind") != "steer"),
                                "tool_calls": sum(len(message.get("tools") or []) for message in messages),
                                "prompt_hash": prompt_hash})
         files["index.md"] = build_index_markdown(index_rows, lints_by_session)
@@ -1231,8 +1412,15 @@ class Service:
         finally:
             await self.gateway.close_context(ctx)
             self.runtime.contexts.pop(run["id"], None)
-        tools = redact_tool_rows(await self.store.fetch("SELECT id AS action_id,operation AS name,source,state,arguments,preview,result FROM kubedoor_ai_actions WHERE run_id=$1::uuid ORDER BY created_at", run["id"]))
-        saved = await self.store.message(run, "assistant", json.dumps(result, ensure_ascii=False), tools)
+        tools = redact_tool_rows(await self.store.fetch(UNASSIGNED_ACTIONS, run["id"]))
+        # 正文一句话，参数和结果在工具卡片里
+        if decision != "approve":
+            content = "已拒绝，操作没有执行。"
+        elif status == "cancelled":
+            content = "已停止。已经提交的修改请查询实际状态。"
+        else:
+            content = "已批准并执行：" + mcp_result_text(result)
+        saved = await self.store.message(run, "assistant", content, tools)
         await self.store.event(run["id"], "message", saved)
         await self.store.status(run["id"], status)
         await self.store.event(run["id"], "done", {"status": status})
@@ -1353,26 +1541,53 @@ class Service:
         finally:
             await self.gateway.close_context(ctx)
 
+    @staticmethod
+    def _mcp_failure_reason(exc):
+        return str(exc) if isinstance(exc, AIError) else "工具执行失败，请核验实际状态"
+
+    async def _mcp_reply(self, run, operation, source, arguments, result, status, error=None):
+        """MCP 调用的返回消息：正文一句话，工具卡片是本任务的动作记录（参数、结果可展开）；
+        没有动作记录时（例如参数没通过、预览阶段就返回）合成一张。写完改任务状态。"""
+        tools = await self.store.fetch(UNASSIGNED_ACTIONS, run["id"])
+        if not tools:
+            failed = status != "completed" or (isinstance(result, dict) and result.get("success") is False)
+            tools = [{"action_id": f"mcp:{run['id']}", "name": operation, "source": source,
+                      "state": "failed" if failed else "succeeded",
+                      "arguments": redact(redact_tool_arguments(operation, arguments)), "result": result}]
+        saved = await self.store.message(run, "assistant", mcp_result_text(result), tools)
+        await self.store.event(run["id"], "message", saved)
+        await self.store.status(run["id"], status, error)
+        await self.store.event(run["id"], "done", {"status": status})
+
     async def mcp_call(self, identity, operation, arguments, scope, source="auto"):
-        session = await self.new_session(identity, f"MCP · {operation}")
-        run, _ = await self.new_run(identity, session["id"], scope, origin="mcp")
-        await self.store.message(run, "user", json.dumps({"operation": operation, "source": source, "arguments": redact(redact_tool_arguments(operation, arguments))}, ensure_ascii=False))
+        """外部 MCP 客户端调用 kubedoor_tool：每次调用建一个 MCP 会话（sessions.origin=mcp，网页默认不列出，
+        勾选「查看 MCP 请求」才看）。不管结果如何都写一条返回：成功、失败原因；要批准的由批准 / 拒绝
+        （finish_mcp）或停止（Runtime.cancel）补写。以前只有成功写结果，其余情况网页上只看得到请求。"""
+        session = await self.new_session(identity, f"MCP · {operation}", origin="mcp")
+        request = json.dumps({"operation": operation, "source": source, "arguments": redact(redact_tool_arguments(operation, arguments))}, ensure_ascii=False)
+        try:
+            run, _ = await self.new_run(identity, session["id"], scope, origin="mcp")
+        except Exception as exc:
+            # 建任务前就失败（对集群没有权限、集群未登记等）：照样留下请求和失败原因，不留空会话
+            orphan = {"session_id": session["id"], "id": None, "scope": scope}
+            await self.store.message(orphan, "user", request)
+            await self.store.message(orphan, "assistant", f"调用失败：{self._mcp_failure_reason(exc)}")
+            raise
+        await self.store.message(run, "user", request)
         ctx = RunContext(run, identity)
         try:
             result = await self.gateway.invoke(ctx, operation, arguments, source, mcp=True)
-            message = await self.store.message(run, "assistant", json.dumps(result, ensure_ascii=False), [result])
-            await self.store.event(run["id"], "message", message)
-            await self.store.status(run["id"], "completed")
-            await self.store.event(run["id"], "done", {"status": "completed"})
+            await self._mcp_reply(run, operation, source, arguments, result, "completed")
             return result
         except PendingAction as pending:
             await self.store.event(run["id"], "approval", pending.action)
             await self.store.status(run["id"], "waiting_approval")
             return {"success": False, "pending": True, "action_id": pending.action["action_id"], "run_id": run["id"], "session_id": session["id"], "preview": pending.action,
                     "browserlink": f"/#/monit/overview?ai_session={session['id']}&ai_run={run['id']}"}
-        except Exception:
-            await self.store.status(run["id"], "failed")
-            await self.store.event(run["id"], "done", {"status": "failed"})
+        except Exception as exc:
+            reason = self._mcp_failure_reason(exc)
+            failed = {"success": False, "error": {"code": getattr(exc, "code", "tool_failed"), "message": reason}}
+            await self._mcp_reply(run, operation, source, arguments, failed, "failed", reason)
             raise
         finally:
             await self.gateway.close_context(ctx)

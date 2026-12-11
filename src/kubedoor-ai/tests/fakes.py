@@ -19,7 +19,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
-from kubedoor_ai.domain import redact
+from kubedoor_ai.domain import AIError, redact
 from kubedoor_ai.models import KubeDoorChatDeepSeek
 from kubedoor_ai.permissions import OP_NAMES
 
@@ -116,7 +116,80 @@ class FakeStore:
         self.statuses = []
         self.usage = {}
         self.cancelled = False
+        self.cancelled_runs = set()   # Runtime.cancel 请求停止过的任务（cancel_requested=true）
+        self.run_states = {}          # 任务 id → 最后一次写入的状态（status / finish_turn / promote）
         self.mcp_servers = {}   # 用户接入的外部 MCP：id → kubedoor_ai_mcp_servers 的一行
+        self.steers = []        # 运行中补充：kubedoor_ai_messages 里 kind='steer' 的行
+
+    # ---- 运行中补充（Store.claim_steers / finish_turn / promote_steers / drop_steers 的内存版）----
+
+    def queue_steer(self, run, content, mid=None, queued_at="2026-12-11T02:23:45+00:00"):
+        """测试辅助：放一条排队中的补充，相当于 POST /runs/{rid}/messages 之后。"""
+        row = {"id": mid or str(uuid.uuid4()), "session_id": run["session_id"], "run_id": run["id"], "role": "user",
+               "content": content, "scope": run.get("scope"), "tools": None, "memories": [], "reasoning": [],
+               "kind": "steer", "steer_state": "queued", "queued_at": queued_at, "created_at": queued_at}
+        self.steers.append(row)
+        return copy.deepcopy(row)
+
+    def stop_requested(self, rid):
+        return self.cancelled or rid in self.cancelled_runs
+
+    def _assigned_actions(self):
+        return {str(tool.get("action_id") or tool.get("id")) for message in self.messages
+                for tool in (message.get("tools") or []) if isinstance(tool, dict)}
+
+    async def claim_steers(self, run, segment=None):
+        queued = [row for row in self.steers if row["run_id"] == run["id"] and row["steer_state"] == "queued"]
+        if not queued:
+            return None, []
+        saved = None
+        if segment is not None:
+            assigned = self._assigned_actions()
+            tools = [a for a in self.actions.values() if str(a["id"]) not in assigned]
+            if (segment.get("content") or "").strip() or tools or segment.get("reasoning"):
+                saved = await self.message(run, "assistant", segment.get("content") or "", tools, reasoning=segment.get("reasoning"))
+        for row in queued:
+            row["steer_state"] = "delivered"
+            self.messages.append(copy.deepcopy(row))
+        return saved, copy.deepcopy(queued)
+
+    def _promote(self, run):
+        """Store._promote：第一条补充改成新任务的提问（id 不变，内容按发送顺序用空行连接），其余删除。"""
+        queued = [row for row in self.steers if row["run_id"] == run["id"] and row["steer_state"] == "queued"]
+        if not queued:
+            return None
+        new_run = {"id": str(uuid.uuid4()), "session_id": run["session_id"], "username": run.get("username", "operator"),
+                   "permission": run.get("permission", "rw"), "scope": copy.deepcopy(run.get("scope")),
+                   "skill_ids": list(run.get("skill_ids") or []), "origin": "chat", "status": "running",
+                   "rewindable": True, "usage": None, "event_seq": 0, "cancel_requested": False}
+        question = {**queued[0], "run_id": new_run["id"], "kind": None, "steer_state": None, "queued_at": None,
+                    "content": "\n\n".join(row["content"] for row in queued)}
+        promoted = {row["id"] for row in queued}
+        self.steers = [row for row in self.steers if row["id"] not in promoted]
+        self.messages.append(copy.deepcopy(question))
+        self.run_states[new_run["id"]] = "running"
+        return {"run": new_run, "message": copy.deepcopy(question)}
+
+    async def finish_turn(self, run, switch_env=None, promote=True):
+        if self.stop_requested(run["id"]):
+            return None
+        self.record_status(run["id"], "completed")   # 和真实的一样只在事务里改状态，事件由 run_graph 发
+        if not promote:
+            return {"next": None, "dropped": await self.drop_steers(run)}
+        return {"next": self._promote(run), "dropped": []}
+
+    async def promote_steers(self, run):
+        if self.run_states.get(run["id"]) in ("running", "waiting_approval"):
+            raise AIError("这一轮还没有停下来，请稍后再试", 409, "run_active")
+        return self._promote(run)
+
+    async def drop_steers(self, run):
+        ids = []
+        for row in self.steers:
+            if row["run_id"] == run["id"] and row["steer_state"] == "queued":
+                row["steer_state"] = "dropped"
+                ids.append(row["id"])
+        return ids
 
     async def connection(self, env):
         return None
@@ -125,8 +198,20 @@ class FakeStore:
         if "FROM kubedoor_ai_mcp_servers" in sql:
             row = self.mcp_servers.get(args[0])
             return copy.deepcopy(row) if row and row["username"] == args[1] else None
+        if "SET cancel_requested=true" in sql:
+            # Runtime.cancel：带状态条件时只停还在进行中的任务
+            if ("status IN ('running','waiting_approval')" in sql
+                    and self.run_states.get(args[0]) in ("completed", "failed", "cancelled")):
+                return None
+            self.cancelled_runs.add(args[0])
+            return {"id": args[0]}
+        if sql.startswith("SELECT status,cancel_requested FROM kubedoor_ai_runs"):
+            return {"status": self.run_states.get(args[0], "running"), "cancel_requested": self.stop_requested(args[0])}
+        if sql.startswith("SELECT status FROM kubedoor_ai_runs"):
+            state = self.run_states.get(args[0])
+            return {"status": state} if state else None
         if "cancel_requested" in sql:
-            return {"cancel_requested": self.cancelled}
+            return {"cancel_requested": self.stop_requested(args[0]) if args else self.cancelled}
         if "state='unknown'" in sql:
             return next((a for a in self.actions.values() if a["state"] == "unknown" and not a["read_only"]
                          and ("source<>'mcp'" not in sql or a["source"] != "mcp")), None)
@@ -166,8 +251,13 @@ class FakeStore:
     async def event(self, rid, kind, data):
         self.events.append({"seq": len(self.events) + 1, "type": kind, "data": redact(copy.deepcopy(data))})
 
-    async def status(self, rid, status, error=None):
+    def record_status(self, rid, status, error=None):
+        """任务状态改了（Store.status，或 finish_turn 在事务里改的）：子类在这里同步自己的任务表"""
         self.statuses.append(status)
+        self.run_states[rid] = status
+
+    async def status(self, rid, status, error=None):
+        self.record_status(rid, status, error)
         await self.event(rid, "status", {"status": status})
 
     async def message(self, run, role, content, tools=None, memories=None, reasoning=None):
@@ -181,6 +271,10 @@ class FakeStore:
             # 本轮目录（AND enabled）按创建顺序；缓存都当作还没过期
             rows = [row for row in self.mcp_servers.values() if row["username"] == args[0] and (row["enabled"] or "AND enabled" not in sql)]
             return copy.deepcopy([{**row, "stale": False} for row in sorted(rows, key=lambda row: row["created_at"])])
+        if "NOT EXISTS" in sql and "FROM kubedoor_ai_actions a" in sql:
+            # storage.UNASSIGNED_ACTIONS：已经随前面那段消息保存过的工具卡片不再重复
+            assigned = self._assigned_actions()
+            return copy.deepcopy([a for a in self.actions.values() if str(a["id"]) not in assigned])
         return copy.deepcopy(list(self.actions.values()))
 
 

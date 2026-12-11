@@ -110,14 +110,17 @@ async def test_real_agent_lists_only_effective_skills_and_reloads_when_the_selec
     try:
         first = context(["kubedoor-k8s"], id="run-1", _effective_skill_ids=["kubedoor-visual", "kubedoor-k8s"])
         graph = h.runtime.graph(first, PROVIDER)
-        # 主 Agent 和子 Agent 的中间件列表里都有过滤器；图里的顺序：Skills 加载 → 过滤 → pin → 模型
+        # 主 Agent 和子 Agent 的中间件列表里都有过滤器；图里的顺序：Skills 加载 → 过滤 →（运行中补充）→ pin → 模型
         assert sum(isinstance(m, SkillFilterMiddleware) for m in captured["middleware"]) == 1
         assert sum(isinstance(m, SkillFilterMiddleware) for m in captured["subagents"][0]["middleware"]) == 1
         edges = set(graph.builder.edges)
         assert ("SkillFilterMiddleware.before_agent", "SkillsMiddleware.before_agent") in edges
         assert ("SkillsMiddleware.before_agent", "SkillFilterMiddleware.before_model") in edges
-        assert ("SkillFilterMiddleware.before_model", "SkillsMiddleware.before_model") in edges
+        # 补充只挂主 Agent，夹在过滤和 pin 之间，不改变「先过滤再渲染」的顺序
+        assert ("SkillFilterMiddleware.before_model", "SteeringMiddleware.before_model") in edges
+        assert ("SteeringMiddleware.before_model", "SkillsMiddleware.before_model") in edges
         assert ("SkillsMiddleware.before_model", "model") in edges
+        assert not any(type(m).__name__ == "SteeringMiddleware" for m in captured["subagents"][0]["middleware"])
 
         await h.runtime.run_graph(first, PROVIDER, "你好", None)
         system = text(h.model.payloads[0]["messages"][0]["content"])

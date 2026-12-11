@@ -263,3 +263,33 @@ async def test_connected_mcp_servers_only_change_the_turn_context(monkeypatch):
         assert "用户接入的 MCP：" not in [m["content"] for m in other[0]["messages"] if m["role"] == "user"][-1]
     finally:
         await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_steer_appends_one_user_message_and_never_rewrites_the_sent_prefix(monkeypatch):
+    """运行中补充（网页 AI 执行中发的消息）：只在工具结果之后追加一条用户消息，不带本轮上下文块；
+    这一轮后面的请求、下一轮的请求都只是继续追加，system / tools 不变"""
+    harness = Harness([inventory("call-1"), answer("按补充只看了 demo"), answer("好的")], monkeypatch)
+
+    async def execute(ctx, action):
+        harness.store.queue_steer(ctx.run, "只看 demo 命名空间")
+        ctx.steer_pending = True
+        return {"success": True, "data": {"replicas": 3}}
+
+    harness.gateway.execute_action = AsyncMock(side_effect=execute)
+    try:
+        steered = await harness.turn("session-a", "run-1", "查询资源", FIRST_TIME)
+        later = await harness.turn("session-a", "run-2", "谢谢", SECOND_TIME)
+        payloads = steered + later
+        assert len(steered) == 2 and len(later) == 1
+        assert {dumps(p["messages"][0]) for p in payloads} == {dumps(payloads[0]["messages"][0])}
+        assert {dumps(p["tools"]) for p in payloads} == {dumps(payloads[0]["tools"])}
+        for previous, current in zip(payloads, payloads[1:]):
+            assert_appends(previous, current)
+        users = [m["content"] for m in later[0]["messages"] if m["role"] == "user"]
+        assert len(users) == 3 and users[1].startswith("[用户在你执行过程中补充 · 北京时间 ")
+        # 补充不带上下文块，上下文块只在每轮开头的提问里
+        assert "<kubedoor_turn_context>" not in users[1]
+        assert users[0].startswith("<kubedoor_turn_context>\n") and users[2].startswith("<kubedoor_turn_context>\n")
+    finally:
+        await harness.close()

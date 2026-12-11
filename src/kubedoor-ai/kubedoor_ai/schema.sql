@@ -333,3 +333,20 @@ CREATE TABLE IF NOT EXISTS kubedoor_ai_session_tags (
     PRIMARY KEY (session_id, tag)
 );
 CREATE INDEX IF NOT EXISTS kubedoor_ai_session_tags_tag ON kubedoor_ai_session_tags(tag);
+
+-- 会话来源：chat = 网页对话（含批量执行的独立会话），mcp = 外部 MCP 客户端调用（Service.mcp_call 每次调用建一个）。
+-- 会话列表和搜索按它过滤（网页左下角「查看 MCP 请求」）。第一次加列时按任务的 origin 回填旧数据，只执行一次
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                 AND table_name = 'kubedoor_ai_sessions' AND column_name = 'origin') THEN
+    ALTER TABLE kubedoor_ai_sessions ADD COLUMN origin text NOT NULL DEFAULT 'chat';
+    UPDATE kubedoor_ai_sessions s SET origin = 'mcp'
+     WHERE EXISTS (SELECT 1 FROM kubedoor_ai_runs r WHERE r.session_id = s.id AND r.origin = 'mcp');
+  END IF;
+END $$;
+-- 运行中补充（网页 AI 执行中发的消息）：kind='steer'；steer_state queued=排队中 / delivered=已交给 AI /
+-- dropped=未送达（停止、失败、服务重启）；queued_at 是发送时间。送达时 created_at 改成送达时间：消息按 created_at
+-- 排序，送达后的位置就是 AI 看到它的位置。领取按 session_id + run_id 查，走 kubedoor_ai_messages_session，不另建索引
+ALTER TABLE kubedoor_ai_messages ADD COLUMN IF NOT EXISTS kind text;
+ALTER TABLE kubedoor_ai_messages ADD COLUMN IF NOT EXISTS steer_state text;
+ALTER TABLE kubedoor_ai_messages ADD COLUMN IF NOT EXISTS queued_at timestamptz;

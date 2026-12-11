@@ -228,6 +228,47 @@ test("thumbs up submits immediately, emits the server feedback and a second clic
   assert.equal(state.feedback.rating, 1);
 });
 
+test("savedFeedback：后端直接返回反馈那一行，旧约定包在 feedback 里的也认", () => {
+  const row = { id: "f1", message_id: "m1", rating: -1, reason: "wrong_tool" };
+  assert.deepEqual(api.savedFeedback(row), row);
+  assert.deepEqual(
+    api.savedFeedback({ success: true, feedback: { rating: 1 } }),
+    { rating: 1 }
+  );
+  assert.equal(api.savedFeedback({ success: true }), null);
+  assert.equal(api.savedFeedback({ rating: 2 }), null);
+  assert.equal(api.savedFeedback(null), null);
+});
+
+test("后端直接返回反馈那一行（真实格式）：照样回传给父组件，按钮能高亮，再点是取消", async t => {
+  reset((method, url) =>
+    url.endsWith("/feedback") && method === "post"
+      ? {
+          id: "f1",
+          session_id: "s1",
+          message_id: "m1",
+          username: "ops",
+          rating: 1,
+          reason: null,
+          comment: null
+        }
+      : { success: true }
+  );
+  const { state, view, events } = mount(t, "AIMessageFeedback.vue", {
+    messageId: "m1",
+    feedback: null
+  });
+  await view.toggle(1);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].rating, 1);
+  state.feedback = events[0];
+  await flush();
+  assert.equal(view.current.rating, 1);
+  await view.toggle(1);
+  assert.equal(requests[1].method, "delete");
+  assert.deepEqual(events[1], null);
+});
+
 test("thumbs down opens the reason panel, prefills an existing rating and submits reason + trimmed comment", async t => {
   reset(() => ({
     success: true,

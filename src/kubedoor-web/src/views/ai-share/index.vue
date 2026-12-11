@@ -216,6 +216,16 @@ onBeforeUnmount(() => {
                 }}</span
                 >{{ role(message).name }}</span
               >
+              <el-tag
+                v-if="message.role === 'user' && message.kind === 'steer'"
+                size="small"
+                type="info"
+                effect="plain"
+                disable-transitions
+                >{{
+                  message.steer_state === "dropped" ? "未送达" : "补充"
+                }}</el-tag
+              >
               <el-tag v-if="message.scope?.env" size="small" effect="plain">{{
                 message.scope.env
               }}</el-tag>

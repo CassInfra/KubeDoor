@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { useMediaQuery } from "@vueuse/core";
-import { ElMessage, ElMessageBox } from "element-plus";
+import { ElMessage, ElMessageBox, ElNotification } from "element-plus";
 import {
   ArrowDown,
   Close,
@@ -13,12 +13,24 @@ import { useUserStoreHook } from "@/store/modules/user";
 import {
   AI_BATCH_DEFAULT_CONCURRENCY,
   CONTEXT_HINT_RATIO,
+  aiActivity,
+  aiActivityLabel,
   aiRoleLabel,
+  canReplaceLastTurn,
+  composerKey,
   contextShare,
   formatAIStatus,
+  formatJsonContent,
+  isSteerMessage,
   isTerminalRun,
+  lastQuestionIndex,
+  mcpMissingReplyText,
   normalizeAIMessages,
-  shareLink
+  parseMcpRequest,
+  prependInput,
+  shareLink,
+  steerNowStep,
+  steerStatusText
 } from "@/utils/ai";
 import { copyText } from "@/utils/clipboard";
 import {
@@ -28,6 +40,7 @@ import {
   type AIScope,
   type AIMessage,
   type AISession,
+  type AISessionOrigin,
   type AIMemoryDraft
 } from "@/api/ai";
 import AIScopeSelector from "./AIScopeSelector.vue";
@@ -178,6 +191,67 @@ const viewLoading = computed(() =>
 const viewReady = computed(() =>
   readOnlyActive.value ? !readOnlyLoading.value : ai.sessionReady
 );
+// 外部 MCP 的调用记录：只能查看和批准，不能继续提问
+const currentIsMcp = computed(() =>
+  readOnlyActive.value
+    ? readOnlySession.value?.origin === "mcp"
+    : ai.currentIsMcp
+);
+// 左下角「查看 MCP 请求」：会话列表、搜索、全量列表、导出都只向服务端要这一类
+const mcpView = computed({
+  get: () => ai.listOrigin === "mcp",
+  set: value => void switchListOrigin(value ? "mcp" : "chat")
+});
+async function switchListOrigin(origin: AISessionOrigin) {
+  await action(async () => {
+    // 只读视图里的会话不一定属于新视图
+    closeReadOnly();
+    await ai.setListOrigin(origin);
+  });
+}
+// MCP 调用记录的请求（{"operation","source","arguments"}）和旧格式的返回 JSON：只在 MCP 会话里解析
+const mcpRequests = computed(() => {
+  const map = new Map<string, ReturnType<typeof parseMcpRequest>>();
+  if (!currentIsMcp.value) return map;
+  for (const message of viewMessages.value)
+    if (message.role === "user") {
+      const parsed = parseMcpRequest(message.content);
+      if (parsed) map.set(message.id, parsed);
+    }
+  return map;
+});
+const mcpResults = computed(() => {
+  const map = new Map<string, string>();
+  if (!currentIsMcp.value) return map;
+  for (const message of viewMessages.value)
+    if (message.role === "assistant") {
+      const formatted = formatJsonContent(message.content);
+      if (formatted) map.set(message.id, formatted);
+    }
+  return map;
+});
+const prettyJson = (value: unknown) => {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+};
+// MCP 调用记录没有返回、也没有进行中的任务：说明原因（升级前的版本出错时不写结果）
+const mcpMissingReply = computed(() => {
+  if (!currentIsMcp.value || !viewReady.value) return "";
+  const list = viewMessages.value;
+  if (!list.length || list.some(message => message.role === "assistant"))
+    return "";
+  const session = readOnlyActive.value
+    ? readOnlySession.value
+    : ai.currentSession;
+  if (!readOnlyActive.value && ai.busy) return "";
+  const active = session?.active_run;
+  if (active && typeof active === "object" && !isTerminalRun(active.status))
+    return "";
+  return mcpMissingReplyText(session?.last_run);
+});
 // 全量视图里自己新建的草稿不在服务端，放在最前面，新建会话后能立刻看到
 const baseList = computed(() =>
   allSessions.value
@@ -260,11 +334,111 @@ const canSend = computed(
     ai.sessionReady &&
     !operating.value &&
     !readOnlyActive.value &&
+    !currentIsMcp.value &&
     ai.configured &&
     (!independentMode.value || !ai.batchRunning) &&
     targetsAvailable.value &&
     ai.bootstrap?.enabled
 );
+// 当前会话的任务还在跑：输入框发的是补充，AI 在当前这批工具调用结束后读取
+const steering = computed(
+  () => !readOnlyActive.value && ai.busy && ai.canSteer
+);
+const canSteerInput = computed(
+  () => steering.value && !!input.value.trim() && !operating.value
+);
+const waitingApproval = computed(
+  () => aiActivity(ai.activeRun?.status) === "waiting_approval"
+);
+const inputDisabled = computed(
+  () =>
+    readOnlyActive.value ||
+    currentIsMcp.value ||
+    (ai.busy && !steering.value) ||
+    !ai.bootstrap?.enabled
+);
+const inputPlaceholder = computed(() => {
+  if (readOnlyActive.value) return "只读会话：只能查看，不能发送消息";
+  if (currentIsMcp.value)
+    return "MCP 请求记录：只能查看和批准，不能在这里继续提问";
+  if (steering.value)
+    return waitingApproval.value
+      ? "补充说明…（批准或拒绝后交给 AI）"
+      : "补充说明或修正方向…（Enter 发送，AI 在当前工具调用结束后读取）";
+  return "描述问题或操作要求…（Enter 发送，Shift + Enter 换行）";
+});
+/** 执行中补充：输入框清空，失败时放回；返回服务端是否收下了 */
+async function steer() {
+  if (!canSteerInput.value) return false;
+  const text = input.value;
+  input.value = "";
+  followBottom.value = true;
+  try {
+    return await ai.sendSteer(text);
+  } catch (reason) {
+    input.value = prependInput(input.value, text);
+    ElMessage.error(
+      redact(
+        reason instanceof Error ? reason.message : "补充发送失败，请稍后重试。"
+      )
+    );
+    return false;
+  }
+}
+// 排队区有等 AI 读取的补充：显示「立即发送」
+const hasQueuedSteer = computed(() =>
+  ai.queuedSteers.some(item => item.state === "queued")
+);
+// 立即发送的快捷键：Mac 上是 Cmd + Enter
+const steerNowKey = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  ? "⌘ + Enter"
+  : "Ctrl + Enter";
+/**
+ * 立即发送（排队区按钮、Ctrl + Enter）：打断 AI 当前的工作，马上用排队的补充开始新一轮，不弹确认。
+ * Ctrl + Enter 时输入框里的草稿先作为补充入队（同 Enter），服务端收下后再立即发送
+ */
+async function steerNow(withDraft: boolean) {
+  if (!steering.value || operating.value || ai.steeringNow) return;
+  const step = steerNowStep(withDraft ? input.value : "", ai.queuedSteers);
+  if (!step) return;
+  const runId = ai.activeRun?.id;
+  // 草稿没被收下（失败时已放回输入框；本轮刚好结束时它会在收尾后发出）或期间换了任务：不再立即发送
+  if (step === "enqueue" && (!(await steer()) || ai.activeRun?.id !== runId))
+    return;
+  if (!ai.canSteerNow) return;
+  try {
+    const notice = await ai.steerNow();
+    if (notice) ElMessage.warning(redact(notice));
+    followBottom.value = true;
+    await scrollToBottom(true);
+  } catch (reason) {
+    ElMessage.error(
+      redact(
+        reason instanceof Error ? reason.message : "立即发送失败，请稍后重试。"
+      )
+    );
+  }
+}
+/** 撤回还没交给 AI 的补充：内容放回输入框 */
+async function withdrawSteer(id: string) {
+  try {
+    const content = await ai.withdrawSteer(id);
+    if (content) input.value = prependInput(input.value, content);
+  } catch (reason) {
+    ElMessage.warning(
+      redact(
+        reason instanceof Error ? reason.message : "撤回失败，请稍后重试。"
+      )
+    );
+  }
+}
+function restoreDropped(id: string) {
+  const content = ai.takeDroppedSteer(id);
+  if (content) input.value = prependInput(input.value, content);
+}
+function restoreToInput(text: string) {
+  input.value = prependInput(input.value, text);
+}
 const runStatus = computed(() =>
   ai.activeRun ? formatAIStatus(ai.activeRun.status) : ""
 );
@@ -385,7 +559,8 @@ async function action(work: () => Promise<unknown>) {
   }
 }
 async function selectSession(session: AISession) {
-  if (ai.busy || operating.value) return;
+  // 当前会话在跑也能切走：它在后台继续执行
+  if (operating.value) return;
   showSessions.value = false;
   if (allSessions.value && isReadOnlySession(session)) {
     await openReadOnly(session);
@@ -445,7 +620,7 @@ async function loadAllSessions() {
   const generation = ++allGeneration;
   allLoading.value = true;
   try {
-    const result = await aiApi.sessions("", true);
+    const result = await aiApi.sessions("", true, ai.listOrigin);
     if (generation !== allGeneration) return;
     allList.value = result.sessions || [];
   } catch (reason) {
@@ -604,8 +779,12 @@ async function runSearch() {
   }
   searching.value = true;
   try {
-    // 全量视图下搜索所有用户的会话（含已删除）
-    const result = await aiApi.sessions(query, allSessions.value);
+    // 全量视图下搜索所有用户的会话（含已删除）；对话和 MCP 请求按左下角的勾选分开
+    const result = await aiApi.sessions(
+      query,
+      allSessions.value,
+      ai.listOrigin
+    );
     if (generation === searchGeneration)
       searchResults.value = result.sessions || [];
   } catch (reason) {
@@ -679,7 +858,20 @@ watch(
 watch(readOnlyActive, value => {
   if (value) shareVisible.value = false;
 });
+// 对话 / MCP 请求视图切换（勾选框、链接打开 MCP 调用记录、新建会话都会改）：全量列表和搜索结果跟着重新要
+watch(
+  () => ai.listOrigin,
+  () => {
+    if (allSessions.value) void loadAllSessions();
+    if (sessionQuery.value.trim()) scheduleSearch(true);
+  }
+);
 const listedSessions = computed(() => searchResults.value ?? baseList.value);
+// 会话列表徽标：执行中 / 待批准（当前会话看事件流，其它会话看后台轮询，再退回列表快照）
+const activityText = (session: AISession) => {
+  const activity = ai.activityOf(session);
+  return activity ? aiActivityLabel(activity) : "";
+};
 const sessionTitle = (session: AISession) =>
   `${session.title || "新会话"}${
     session.deleted_at
@@ -691,10 +883,11 @@ const sessionTitle = (session: AISession) =>
           : ""
   }${allSessions.value && session.username ? ` · ${session.username}` : ""}`;
 
-// 重新生成 / 编辑后重发：只针对最后一轮，服务端会再检查这一轮能不能替换
+// 重新生成 / 编辑后重发：只针对最后一轮，服务端会再检查这一轮能不能替换。
+// 执行中补充不算提问；这一轮有已经交给 AI 的补充时不能替换（会把补充丢掉）
 const editing = ref(false);
-const lastUser = computed(() =>
-  [...viewMessages.value].reverse().find(item => item.role === "user")
+const lastUser = computed(
+  () => viewMessages.value[lastQuestionIndex(viewMessages.value)]
 );
 const lastAssistant = computed(() => {
   const last = viewMessages.value.at(-1);
@@ -702,12 +895,12 @@ const lastAssistant = computed(() => {
 });
 const canReplace = computed(
   () =>
-    !!lastUser.value &&
-    !!lastAssistant.value &&
+    canReplaceLastTurn(viewMessages.value) &&
     !ai.busy &&
     ai.sessionReady &&
     !operating.value &&
     !readOnlyActive.value &&
+    !currentIsMcp.value &&
     ai.configured &&
     !!ai.sessionId &&
     !selectedSession.value?.draft
@@ -748,11 +941,57 @@ watch(
   },
   { immediate: true }
 );
-function keydown(event: KeyboardEvent) {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    void send();
+// 本轮结束时没赶上的补充没能作为新一轮发出（会话已切换或发送失败）：放回输入框，已输入的内容保留在后面
+watch(
+  () => ai.restoredInput,
+  value => {
+    if (!value) return;
+    input.value = prependInput(input.value, value);
+    ai.restoredInput = "";
+  },
+  { immediate: true }
+);
+// 后台会话的提醒（结束、等待批准、自动批准）：点通知打开对话框并切到那个会话
+watch(
+  () => ai.notices.length,
+  length => {
+    if (!length) return;
+    for (const notice of ai.takeNotices()) {
+      ElNotification({
+        title: "花折 AI",
+        message: redact(notice.message),
+        type: notice.type,
+        position: "bottom-right",
+        // 抬到输入区上方，不挡住「补充 / 停止 / 发送」按钮
+        offset: 180,
+        duration: 6000,
+        onClick: () => void openNoticeSession(notice.sessionId)
+      });
+    }
+  },
+  { immediate: true }
+);
+async function openNoticeSession(id: string) {
+  ai.visible = true;
+  if (operating.value || (id === ai.sessionId && !readOnlyActive.value)) return;
+  closeReadOnly();
+  try {
+    await ai.selectSession(id);
+    followBottom.value = true;
+    await scrollToBottom(true);
+  } catch (reason) {
+    ElMessage.error(
+      redact(reason instanceof Error ? reason.message : "打开会话失败")
+    );
   }
+}
+// Enter 发送 / 补充，Shift + Enter 换行；Ctrl + Enter（Mac 上 Cmd + Enter）在可补充时立即发送
+function keydown(event: KeyboardEvent) {
+  const key = composerKey(event, steering.value);
+  if (!key) return;
+  event.preventDefault();
+  if (key === "steer-now") void steerNow(true);
+  else void (steering.value ? steer() : send());
 }
 async function refresh() {
   await action(async () => {
@@ -1107,8 +1346,9 @@ watch(
           <el-button
             type="primary"
             plain
-            :disabled="ai.busy || operating"
+            :disabled="operating"
             class="new-session"
+            title="当前会话在执行时也可以新建，它会在后台继续"
             @click="newSession"
             >＋ 新建会话</el-button
           >
@@ -1132,7 +1372,7 @@ watch(
                   deleted: !!session.deleted_at
                 }
               ]"
-              :disabled="ai.busy || operating"
+              :disabled="operating"
               :title="sessionTitle(session)"
               @click="selectSession(session)"
             >
@@ -1145,11 +1385,25 @@ watch(
                   >{{ session.title || "新会话" }}</span
                 >
                 <el-tag
+                  v-if="activityText(session)"
+                  class="activity-tag"
+                  size="small"
+                  :type="
+                    ai.activityOf(session) === 'waiting_approval'
+                      ? 'warning'
+                      : 'primary'
+                  "
+                  effect="plain"
+                  disable-transitions
+                  >{{ activityText(session) }}</el-tag
+                >
+                <el-tag
                   v-if="session.deleted_at"
                   class="deleted-tag"
                   size="small"
                   type="info"
                   effect="plain"
+                  disable-transitions
                   >已删除</el-tag
                 >
               </span>
@@ -1174,9 +1428,11 @@ watch(
               {{
                 searchResults
                   ? "没有找到相关的会话。"
-                  : allSessions
-                    ? "没有找到会话。"
-                    : "新建会话，开始处理集群问题。"
+                  : mcpView
+                    ? "没有 MCP 请求记录。"
+                    : allSessions
+                      ? "没有找到会话。"
+                      : "新建会话，开始处理集群问题。"
               }}
             </p>
           </div>
@@ -1190,7 +1446,7 @@ watch(
             >
             <el-button
               size="small"
-              :disabled="!ai.bootstrap?.username || ai.busy || operating"
+              :disabled="!ai.bootstrap?.username || operating"
               title="选择会话导出复盘包（一次最多 50 个）"
               @click="listExportVisible = true"
               >导出</el-button
@@ -1208,15 +1464,26 @@ watch(
               >{{ purgeTarget ? "彻底删除" : "删除" }}</el-button
             >
           </div>
-          <!-- 系统管理员视图：含已软删除的会话；勾选后才能多选集群、批量执行和给他人会话改名 -->
-          <el-checkbox
-            v-if="isAdmin"
-            v-model="allSessions"
-            class="all-sessions"
-            size="small"
-            title="显示所有用户的会话（含已删除），并启用集群多选、批量执行和他人会话改名"
-            >系统管理员视图</el-checkbox
-          >
+          <div class="sidebar-checks">
+            <!-- 外部 MCP 客户端每调用一次花折 MCP 就有一条记录：默认不拉，勾上后只拉这一类（服务端过滤） -->
+            <el-checkbox
+              v-model="mcpView"
+              class="mcp-view"
+              size="small"
+              :disabled="operating"
+              title="只显示外部 MCP 客户端调用花折 MCP 的记录（每次调用一条）；不勾选时只显示对话"
+              >查看 MCP 请求</el-checkbox
+            >
+            <!-- 系统管理员视图：含已软删除的会话；勾选后才能多选集群、批量执行和给他人会话改名 -->
+            <el-checkbox
+              v-if="isAdmin"
+              v-model="allSessions"
+              class="all-sessions"
+              size="small"
+              title="显示所有用户的会话（含已删除），并启用集群多选、批量执行和他人会话改名"
+              >系统管理员视图</el-checkbox
+            >
+          </div>
         </aside>
 
         <main class="conversation">
@@ -1238,6 +1505,14 @@ watch(
               >
             </template>
           </el-alert>
+          <el-alert
+            v-else-if="currentIsMcp"
+            class="readonly-alert"
+            type="info"
+            :closable="false"
+            show-icon
+            title="这是外部 MCP 客户端的调用记录（每次调用一条）。可以查看参数和结果；有待批准的操作时可以批准、拒绝或停止，不能在这里继续提问。"
+          />
           <div v-else class="context-section">
             <AIScopeSelector
               v-model:execution-mode="executionMode"
@@ -1395,7 +1670,8 @@ watch(
               :key="message.id"
               :class="[
                 'chat-message',
-                message.role === 'user' ? 'user-message' : 'assistant-message'
+                message.role === 'user' ? 'user-message' : 'assistant-message',
+                { 'steer-dropped': message.steer_state === 'dropped' }
               ]"
             >
               <div class="message-heading">
@@ -1406,9 +1682,25 @@ watch(
                   >{{ messageRoleName(message) }}</span
                 >
                 <el-tag
+                  v-if="isSteerMessage(message)"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                  disable-transitions
+                  :title="
+                    message.steer_state === 'dropped'
+                      ? '任务结束时还没交给 AI，AI 没有看到这条消息'
+                      : 'AI 执行过程中补充的消息，在它当时的位置交给了 AI'
+                  "
+                  >{{
+                    message.steer_state === "dropped" ? "未送达" : "补充"
+                  }}</el-tag
+                >
+                <el-tag
                   v-if="message.scope?.env"
                   size="small"
                   effect="plain"
+                  disable-transitions
                   :title="message.scope.envs?.join('、')"
                   >{{ scopeLabel(message.scope) }}</el-tag
                 >
@@ -1441,6 +1733,18 @@ watch(
                   @click="regenerate"
                   >重新生成</el-button
                 >
+                <el-button
+                  v-if="
+                    message.steer_state === 'dropped' &&
+                    !readOnlyActive &&
+                    !currentIsMcp
+                  "
+                  link
+                  size="small"
+                  title="把这条没送达的补充放回输入框"
+                  @click="restoreToInput(message.content)"
+                  >放回输入框</el-button
+                >
               </div>
               <AIMemoryAttachments
                 v-if="message.memories?.length"
@@ -1462,9 +1766,18 @@ watch(
                 @decide="decide"
               />
               <AIMarkdown
-                v-if="message.content && message.role === 'assistant'"
+                v-if="
+                  message.content &&
+                  message.role === 'assistant' &&
+                  !mcpResults.has(message.id)
+                "
                 :content="redact(message.content)"
               />
+              <!-- 旧版 MCP 调用记录把整段返回 JSON 放在正文：按 JSON 折叠显示，不当 Markdown 渲染 -->
+              <details v-if="mcpResults.has(message.id)" class="mcp-json">
+                <summary>返回结果</summary>
+                <pre>{{ redact(mcpResults.get(message.id) || "") }}</pre>
+              </details>
               <details
                 v-if="
                   message.role === 'assistant' &&
@@ -1486,9 +1799,32 @@ watch(
                 v-if="message.role === 'assistant' && message.content"
                 :message-id="message.id"
                 :feedback="message.feedback ?? null"
-                :disabled="readOnlyActive"
+                :disabled="
+                  readOnlyActive || (ai.busy && message === viewMessages.at(-1))
+                "
                 @update="value => (message.feedback = value)"
               />
+              <div v-else-if="mcpRequests.get(message.id)" class="mcp-request">
+                <div class="mcp-request-head">
+                  <span class="mcp-request-title"
+                    >MCP 请求 ·
+                    {{ mcpRequests.get(message.id)?.operation }}</span
+                  >
+                  <el-tag
+                    v-if="mcpRequests.get(message.id)?.source"
+                    size="small"
+                    effect="plain"
+                    disable-transitions
+                    >{{ mcpRequests.get(message.id)?.source }}</el-tag
+                  >
+                </div>
+                <details class="mcp-json">
+                  <summary>参数</summary>
+                  <pre>{{
+                    redact(prettyJson(mcpRequests.get(message.id)?.arguments))
+                  }}</pre>
+                </details>
+              </div>
               <div v-else-if="message.content" class="message-text">
                 {{ redact(message.content) }}
               </div>
@@ -1497,12 +1833,16 @@ watch(
                   message.role === 'assistant' &&
                   !readOnlyActive &&
                   ai.busy &&
-                  !message.tools?.length
+                  !message.tools?.length &&
+                  message === viewMessages.at(-1)
                 "
                 class="thinking"
                 >正在思考并检查集群…</span
               >
             </article>
+            <p v-if="mcpMissingReply" class="mcp-missing">
+              {{ redact(mcpMissingReply) }}
+            </p>
           </div>
 
           <div class="composer">
@@ -1526,6 +1866,56 @@ watch(
               >
               <el-button link size="small" @click="cancelEdit">取消</el-button>
             </div>
+            <!-- 执行中补充：还没交给 AI 的排在这里，送达后进入对话；「立即发送」打断本轮，用它们开始新一轮 -->
+            <div
+              v-if="!readOnlyActive && ai.queuedSteers.length"
+              class="steer-queue"
+              aria-label="排队中的补充"
+            >
+              <div class="steer-list">
+                <div
+                  v-for="item in ai.queuedSteers"
+                  :key="item.id"
+                  :class="['steer-item', `is-${item.state}`]"
+                >
+                  <span class="steer-text" :title="redact(item.content)">{{
+                    redact(item.content)
+                  }}</span>
+                  <span class="steer-state">{{
+                    steerStatusText(item.state, ai.activeRun?.status)
+                  }}</span>
+                  <el-button
+                    v-if="item.state === 'queued'"
+                    link
+                    size="small"
+                    :disabled="ai.steeringNow"
+                    title="撤回这条补充，内容放回输入框"
+                    @click="withdrawSteer(item.id)"
+                    >撤回</el-button
+                  >
+                  <el-button
+                    v-else-if="item.state === 'dropped'"
+                    link
+                    size="small"
+                    title="任务结束时还没交给 AI：放回输入框"
+                    @click="restoreDropped(item.id)"
+                    >放回输入框</el-button
+                  >
+                </div>
+              </div>
+              <el-button
+                v-if="hasQueuedSteer"
+                class="steer-now"
+                type="primary"
+                plain
+                size="small"
+                :loading="ai.steeringNow"
+                :disabled="!ai.canSteerNow || operating"
+                :title="`打断 AI 当前的工作，马上用排队的补充开始新一轮（${steerNowKey}）`"
+                @click="steerNow(false)"
+                >立即发送</el-button
+              >
+            </div>
             <div v-if="!readOnlyActive && !viewReady" class="stream-notice">
               正在核验会话状态，可继续输入或切换；核验完成后可发送和审批。
             </div>
@@ -1540,21 +1930,15 @@ watch(
                   ai.streamState === "reconnecting" ? " · 正在重连" : ""
                 }}</span
               >
-              <span class="run-hint"
-                >关闭弹框后继续执行；切换集群或会话前请停止当前轮次。</span
-              >
+              <span class="run-hint">切换会话后在后台继续执行</span>
             </div>
             <el-input
               v-model="input"
               type="textarea"
               :autosize="{ minRows: 2, maxRows: 5 }"
               maxlength="30000"
-              :placeholder="
-                readOnlyActive
-                  ? '只读会话：只能查看，不能发送消息'
-                  : '描述问题或操作要求…（Enter 发送，Shift + Enter 换行）'
-              "
-              :disabled="readOnlyActive || ai.busy || !ai.bootstrap.enabled"
+              :placeholder="inputPlaceholder"
+              :disabled="inputDisabled"
               @keydown="keydown"
             />
             <div class="composer-actions">
@@ -1628,15 +2012,28 @@ watch(
                       </el-dropdown-menu>
                     </template>
                   </el-dropdown>
-                  <el-button
-                    v-if="ai.busy"
-                    type="danger"
-                    plain
-                    :loading="ai.cancelling"
-                    :disabled="!!ai.deciding"
-                    @click="action(() => ai.cancel())"
-                    >停止</el-button
-                  >
+                  <template v-if="ai.busy">
+                    <el-button
+                      v-if="steering"
+                      type="primary"
+                      :disabled="!canSteerInput"
+                      :title="
+                        waitingApproval
+                          ? '补充交给 AI：批准或拒绝之后 AI 才读取'
+                          : '补充交给 AI：当前这批工具调用结束后 AI 就会读取，不打断执行'
+                      "
+                      @click="steer"
+                      >补充</el-button
+                    >
+                    <el-button
+                      type="danger"
+                      plain
+                      :loading="ai.cancelling"
+                      :disabled="!!ai.deciding || ai.steeringNow"
+                      @click="action(() => ai.cancel())"
+                      >停止</el-button
+                    >
+                  </template>
                   <el-button
                     v-else
                     type="primary"
@@ -1699,6 +2096,7 @@ watch(
     <AISessionListExportDialog
       v-model="listExportVisible"
       :all="allSessions"
+      :origin="ai.listOrigin"
       :user-names="userNames"
       :current-name="meName"
       :current-username="meUsername"
@@ -1912,9 +2310,17 @@ watch(
   margin-top: 10px;
 }
 
-.all-sessions {
-  height: 28px;
+.sidebar-checks {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
   margin-top: 8px;
+}
+
+.all-sessions,
+.mcp-view {
+  height: 28px;
+  margin-right: 0;
 }
 
 .session-list {
@@ -1953,7 +2359,8 @@ watch(
   white-space: nowrap;
 }
 
-.deleted-tag {
+.deleted-tag,
+.activity-tag {
   flex-shrink: 0;
   height: 18px;
   padding: 0 5px;
@@ -2317,6 +2724,57 @@ watch(
   color: var(--el-text-color-secondary);
 }
 
+// 任务结束时还没交给 AI 的补充：弱化显示
+.chat-message.steer-dropped {
+  opacity: 0.6;
+}
+
+// 外部 MCP 调用记录：请求的操作名、来源和折叠的参数 / 旧格式返回 JSON
+.mcp-request-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.mcp-request-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.mcp-json {
+  margin: 0 0 10px;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+}
+
+.mcp-json summary {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mcp-json pre {
+  max-height: 420px;
+  padding: 0 10px 8px;
+  margin: 0;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.mcp-missing {
+  font-size: 13px;
+  color: var(--el-color-warning);
+}
+
 .composer {
   padding: 12px 18px 0;
   border-top: 1px solid var(--el-border-color-lighter);
@@ -2431,6 +2889,59 @@ watch(
   margin-bottom: 8px;
   font-size: 12px;
   color: var(--el-color-primary);
+}
+
+// 执行中补充的排队区：灰色小气泡，最多两行；「立即发送」在右下角，列表多了只滚动列表
+.steer-queue {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-bottom: 10px;
+}
+
+.steer-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.steer-now {
+  flex-shrink: 0;
+}
+
+.steer-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+}
+
+.steer-text {
+  display: -webkit-box;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.steer-state {
+  flex-shrink: 0;
+  color: var(--el-text-color-secondary);
+}
+
+.steer-item.is-dropped .steer-state {
+  color: var(--el-color-warning);
 }
 
 .run-notice {

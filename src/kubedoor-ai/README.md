@@ -85,6 +85,65 @@ DeepSeek 默认启用思考模式（强度 high）。模型设置里的「思考
 会话列表上方可以搜索：按标题和消息内容匹配本人的网页会话（`GET /api/ai/sessions?q=`，最多 50 个），
 结果显示最近一条命中消息的片段。
 
+会话分两种来源（`kubedoor_ai_sessions.origin`）：`chat` 是网页对话（含管理员批量执行的独立会话），`mcp` 是
+外部 MCP 客户端调用花折 MCP（`Service.mcp_call`，每次调用一个会话）。列表和搜索都带 `origin` 参数，缺省只返回
+`chat`，`origin=mcp` 只返回 MCP 调用（网页左下角「查看 MCP 请求」），在库里过滤、不让前端拿全量再筛；
+`all=1`（管理员看所有人）同样按它过滤。升级时第一次加这一列会按任务的 `origin` 把旧的 MCP 会话回填出来（只回填一次）。
+列表每项带 `active_status`（running / waiting_approval / null）和 `active_run_id`，前端标「执行中」「待批准」。
+
+几个会话可以同时跑：切走的会话在服务端继续执行，切回来按事件序号接上。前端在有会话切到后台时每 3 秒查
+`GET /api/ai/sessions/active`（本人网页会话里进行中的任务，含 MCP 发起的），跑完或等待批准时提示；勾了
+「自动批准执行」的，后台会话的待批准操作也由前端读 `GET /api/ai/runs/{id}`（状态和 `pending_actions`）后
+批准，外部 MCP 发起的仍然永不自动批准。每个会话同时只有一个进行中的任务（部分唯一索引
+`kubedoor_ai_one_active_run`），同时进行的会话数不设上限。
+
+**运行中补充**（类似 Claude Code 执行中按 Enter 排队）：网页对话执行中（或等待批准时）可以继续发消息，
+`POST /api/ai/runs/{id}/messages`（`{id: 前端生成的 uuid, message}`，同一个 id 重试原样返回）。只收本人、网页对话、
+进行中且没请求停止的任务（否则 409 `run_finished`，前端等这一轮结束后改成正常发送；企微和 MCP 的任务 400
+`steer_unsupported`），每个任务最多排队 10 条（409 `too_many_queued`）。补充存在 `kubedoor_ai_messages`
+（`kind='steer'`，`steer_state` queued → delivered / dropped，`queued_at` 是发送时间），还没交给 AI 的可以撤回
+（`DELETE /api/ai/runs/{id}/messages/{mid}`，已送达 409 `steer_delivered`）。
+
+- 交给 AI 的时机：主 Agent 下一次调模型之前（`runtime.SteeringMiddleware`，这时当前这批工具调用都已结束），
+  作为一条用户消息追加进对话：`[用户在你执行过程中补充 · 北京时间 <发送时间>]` + 正文，几条一起到的合成一条、
+  块之间空一行，id 是 `steer-<第一条补充的 id>`，不带本轮上下文块。等待批准时发的，批准或拒绝后恢复执行时交给 AI。
+  子 Agent 不注入，主 Agent 等子 Agent 返回后就能看到。
+- 交出补充时把这之前的输出落成一条助手消息（这段的文字、思考和工具卡片），补充的 `created_at` 改成送达时间、
+  排在这条之后，刷新后看到的顺序和当时一致；之后的回答只带后来的工具卡片（`storage.UNASSIGNED_ACTIONS`）。
+- 这一轮结束时还没交出去的（模型已经在写最终回答、没有下一次调模型了）：本轮照常结束，服务端用它们**开新的一轮**。
+  轮末一个事务（`Store.finish_turn`）：锁住任务行 → 改成 completed → 转成新一轮（`Store._promote`：新任务沿用会话、账号、
+  权限、范围、Skills 和提示词版本，`rewindable=true`；第一条补充改成新任务的提问，id 不变，内容是全部补充按发送顺序用空行
+  连接，排在旧任务最后一条消息之后，其余补充删除；先改旧任务再 INSERT 新任务，不撞 `kubedoor_ai_one_active_run`）。
+  旧任务的 `done` 带 `next_run_id`，本轮清理完后由 `Runtime.followup`（`Service.start_followup`）另起协程启动新任务。
+  收补充的接口锁同一行：要么补充先进、被带进新一轮，要么这一轮先完成、补充报 `run_finished`。
+- 立即发送：`POST /api/ai/runs/{id}/steer-now`（`{provider}`，和批准一样）打断当前这一轮，马上用排队的补充开新的一轮：
+  `Runtime.cancel(keep_steers=True)` 停下旧任务（cancelled，补一条「已打断，改为处理你的补充…」而不是「任务已停止」、动作
+  改成已取消，但排队的补充不标 dropped）
+  → 锁住旧任务行转成新一轮（`Store.promote_steers`）→ `start_followup`；返回 `{run_id, status, message}`（`message` 是新
+  提问那一行）。404 `not_found`、400 `steer_unsupported`、409 `run_finished`（已结束或已请求停止）、409 `nothing_queued`
+  （没有排队的补充，不会停止这一轮；停止期间被撤回时旧任务已经停了）、409 `run_active`（会话里已经有别的进行中任务，
+  补充标成 dropped）；模型配置有问题时在停止之前报错。旧任务的 done(cancelled) 由停止发出，不额外发事件。
+- `start_followup` 和 `new_run` 一样准备本轮上下文（来源能力、网络架构摘要、用户接入的 MCP 目录、生效的 Skills），本轮
+  上下文块和检查点里的 `user-<新任务 id>` 由 `run_graph` 按新任务生成，usage、模型调用预算从零算。准备失败（对集群
+  没有权限了、master 不可用等）给新任务写一条说明、改成 failed（`error`、`done` 事件），不抛出；准备期间新任务已被停止的不启动。
+- 停止和收尾不交错：`Runtime.cancel` 只停 running / waiting_approval 的任务（已经结束的不改写，例如轮末刚改成 completed、
+  新一轮正在启动）；协程已经在收尾（`ctx.finalizing`：轮末，或停止 / 失败的处理中）时不再打断、等它写完；轮末收尾之前
+  已经请求停止的，`finish_turn` 锁住任务行时发现，按停止结束（最终回答已经保存，不再补「任务已停止」）。
+- 停止、失败、步数超限、服务重启时还没交出去的标成 dropped（立即发送停下的除外），先发 `steer_dropped` 再发 status / done。
+- SSE 事件：`steer_queued`（`{message}`）、`steer_withdrawn`（`{id}`）、`steer`（`{messages}`，送达；前面如果落了一段
+  会先发那段的 `message`）、`steer_dropped`（`{ids}`）。会话详情的消息不含排队中的补充，它们在 `active_run.queued`；
+  `active_run.resume_seq` 是最后一个 `steer` 事件的序号，前端恢复时从它之后重放，不重复显示已落库的段。
+- 有交给过 AI 的补充的那一轮不能重新生成 / 编辑（409 `turn_has_followups`，重做会丢掉补充）；补充开的新一轮是普通的一轮，
+  可以。导出时补充算在它所在的那一轮，内网 / 公网分享只显示交给了 AI 的补充。
+
+外部 MCP 调用的会话不管结果如何都写一条返回：成功（「调用成功」，或结果 `success=false` 时「调用失败：原因」）、
+工具报错（「调用失败：原因」，原因也记到任务的 `error`）、建任务前就失败（照样留下请求和原因，不留空会话）；
+要批准的由批准 / 拒绝（`finish_mcp`）或停止（`Runtime.cancel`）补写。正文一句话，参数和结果在工具卡片里（本任务的动作
+记录，没有动作记录时合成一张）。会话详情的 `last_run`（最近一个任务的 `id`、`status`、`error`、`origin`）给前端说明
+升级前那些只有请求的旧记录为什么没有返回。MCP 会话在网页上只读，不能继续提问（AI 没有这些调用的上下文）。
+网页对话等待批准时停止（没有在跑的协程），`Runtime.cancel` 同样补一条「任务已停止」（立即发送打断的是「已打断，改为处理
+你的补充」，`runtime.STEERED_NOTE`）带上工具卡片。
+
 最后一轮可以「重新生成」（同样的问题、集群范围和引用的记忆再问一次）或「编辑」后重发
 （`POST /api/ai/sessions/{id}/runs` 带 `replace_last: true`）。只能替换最后一轮，而且这一轮不能已经
 执行过修改操作（AI 会忘掉这次修改、可能重复执行），也不能触发过上下文压缩；升级前的旧轮次不支持。
@@ -432,7 +491,8 @@ kubedoor-ai 照常先测试连通再保存；`kubedoor_ai_connections.origin` �
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/ai/bootstrap` | 当前用户、集群连接能力、Skills、只读显示用的企微专用模型（`shared_model`，不含 Key），以及管理员是否已配置公网分享（`public_share_configured`） |
-| `/api/ai/sessions`、`/api/ai/sessions/{id}/runs` | 会话管理与创建运行 |
+| `/api/ai/sessions`、`/api/ai/sessions/{id}/runs` | 会话管理与创建运行；列表 / 搜索带 `origin`（`chat` 或 `mcp`，缺省 `chat`） |
+| `GET /api/ai/sessions/active` | 本人网页会话里进行中的任务（后台会话提示、后台自动批准） |
 | `PUT /api/ai/sessions/{id}/share`、`GET /api/ai/shares/{code}` | 会话分享：本人开关（`{enabled}`）；任何登录用户凭分享码只读查看，规则见下文「会话分享」 |
 | `POST/DELETE /api/ai/sessions/{id}/public-share` | 公网分享：本人把当前会话发布成脱敏静态快照到 Cloudflare Workers / 取消；再次发布换新码 |
 | `GET/PUT /api/ai/public-share-config`、`POST /api/ai/public-share-config/test` | 管理员配置 Cloudflare（Account ID、API Token、Worker、KV、公网地址）；保存时自动创建 / 绑定 KV 并部署 Worker |
@@ -440,6 +500,9 @@ kubedoor-ai 照常先测试连通再保存；`kubedoor_ai_connections.origin` �
 | `GET/POST /api/ai/memories`、`GET/PATCH/DELETE /api/ai/memories/{id}` | 全局记忆分页查询、按需读取正文及版本检查后的管理 |
 | `POST /api/ai/sessions/{id}/memory-summary` | 生成本人会话的可编辑记忆草稿，保存前不写入全局库 |
 | `GET /api/ai/runs/{id}/events` | 标准 SSE，支持 `after`、`Last-Event-ID` 持久化重放 |
+| `GET /api/ai/runs/{id}` | 本人任务的状态和待批准操作（`pending_actions`） |
+| `POST /api/ai/runs/{id}/messages`、`DELETE /api/ai/runs/{id}/messages/{mid}` | 运行中补充、撤回还没交给 AI 的补充 |
+| `POST /api/ai/runs/{id}/steer-now` | 立即发送：打断当前这一轮，马上用排队的补充开新的一轮 |
 | `/api/ai/runs/{id}/decisions`、`/api/ai/runs/{id}/cancel` | 批准、拒绝与停止运行 |
 | `GET /api/ai/tools`、`POST /api/ai/tools/execute` | 查询目录与调用统一工具网关 |
 | `GET /api/ai/skills`、`GET /api/ai/skills/{id}` | 获取仓库内 Skills |
@@ -464,6 +527,7 @@ DeepAgents 加载仓库内 `skills/kubedoor-k8s`，Skills 文件只读；会话�
   （不显示 `replaced_at` 的轮次），进行中的轮次只返回 `active_run.status`。
 - 工具结果按查看人的集群权限：消息 `scope.env` 没有只读权限（或消息没有集群）时 `tools` 清空并标 `tools_hidden`；
   MCP 调用建的会话（`kubedoor_ai_runs.origin='mcp'`）正文本身就是工具参数和结果，一起清空。问答正文所有登录用户都能看。
+- 运行中补充只显示交给了 AI 的（`steer_state='delivered'`，消息带 `kind='steer'`），排队中、未送达的不给看分享的人。
 
 ### 公网分享（Cloudflare Workers）
 
@@ -633,7 +697,17 @@ DeepSeek 等模型的上下文缓存要求请求从第一个 token 起完整匹�
 - 「人员和AI权限与审批」的配置（权限表、审批列、命令清单）不进系统提示、工具描述和本轮上下文块：这些地方只写「修改是否需要批准由管理员配置」，
   不写某个工具「需批准」；改相关文字时 `runtime.py` 的系统提示、`gateway.tool_catalog()`、`catalogue.py`、`mcp.py` 一起看。
 - 每轮用户消息在检查点里的 id 固定为 `user-<run id>`，重新生成 / 编辑后重发靠它找到要删掉的那一轮，不要改这个格式；只有 `kubedoor_ai_runs.rewindable=true` 的 run 才有。
-- 守护测试：`tests/test_cache_stability.py`（按 DeepSeek 实际请求格式录制 payload，检查 system、tools、历史在轮次、会话、渠道、审批恢复之间逐字节稳定）、`tests/test_summarization.py`（摘要只让前缀变化一次）、`tests/test_runtime.py` 的检查点写入用例。这几组测试失败时先修代码，不要改断言。
+- 运行中补充（`SteeringMiddleware`）只在 `before_model` 时追加一条 `steer-<id>` 用户消息，不改已有历史、不带本轮上下文块；
+  `latest_turn_context` 往前找时跳过它，审批恢复时子 Agent 仍用本轮开头的块。中间件只在 `ctx.steer_pending` 时查库、
+  只从末尾往前看到最后一条用户消息；只挂主 Agent。多了这个 `before_model` 节点，主 Agent 每调一次模型约走 5 个图节点，
+  `recursion_limit` 相应放宽到 375，保证模型调用预算（60 次）比步数上限先到。
+- `kubedoor_ai_messages` 没有 run_id 索引：按任务查消息时同时带上 session_id（走 `kubedoor_ai_messages_session`），
+  `storage.UNASSIGNED_ACTIONS` 就是先按任务所在的会话缩小范围；只按 run_id 过滤会全表扫描。
+- 新建任务（`Service.new_run`、补充转成的新一轮 `Store._promote`）一定在会话里原来的任务改成终态之后 INSERT
+  （部分唯一索引 `kubedoor_ai_one_active_run`），同一事务里先 UPDATE 再 INSERT 可以。补充开的新一轮是另一个任务，
+  不要改回在同一个任务里续跑。`Runtime.cancel` 只停进行中的任务，已经在收尾的协程（`ctx.finalizing`）不打断，
+  新增的收尾步骤放在设置 `finalizing` 之后。
+- 守护测试：`tests/test_cache_stability.py`（按 DeepSeek 实际请求格式录制 payload，检查 system、tools、历史在轮次、会话、渠道、审批恢复、运行中补充之间逐字节稳定）、`tests/test_summarization.py`（摘要只让前缀变化一次）、`tests/test_runtime.py` 的检查点写入用例。这几组测试失败时先修代码，不要改断言。
 
 ## 测试
 

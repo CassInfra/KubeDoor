@@ -562,14 +562,26 @@ test("an old owner's send completion cannot unlock the new owner's pending submi
   assert.equal(h.calls.run[0].id, "bob-saved");
 });
 
-test("known active runs keep session switching and new drafts locked", async t => {
+test("active runs keep going in the background while switching sessions and starting new drafts", async t => {
   const h = await harness(t);
   await h.ai.send("run");
   const id = h.ai.sessionId;
+  const runId = h.ai.activeRun.id;
+  const stream = h.streams.at(-1);
   await h.ai.selectSession("other");
+  assert.equal(h.ai.sessionId, "other");
+  // 离开时断开事件流，任务在服务端继续，转成后台会话
+  assert.equal(stream.signal.aborted, true);
+  assert.equal(h.ai.backgroundRuns[id].run_id, runId);
+  assert.equal(h.ai.activityOf({ id }), "running");
+  assert.equal(h.ai.activityOf({ id: "other" }), null);
   await h.ai.createSession();
+  assert.match(h.ai.sessionId, /^draft:/);
+  assert.equal(h.ai.backgroundRuns[id].run_id, runId);
+  // 切回去：改由事件流跟踪，不再算后台
+  await h.ai.selectSession(id);
   assert.equal(h.ai.sessionId, id);
-  assert.equal(h.calls.detail.length, 0);
+  assert.equal(h.ai.backgroundRuns[id], undefined);
 });
 
 test("a new run resets old approval locks and late replies cannot unlock its current decision", async t => {

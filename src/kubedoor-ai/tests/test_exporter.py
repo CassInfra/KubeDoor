@@ -587,3 +587,33 @@ def test_enabled_skills_line_lists_selected_or_marks_builtin_only():
     # 一个都没勾：只剩内置的 visual，不再写「无」
     nothing = build_session_markdown(session(skill_ids=[]), messages(), [{**runs()[0], "skill_ids": []}], options=options)
     assert "- 启用的 Skills：无（仅内置 kubedoor-visual）" in nothing
+
+
+def steered_messages():
+    """一轮里执行中补充过：工具卡片随补充前那一段保存，补充之后的回答只带后来的工具；最后一条补充没送达。"""
+    return [
+        {"id": "m1", "run_id": "r1", "role": "user", "content": "查一下资源", "created_at": "2026-12-11T02:00:00+00:00"},
+        {"id": "m2", "run_id": "r1", "role": "assistant", "content": "", "created_at": "2026-12-11T02:00:10+00:00",
+         "tools": [{"action_id": "a1", "name": "resource_inventory", "source": "kubedoor", "state": "succeeded", "arguments": {}, "result": {"data": []}}]},
+        {"id": "m3", "run_id": "r1", "role": "user", "content": "只看 demo", "kind": "steer", "steer_state": "delivered",
+         "queued_at": "2026-12-11T02:00:05+00:00", "created_at": "2026-12-11T02:00:10.000001+00:00"},
+        {"id": "m4", "run_id": "r1", "role": "assistant", "content": "demo 正常", "created_at": "2026-12-11T02:00:20+00:00",
+         "tools": [{"action_id": "a2", "name": "pods", "source": "kubedoor", "state": "succeeded", "arguments": {"namespace": "demo"}, "result": {"data": []}}]},
+        {"id": "m5", "run_id": "r1", "role": "user", "content": "顺便看日志", "kind": "steer", "steer_state": "dropped",
+         "queued_at": "2026-12-11T02:00:15+00:00", "created_at": "2026-12-11T02:00:15+00:00"},
+    ]
+
+
+def test_followups_stay_in_their_turn_and_undelivered_ones_are_marked():
+    markdown = build_session_markdown(session(), steered_messages(), runs(), options={"exported_at": "2026-12-11T00:00:00+00:00"})
+    assert "- 轮数：1" in markdown and "### 第 2 轮" not in markdown
+    assert "#### 执行中补充" in markdown
+    assert "（补充）：只看 demo" in markdown and "（补充（未送达，AI 没有看到））：顺便看日志" in markdown
+    assert "| user（补充） |" in markdown and "| user（补充（未送达，AI 没有看到）） |" in markdown
+    # 每段的工具只出现一次
+    assert "##### T01 `resource_inventory`" in markdown and "##### T02 `pods`" in markdown and "##### T03" not in markdown
+    payload = json.loads(build_session_json(session(), steered_messages(), runs()))
+    by_id = {message["id"]: message for message in payload["messages"]}
+    assert (by_id["m3"]["kind"], by_id["m3"]["steer_state"], by_id["m3"]["queued_at"]) == ("steer", "delivered", "2026-12-11T02:00:05+00:00")
+    assert by_id["m5"]["steer_state"] == "dropped"
+    assert "kind" not in by_id["m1"] and "kind" not in by_id["m2"]

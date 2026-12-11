@@ -170,13 +170,18 @@ def create_app(service=None, token=None):
                     text = (request.query_params.get("q") or "").strip()[:100]
                     all_view = request.query_params.get("all") in ("1", "true", "True")
                     tag = (request.query_params.get("tag") or "").strip() or None
+                    # origin：chat（缺省，网页对话）/ mcp（外部 MCP 调用，左下角「查看 MCP 请求」）
+                    origin = request.query_params.get("origin")
                     if text:
-                        result = {"sessions": await svc.search_sessions(identity, text, all=all_view)}
+                        result = {"sessions": await svc.search_sessions(identity, text, all=all_view, origin=origin)}
                     else:
-                        result = {"sessions": await svc.list_sessions(identity, all=all_view, tag=tag)}
+                        result = {"sessions": await svc.list_sessions(identity, all=all_view, tag=tag, origin=origin)}
                 else:
                     data = await body(request)
                     result = await svc.new_session(identity, data.get("title", "新会话"), request.headers.get("idempotency-key"))
+            elif endpoint == "sessions-active":
+                # 本人进行中的任务：切到后台的会话跑完 / 等待批准时提示，勾了自动批准的后台批准
+                result = {"runs": await svc.active_runs(identity)}
             elif endpoint == "memories":
                 if request.method == "GET":
                     result = await svc.memory_library.list(request.query_params)
@@ -285,10 +290,20 @@ def create_app(service=None, token=None):
                 elif data.get("memory_ids"):
                     # Retrying an accepted request must return the original
                     # attachment, even if the shared memory was edited/deleted.
-                    saved_message = await svc.store.one("SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages WHERE run_id=$1::uuid AND role='user' ORDER BY created_at,id LIMIT 1", run["id"])
+                    saved_message = await svc.store.one("SELECT id,role,content,scope,tools,memories,created_at FROM kubedoor_ai_messages WHERE run_id=$1::uuid AND role='user' AND kind IS NULL ORDER BY created_at,id LIMIT 1", run["id"])
                 result = {"run_id": run["id"], "status": run["status"]}
                 if saved_message:
                     result["message"] = saved_message
+            elif endpoint == "run":
+                result = await svc.run_detail(identity, rid)
+            # 运行中补充：执行中（或等待批准时）发的消息，主 Agent 下一次调模型前交给 AI；还没交出去的可以撤回
+            elif endpoint == "run-messages":
+                result = await svc.add_steer(identity, rid, await body(request))
+            elif endpoint == "run-message":
+                result = await svc.withdraw_steer(identity, rid, mid)
+            elif endpoint == "steer-now":
+                # 立即发送：打断当前这一轮，马上用排队的补充开新的一轮（body 和批准一样带 provider）
+                result = await svc.steer_now(identity, rid, await body(request))
             elif endpoint == "run-statuses":
                 data = await body(request)
                 result = {"runs": await svc.run_statuses(identity, data.get("run_ids"))}
@@ -511,6 +526,8 @@ def create_app(service=None, token=None):
     route("/connections/{env}", "connection", ["PUT", "DELETE"])
     route("/sessions", "sessions", ["GET", "POST"])
     route("/sessions/export", "session-export-bulk", ["POST"])
+    # 必须在 /sessions/{sid} 之前，否则 active 会被当成会话 id
+    route("/sessions/active", "sessions-active", ["GET"])
     route("/sessions/{sid}/purge", "session-purge", ["DELETE"])
     route("/sessions/{sid}/export", "session-export", ["GET"])
     route("/sessions/{sid}/tags", "session-tags", ["PUT"])
@@ -529,7 +546,11 @@ def create_app(service=None, token=None):
     route("/sessions/{sid}", "session", ["GET", "PATCH", "DELETE"])
     route("/sessions/{sid}/runs", "runs", ["POST"])
     route("/runs/status", "run-statuses", ["POST"])
+    route("/runs/{rid}", "run", ["GET"])
     route("/runs/{rid}/events", "events", ["GET"])
+    route("/runs/{rid}/messages", "run-messages", ["POST"])
+    route("/runs/{rid}/messages/{mid}", "run-message", ["DELETE"])
+    route("/runs/{rid}/steer-now", "steer-now", ["POST"])
     route("/runs/{rid}/decisions", "decisions", ["POST"])
     route("/runs/{rid}/cancel", "cancel", ["POST"])
     route("/provider/test", "provider-test", ["POST"])

@@ -113,7 +113,8 @@ export function normalizeAITags(value: unknown): AITag[] {
 
 export interface AIFeedbackResponse {
   success: boolean;
-  feedback: AIFeedback;
+  /** 保存后的反馈；后端直接返回反馈那一行，由 setMessageFeedback 统一放到这里 */
+  feedback: AIFeedback | null;
 }
 
 export interface AITagsResponse {
@@ -147,19 +148,33 @@ function feedbackBody(input: AIFeedbackInput) {
   };
 }
 
+/**
+ * 提交反馈后服务端返回的反馈：后端直接返回反馈那一行（带 rating），旧约定包在 feedback 里的也认；取不到时 null。
+ * 以前只读 feedback，真实后端下按钮不高亮、再点会重复提交而不是取消
+ */
+export function savedFeedback(response: unknown): AIFeedback | null {
+  if (!response || typeof response !== "object") return null;
+  const wrapped = (response as { feedback?: AIFeedback | null }).feedback;
+  if (wrapped && typeof wrapped === "object") return wrapped;
+  const rating = (response as { rating?: unknown }).rating;
+  return rating === 1 || rating === -1 ? (response as AIFeedback) : null;
+}
+
 /** 提交或修改一条消息的反馈(同一用户同一条消息只会有一条,后端 upsert) */
 export async function setMessageFeedback(
   messageId: string,
   input: AIFeedbackInput
-) {
-  const response = await http.request<AIFeedbackResponse>(
+): Promise<AIFeedbackResponse> {
+  const response = await http.request<
+    Partial<AIFeedbackResponse> & { error?: string; message?: string }
+  >(
     "post",
     `${prefix}/messages/${itemPath(messageId)}/feedback`,
     { data: feedbackBody(input) },
     quiet
   );
   assertOk(response);
-  return response;
+  return { success: true, feedback: savedFeedback(response) };
 }
 
 /** 取消反馈 */

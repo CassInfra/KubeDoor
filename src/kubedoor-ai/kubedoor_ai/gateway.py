@@ -304,6 +304,15 @@ class RunContext:
     usage: dict = field(default_factory=dict)   # 本轮模型用量，见 runtime.UsageMiddleware
     switch_env: str | None = None   # 企微提问里 AI 请求切换到的集群；本轮随后只让模型说一句正在切换
     visual_hinted: bool = False   # 本轮已经提醒过配图（见 visual.attach_visual_hint），避免重复刷屏
+    # 运行中补充（只有网页对话收，见 runtime.SteeringMiddleware）：steer_pending 为 True 时下一次调模型前查一次库；
+    # 收到补充的接口会把它置 True。steer_outbox 是中间件领取到、还没发给浏览器的事件，run_graph 按顺序发出
+    steer_pending: bool = False
+    steer_outbox: list = field(default_factory=list)
+    # 「立即发送」停止这一轮时排队的补充不标 dropped（Runtime.cancel(keep_steers=True)），停下后转成新一轮
+    keep_steers: bool = False
+    # run_graph 已经在收尾（轮末，或停止 / 失败的处理中）：Runtime.cancel 不再打断它，等它写完；
+    # 轮末收尾前已请求停止的，由 Store.finish_turn 锁住任务行时发现、按停止处理
+    finalizing: bool = False
 
 
 # IM 机器人对话没有固定集群选择框：AI 判断用户问的是另一个集群时调用它，由 IM 引擎在那个集群上重新处理

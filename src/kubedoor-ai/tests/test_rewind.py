@@ -45,8 +45,8 @@ async def test_rewind_of_a_turn_that_never_reached_the_checkpoint_changes_nothin
 
 
 class TurnStore:
-    def __init__(self, active=None, last=None, writes=None):
-        self.active, self.last, self.writes = active, last, writes
+    def __init__(self, active=None, last=None, writes=None, followups=None):
+        self.active, self.last, self.writes, self.followups = active, last, writes, followups
         self.queries = []
 
     async def session(self, sid, identity):
@@ -58,6 +58,8 @@ class TurnStore:
             return self.active
         if "FROM kubedoor_ai_messages m JOIN" in sql:
             return self.last
+        if "kind='steer'" in sql:
+            return self.followups
         if "FROM kubedoor_ai_actions" in sql:
             return self.writes
         raise AssertionError(sql)
@@ -71,6 +73,8 @@ LAST = {"run_id": "run-9", "usage": {"model_calls": 2}, "rewindable": True}
     (TurnStore(active={"id": "run-10"}, last=LAST), "run_active"),
     (TurnStore(), "nothing_to_replace"),
     (TurnStore(last={**LAST, "rewindable": False}), "turn_not_rewindable"),
+    # 这一轮执行中交给过 AI 的补充：重做会把它们丢掉
+    (TurnStore(last=LAST, followups={"id": "steer-1"}), "turn_has_followups"),
     (TurnStore(last=LAST, writes={"id": "action-1"}), "turn_has_writes"),
     (TurnStore(last={**LAST, "usage": {"summary_calls": 1}}), "turn_compacted"),
 ])
@@ -87,6 +91,11 @@ async def test_replaceable_turn_returns_the_run_to_rewind():
     writes = next(sql for sql in store.queries if "kubedoor_ai_actions" in sql)
     # 被拒绝和已知失败的修改没有改动集群；部分完成和结果未知的要挡住
     assert "state NOT IN ('rejected','failed','pending')" in writes and "'partial_failure','outcome_unknown'" in writes
+    # 最后一轮从最后一条正常提问算起（补充也是 role=user）；只看交给了 AI 的补充，未送达的不算
+    last = next(sql for sql in store.queries if "FROM kubedoor_ai_messages m JOIN" in sql)
+    assert "m.kind IS NULL" in last
+    followups = next(sql for sql in store.queries if "kind='steer'" in sql)
+    assert "steer_state='delivered'" in followups
 
 
 def test_search_snippet_centres_the_keyword():

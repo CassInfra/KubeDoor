@@ -144,8 +144,11 @@ def build_public_snapshot(session: dict, rows: list[dict], active_status: str | 
         mcp = origin == "mcp"
         content = row.get("content") if isinstance(row.get("content"), str) else ""
         role = row.get("role") if row.get("role") in ("user", "assistant", "system") else "assistant"
-        messages.append({"role": role, "content": "" if mcp else redact_public_text(content),
-                         "mcp": mcp, "tools": tools, "created_at": row.get("created_at")})
+        message = {"role": role, "content": "" if mcp else redact_public_text(content),
+                   "mcp": mcp, "tools": tools, "created_at": row.get("created_at")}
+        if role == "user" and row.get("kind") == "steer":
+            message["steer"] = True   # 执行中补充（只发布交给了 AI 的，service 查询时已过滤）
+        messages.append(message)
     title = session.get("title") if isinstance(session.get("title"), str) else ""
     return {"title": redact_public_text(title) or "AI 会话分享",
             "shared_at": shared_at or utc_now(), "messages": messages,
@@ -577,6 +580,8 @@ def _render_tool(tool: dict) -> str:
 def _render_message(message: dict) -> str:
     role = message.get("role")
     role_label = {"user": "提问人", "assistant": "花折 AI", "system": "系统"}.get(role, "花折 AI")
+    if role == "user" and message.get("steer"):
+        role_label = "提问人 · 执行中补充"
     role_class = "user" if role == "user" else "assistant"
     created = html.escape(_format_time(message.get("created_at")))
     if message.get("mcp"):

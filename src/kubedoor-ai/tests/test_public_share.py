@@ -84,6 +84,15 @@ def test_snapshot_keeps_only_tool_names_and_hides_mcp_content():
     assert "secret-arg" not in page and "secret-result" not in page and "mcp-secret" not in page
 
 
+def test_snapshot_labels_steers_sent_while_the_ai_was_working():
+    rows = [{"id": "m1", "role": "user", "content": "查一下", "created_at": "2026-12-11T10:00:00+08:00", "origin": "chat"},
+            {"id": "m2", "role": "user", "content": "只看 demo", "kind": "steer", "created_at": "2026-12-11T10:00:30+08:00", "origin": "chat"}]
+    snapshot = build_public_snapshot({"title": "补充"}, rows, None, "2026-12-11T02:01:00+00:00")
+    assert "steer" not in snapshot["messages"][0] and snapshot["messages"][1]["steer"] is True
+    page = render_public_share(snapshot)
+    assert page.count("提问人 · 执行中补充") == 1 and "只看 demo" in page
+
+
 def test_render_escapes_markdown_and_does_not_load_images():
     page = render_public_share(build_public_snapshot(
         {"title": "<b>标题</b>"},

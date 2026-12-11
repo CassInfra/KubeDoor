@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
-import { aiApi, type AISession } from "@/api/ai";
+import { aiApi, type AISession, type AISessionOrigin } from "@/api/ai";
 import { normalizeAITags, sessionTagLabel } from "@/api/aiQuality";
 
 const props = defineProps<{
   /** 管理员全量视图：列表和搜索要带 all=1 */
   all?: boolean;
+  /** 对话还是外部 MCP 调用记录（跟着对话框左下角的「查看 MCP 请求」），由服务端过滤 */
+  origin?: AISessionOrigin;
   /** 用户名（小写）→ 姓名，用来在列表里显示姓名、按姓名搜索 */
   userNames?: Record<string, string>;
   /** 当前登录人的姓名，非管理员视图里也用来显示“姓名” */
@@ -149,7 +151,11 @@ let searchGeneration = 0;
 async function loadBase() {
   loading.value = true;
   try {
-    const result = await aiApi.sessions("", !!props.all);
+    const result = await aiApi.sessions(
+      "",
+      !!props.all,
+      props.origin || "chat"
+    );
     baseSessions.value = result.sessions || [];
   } catch (reason) {
     baseSessions.value = [];
@@ -171,7 +177,11 @@ async function runSearch() {
   }
   searching.value = true;
   try {
-    const result = await aiApi.sessions(text, !!props.all);
+    const result = await aiApi.sessions(
+      text,
+      !!props.all,
+      props.origin || "chat"
+    );
     if (generation === searchGeneration)
       searchResults.value = result.sessions || [];
   } catch (reason) {
@@ -198,7 +208,7 @@ watch(visible, value => {
   if (value) reset();
 });
 watch(
-  () => props.all,
+  () => [props.all, props.origin],
   () => {
     if (!visible.value) return;
     searchGeneration++;

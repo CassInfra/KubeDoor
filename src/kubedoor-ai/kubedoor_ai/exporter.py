@@ -430,6 +430,15 @@ def _turn_calls(turn: dict, run: dict | None) -> list[dict]:
     return calls
 
 
+def _is_followup(message: dict) -> bool:
+    """执行中补充（kind=steer）：属于它所在的那一轮，不另起一轮。"""
+    return message.get("role") == "user" and message.get("kind") == "steer"
+
+
+def _followup_label(message: dict) -> str:
+    return "补充（未送达，AI 没有看到）" if message.get("steer_state") == "dropped" else "补充"
+
+
 def _build_turns(messages: list[dict], runs: Any) -> list[dict]:
     run_by_id = _run_map(runs)
     run_list = list(runs.values()) if isinstance(runs, dict) else list(runs or [])
@@ -437,7 +446,9 @@ def _build_turns(messages: list[dict], runs: Any) -> list[dict]:
     current: dict | None = None
     for message in messages:
         role = message.get("role")
-        if role == "user":
+        if _is_followup(message) and current is not None:
+            current.setdefault("followups", []).append(message)
+        elif role == "user":
             current = {"user": message, "assistants": [], "run_id": message.get("run_id")}
             turns.append(current)
         elif role == "assistant":
@@ -847,8 +858,9 @@ def build_session_markdown(
         size_text = f"{size} 字符" if calls else "—"
         statuses = list(dict.fromkeys(str(call.get("status")) for call in calls))
         status_text = ", ".join(_md_escape(item) for item in statuses) if calls else "—"
+        role_text = f"{role}（{_followup_label(message)}）" if _is_followup(message) else (role or "—")
         lines.append(
-            f"| {index} | {_md_escape(_format_time(message.get('created_at')))} | {_md_escape(role or '—')} | "
+            f"| {index} | {_md_escape(_format_time(message.get('created_at')))} | {_md_escape(role_text)} | "
             f"{_summary(message.get('content')) or '—'} | {tool_names} | {size_text} | {status_text} |"
         )
     lines.append("")
@@ -860,6 +872,12 @@ def build_session_markdown(
         lines.extend(["#### 用户", ""])
         user_content = (turn.get("user") or {}).get("content")
         lines.extend([str(user_content) if user_content not in (None, "") else "（空）", ""])
+        if turn.get("followups"):
+            # 执行中补充：用户在 AI 执行这一轮时发的消息，在当时那批工具调用结束后交给 AI
+            lines.extend(["#### 执行中补充", ""])
+            for message in turn["followups"]:
+                lines.append(f"- {_format_time(message.get('created_at'))}（{_followup_label(message)}）：{message.get('content') or ''}")
+            lines.append("")
         if turn["calls"]:
             lines.extend(["#### 工具调用", ""])
             for call_index, call in enumerate(turn["calls"]):
@@ -951,7 +969,7 @@ def _json_message(message: dict, include: dict, limit: int) -> dict:
                 "error": call.get("error"),
             })
     content = message.get("content")
-    return {
+    exported = {
         "id": message.get("id"),
         "role": message.get("role"),
         "created_at": message.get("created_at"),
@@ -960,6 +978,10 @@ def _json_message(message: dict, include: dict, limit: int) -> dict:
         "reasoning": _normalize_reasoning(message) if include.get("reasoning", True) else [],
         "tools": tools,
     }
+    if _is_followup(message):
+        # 执行中补充：delivered = 交给了 AI，dropped = 任务停止 / 失败时还没交出去
+        exported.update(kind="steer", steer_state=message.get("steer_state"), queued_at=message.get("queued_at"))
+    return exported
 
 
 def build_session_json(

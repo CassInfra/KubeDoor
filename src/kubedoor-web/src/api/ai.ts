@@ -296,6 +296,65 @@ export interface AIMessage {
   tools_hidden?: boolean;
   /** 会话本人对这条助手消息的 👍/👎（meta=1 时返回；分享页不返回） */
   feedback?: AIFeedback | null;
+  /** 所属任务；旧版 AI 服务和分享页可能没有 */
+  run_id?: string | null;
+  /** steer = 执行中补充的消息（role=user）；其它消息为空 */
+  kind?: string | null;
+  steer_state?: AISteerState | null;
+  /** 补充的发送时间；送达后 created_at 是送达时间（AI 在这个位置看到它） */
+  queued_at?: string | null;
+}
+
+/** 会话来源：chat 网页对话（含批量执行的独立会话），mcp 外部 MCP 客户端调用（每次调用一个会话） */
+export type AISessionOrigin = "chat" | "mcp";
+
+/** 执行中补充：queued 排队中，delivered 已交给 AI，dropped 未送达（停止、失败、服务重启） */
+export type AISteerState = "queued" | "delivered" | "dropped";
+
+/** 输入框上方排队区里的一条补充（前端状态）：sending 正在提交，queued 等 AI 读取，dropped 任务结束时还没送达 */
+export interface AISteerItem {
+  id: string;
+  content: string;
+  state: "sending" | "queued" | "dropped";
+  queued_at?: string | null;
+}
+
+/** GET /sessions/active：本人网页会话里进行中的任务 */
+export interface AIActiveRun {
+  session_id: string;
+  run_id: string;
+  status: string;
+  /** chat 网页对话；mcp 外部 MCP 发起（不通知、不自动批准） */
+  origin?: string;
+  title?: string;
+  updated_at?: string;
+}
+
+/** POST /runs/{rid}/steer-now：服务端停止本轮（排队的补充保留），用它们开始的新一轮 */
+export interface AISteerNowResult {
+  run_id: string;
+  status: string;
+  /** 新一轮的提问：排队的补充按发送顺序用空行连接，id 是第一条补充的 id */
+  message?: AIMessage;
+}
+
+/** GET /runs/{rid}：任务状态和待批准的操作（后台自动批准用） */
+export interface AIRunDetail {
+  id: string;
+  session_id: string;
+  status: string;
+  origin?: string;
+  scope?: AIScope;
+  event_seq?: number;
+  pending_actions?: Record<string, unknown>[];
+}
+
+/** 后台会话的提醒（store 产生，对话框取走后用 ElNotification 显示） */
+export interface AINotice {
+  id: string;
+  sessionId: string;
+  message: string;
+  type: "success" | "warning" | "info" | "error";
 }
 
 export interface AIMemoryAttachment {
@@ -370,6 +429,18 @@ export interface AISession {
   tag_suggestions?: AITag[];
   /** 最近一轮的提示词版本 hash（prompt_hash + 快照） */
   prompt_hash?: string | null;
+  /** 会话来源；旧版 AI 服务没有时按 chat */
+  origin?: AISessionOrigin;
+  /** 列表：会话里进行中任务的状态（running / waiting_approval）和 id，没有时为空 */
+  active_status?: string | null;
+  active_run_id?: string | null;
+  /** 会话详情：最近一个任务（MCP 旧记录没有返回时用来说明原因） */
+  last_run?: {
+    id: string;
+    status: string;
+    error?: string | null;
+    origin?: string;
+  } | null;
 }
 
 /** 复盘包可以包含的附加内容 */
@@ -464,6 +535,10 @@ export interface AIRun {
   pending_actions?: Record<string, unknown>[];
   /** chat 网页对话；mcp 外部 MCP 客户端发起（在浏览器链接里等待批准） */
   origin?: string;
+  /** 会话详情恢复用：排队中（还没交给 AI）的补充 */
+  queued?: AIMessage[];
+  /** 从这个事件序号之后重放：之前的输出已经落成消息（执行中补充分段） */
+  resume_seq?: number;
 }
 
 export type AIBatchMode = "shared" | "independent";
@@ -944,17 +1019,46 @@ export const aiApi = {
   },
   /**
    * 会话列表；query 非空时按标题和消息内容搜索。
-   * all=true（仅管理员）返回所有用户的网页会话，含已软删除的，每条带 username / deleted_at
+   * all=true（仅管理员）返回所有用户的网页会话，含已软删除的，每条带 username / deleted_at。
+   * origin 由服务端过滤：chat 只要对话（默认），mcp 只要外部 MCP 调用记录
    */
-  sessions: (query = "", all = false) => {
+  sessions: (query = "", all = false, origin: AISessionOrigin = "chat") => {
     const params = new URLSearchParams();
     if (query) params.set("q", query);
     if (all) params.set("all", "1");
-    const suffix = params.toString();
-    return request<{ sessions: AISession[] }>(
-      suffix ? `/sessions?${suffix}` : "/sessions"
-    );
+    params.set("origin", origin);
+    return request<{ sessions: AISession[] }>(`/sessions?${params}`);
   },
+  /** 本人网页会话里进行中的任务：后台会话的徽标、提醒和自动批准用 */
+  activeRuns: (signal?: AbortSignal) =>
+    request<{ runs: AIActiveRun[] }>(
+      "/sessions/active",
+      "GET",
+      undefined,
+      undefined,
+      signal,
+      15000
+    ),
+  /** 任务状态和待批准的操作（只限本人） */
+  runDetail: (id: string) => request<AIRunDetail>(`/runs/${itemPath(id)}`),
+  /** 执行中补充：id 由前端生成，同一个 id 重试不会重复收下 */
+  steer: (runId: string, id: string, message: string) =>
+    request<{ message: AIMessage }>(
+      `/runs/${itemPath(runId)}/messages`,
+      "POST",
+      { id, message }
+    ),
+  /** 撤回还没交给 AI 的补充 */
+  withdrawSteer: (runId: string, id: string) =>
+    request<{ id: string; withdrawn: boolean }>(
+      `/runs/${itemPath(runId)}/messages/${itemPath(id)}`,
+      "DELETE"
+    ),
+  /** 立即发送：打断当前这一轮，马上用排队的补充开始新一轮；模型参数和批准一样由前端给 */
+  steerNow: (runId: string, provider: AIProviderRequest) =>
+    request<AISteerNowResult>(`/runs/${itemPath(runId)}/steer-now`, "POST", {
+      provider
+    }),
   createSession: (key: string, title = "新会话") =>
     request<AISession>("/sessions", "POST", { title }, key),
   /** 会话详情；all=true 时管理员可以打开他人和已删除的会话（服务端返回 read_only） */
