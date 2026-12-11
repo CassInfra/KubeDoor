@@ -753,7 +753,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   width: 40px;
-  height: 48px;
+  height: 46px;
   font-size: 18px;
   color: var(--el-text-color-secondary);
   cursor: pointer;

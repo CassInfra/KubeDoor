@@ -298,11 +298,12 @@ const LayHeader = defineComponent({
 
 :deep(.ai-header-row) {
   position: relative;
-  height: 48px;
+  height: 46px;
   background: var(--el-bg-color);
 
+  /* 给正中的 AI 按钮让位：按钮宽 110px，悬停放大后半宽约 57px，再留几像素间隙 */
   .breadcrumb-container {
-    max-width: calc(50% - 68px);
+    max-width: calc(50% - 76px);
     overflow: hidden;
   }
 

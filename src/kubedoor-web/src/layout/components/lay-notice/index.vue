@@ -70,7 +70,7 @@ const getLabel = computed(
   align-items: center;
   justify-content: center;
   width: 40px;
-  height: 48px;
+  height: 46px;
   cursor: pointer;
 
   .header-notice-icon {

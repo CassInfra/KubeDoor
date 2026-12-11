@@ -112,7 +112,7 @@ watch(
 
 <template>
   <!-- 面包屑不做进出场动画:切菜单时直接换成新路径 -->
-  <el-breadcrumb class="!leading-[50px] select-none" separator="/">
+  <el-breadcrumb class="!leading-[48px] select-none" separator="/">
     <el-breadcrumb-item
       v-for="item in levelList"
       :key="item.path"

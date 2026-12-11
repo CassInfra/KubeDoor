@@ -172,7 +172,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-around;
-  height: 48px;
+  height: 46px;
   padding: 10px;
   color: #000000d9;
   cursor: pointer;

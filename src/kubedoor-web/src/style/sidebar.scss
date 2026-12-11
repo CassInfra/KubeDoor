@@ -41,7 +41,7 @@
     align-items: center;
     justify-content: center;
     width: 40px;
-    height: 48px;
+    height: 46px;
     cursor: pointer;
   }
 
@@ -110,13 +110,13 @@
 
     &.has-logo {
       .el-scrollbar.pc {
-        /* logo: 48px、leftCollapse: 40px、leftCollapse-shadow: 4px */
-        height: calc(100% - 92px);
+        /* logo: 46px、leftCollapse: 40px、leftCollapse-shadow: 4px */
+        height: calc(100% - 90px);
       }
 
-      /* logo: 48px */
+      /* logo: 46px */
       .el-scrollbar.mobile {
-        height: calc(100% - 48px);
+        height: calc(100% - 46px);
       }
     }
 
@@ -481,7 +481,7 @@
     align-items: center;
     justify-content: space-around;
     width: 100%;
-    height: 48px;
+    height: 46px;
     background: var(--pure-theme-menu-bg);
 
     .horizontal-header-left {
@@ -545,13 +545,13 @@
       }
 
       .dropdown-badge {
-        height: 48px;
+        height: 46px;
         color: var(--pure-theme-sub-menu-active-text);
       }
 
       .globalization {
         width: 40px;
-        height: 48px;
+        height: 46px;
         padding: 11px;
         color: var(--pure-theme-sub-menu-active-text);
         cursor: pointer;
@@ -562,7 +562,7 @@
         display: flex;
         align-items: center;
         justify-content: space-around;
-        height: 48px;
+        height: 46px;
         padding: 10px;
         color: var(--pure-theme-sub-menu-active-text);
         cursor: pointer;
@@ -598,8 +598,8 @@
 
     .submenu-title-noDropdown,
     .el-sub-menu__title {
-      height: 48px;
-      line-height: 48px;
+      height: 46px;
+      line-height: 46px;
       background: var(--pure-theme-menu-bg);
 
       svg {

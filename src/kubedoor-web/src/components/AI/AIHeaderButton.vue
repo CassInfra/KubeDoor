@@ -1,7 +1,7 @@
 <script lang="ts">
 /**
- * 顶栏「花折 AI」按钮：assets/ai-header-button 里的每张图是一种外观（212×68 的 2 倍图，显示成 106×34，
- * 高度和原来的渐变按钮一样）。在模块里只选一次：刷新页面随机换一张，切换路由、顶栏重新渲染都不变
+ * 顶栏「花折 AI」按钮：assets/ai-header-button 里的每张图是一种外观（220×72 的 2 倍图，显示成 110×36，
+ * 按钮本体约 109×35，上下各留 0.5px 透明）。在模块里只选一次：刷新页面随机换一张，切换路由、顶栏重新渲染都不变
  */
 const skins = Object.values(
   import.meta.glob<string>("@/assets/ai-header-button/*.webp", {
@@ -38,13 +38,14 @@ const emit = defineEmits<{ open: [] }>();
 
 <style lang="scss" scoped>
 .ai-header-button {
+  /* 顶栏高 46px：画布 5~41px，按钮本体 5.5~40.5px，上下居中 */
   position: absolute;
-  top: 7px;
+  top: 5px;
   left: 50%;
   z-index: 1;
   display: block;
-  width: 106px;
-  height: 34px;
+  width: 110px;
+  height: 36px;
   padding: 0;
   cursor: pointer;
   background: none;

@@ -55,7 +55,7 @@ const LayNavMix = defineAsyncComponent(
       <LayImageUpdate />
       <el-dropdown id="header-translation" trigger="click">
         <GlobalizationIcon
-          class="navbar-bg-hover w-[40px] h-[48px] p-[11px] cursor-pointer outline-none"
+          class="navbar-bg-hover w-[40px] h-[46px] p-[11px] cursor-pointer outline-none"
         />
         <template #dropdown>
           <el-dropdown-menu class="translation">
@@ -104,13 +104,13 @@ const LayNavMix = defineAsyncComponent(
 <style lang="scss" scoped>
 .navbar {
   width: 100%;
-  height: 48px;
+  height: 46px;
   overflow: hidden;
 
   .hamburger-container {
     float: left;
     height: 100%;
-    line-height: 48px;
+    line-height: 46px;
     cursor: pointer;
   }
 
@@ -119,14 +119,14 @@ const LayNavMix = defineAsyncComponent(
     align-items: center;
     justify-content: flex-end;
     min-width: 280px;
-    height: 48px;
+    height: 46px;
     color: #000000d9;
 
     .el-dropdown-link {
       display: flex;
       align-items: center;
       justify-content: space-around;
-      height: 48px;
+      height: 46px;
       padding: 10px;
       color: #000000d9;
       cursor: pointer;

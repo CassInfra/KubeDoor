@@ -30,7 +30,6 @@ const { title, getLogo } = useNav();
         :to="getTopMenu()?.path ?? '/'"
       >
         <img :src="getLogo()" alt="logo" />
-        <span v-if="!compact" class="sidebar-title">{{ title }}</span>
       </router-link>
       <router-link
         v-else
@@ -48,10 +47,16 @@ const { title, getLogo } = useNav();
 
 <style lang="scss" scoped>
 .sidebar-logo-container {
+  /*
+   * 和顶栏同高(46px)：深色侧边栏主题下 logo 区是单独的色块，底边要和顶栏对齐。
+   * logo(52px)比这一块高，下边缘伸进菜单第一项上方的空白里：用 clip-path 代替 overflow: hidden
+   * (只裁左、上、右，放开下边)，z-index 让 logo 盖在菜单上面
+   */
   position: relative;
+  z-index: 1;
   width: 100%;
-  height: 48px;
-  overflow: hidden;
+  height: 46px;
+  clip-path: inset(0 0 -8px);
 
   .sidebar-logo-link {
     display: flex;
@@ -62,7 +67,12 @@ const { title, getLogo } = useNav();
 
     img {
       display: inline-block;
-      height: 40px;
+      align-self: flex-start;
+      height: 52px;
+      margin-top: 1px;
+
+      /* 伸出去的那截点击穿透到下面的菜单；logo 区内的点击由外层链接接收 */
+      pointer-events: none;
     }
 
     .sidebar-title {
@@ -79,8 +89,9 @@ const { title, getLogo } = useNav();
     }
   }
 
-  /* 窄菜单只保留 Logo，避免标题被裁切 */
-  &.compact .sidebar-logo-link {
+  /* 窄菜单只保留 Logo；折叠后菜单只有 54px 宽，Logo 同样居中 */
+  &.compact .sidebar-logo-link,
+  &.collapses .sidebar-logo-link {
     justify-content: center;
     padding-left: 0;
   }
