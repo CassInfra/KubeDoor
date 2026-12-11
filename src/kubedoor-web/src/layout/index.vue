@@ -298,7 +298,7 @@ const LayHeader = defineComponent({
 
 :deep(.ai-header-row) {
   position: relative;
-  height: 46px;
+  height: 44px;
   background: var(--el-bg-color);
 
   /* 给正中的 AI 按钮让位：按钮宽 110px，悬停放大后半宽约 57px，再留几像素间隙 */

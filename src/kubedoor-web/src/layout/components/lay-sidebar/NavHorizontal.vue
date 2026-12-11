@@ -81,7 +81,7 @@ onMounted(() => {
       <LayImageUpdate />
       <el-dropdown id="header-translation" trigger="click">
         <GlobalizationIcon
-          class="navbar-bg-hover w-[40px] h-[46px] p-[11px] cursor-pointer outline-none"
+          class="navbar-bg-hover w-[40px] h-[44px] p-[11px] cursor-pointer outline-none"
         />
         <template #dropdown>
           <el-dropdown-menu class="translation">

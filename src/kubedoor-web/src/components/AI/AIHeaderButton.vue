@@ -38,9 +38,9 @@ const emit = defineEmits<{ open: [] }>();
 
 <style lang="scss" scoped>
 .ai-header-button {
-  /* 顶栏高 46px：画布 5~41px，按钮本体 5.5~40.5px，上下居中 */
+  /* 顶栏高 44px：画布 4~40px，按钮本体 4.5~39.5px，上下居中 */
   position: absolute;
-  top: 5px;
+  top: 4px;
   left: 50%;
   z-index: 1;
   display: block;
@@ -68,7 +68,7 @@ const emit = defineEmits<{ open: [] }>();
 
   &:focus-visible {
     outline: 2px solid var(--el-color-primary);
-    outline-offset: 3px;
+    outline-offset: 2px;
   }
 }
 

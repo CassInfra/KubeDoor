@@ -48,15 +48,15 @@ const { title, getLogo } = useNav();
 <style lang="scss" scoped>
 .sidebar-logo-container {
   /*
-   * 和顶栏同高(46px)：深色侧边栏主题下 logo 区是单独的色块，底边要和顶栏对齐。
+   * 和顶栏同高(44px)：深色侧边栏主题下 logo 区是单独的色块，底边要和顶栏对齐。
    * logo(52px)比这一块高，下边缘伸进菜单第一项上方的空白里：用 clip-path 代替 overflow: hidden
    * (只裁左、上、右，放开下边)，z-index 让 logo 盖在菜单上面
    */
   position: relative;
   z-index: 1;
   width: 100%;
-  height: 46px;
-  clip-path: inset(0 0 -8px);
+  height: 44px;
+  clip-path: inset(0 0 -10px);
 
   .sidebar-logo-link {
     display: flex;

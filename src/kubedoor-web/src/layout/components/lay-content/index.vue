@@ -52,24 +52,24 @@ const getMainWidth = computed(() => {
 
 const getSectionStyle = computed(() => {
   return [
-    hideTabs.value && layout ? "padding-top: 46px;" : "",
+    hideTabs.value && layout ? "padding-top: 44px;" : "",
     !hideTabs.value && layout
       ? showModel.value == "chrome"
-        ? "padding-top: 83px;"
-        : "padding-top: 79px;"
+        ? "padding-top: 81px;"
+        : "padding-top: 77px;"
       : "",
-    hideTabs.value && !layout.value ? "padding-top: 46px;" : "",
+    hideTabs.value && !layout.value ? "padding-top: 44px;" : "",
     !hideTabs.value && !layout.value
       ? showModel.value == "chrome"
-        ? "padding-top: 83px;"
-        : "padding-top: 79px;"
+        ? "padding-top: 81px;"
+        : "padding-top: 77px;"
       : "",
     props.fixedHeader
       ? ""
       : `padding-top: 0;${
           hideTabs.value
-            ? "min-height: calc(100vh - 46px);"
-            : "min-height: calc(100vh - 84px);"
+            ? "min-height: calc(100vh - 44px);"
+            : "min-height: calc(100vh - 82px);"
         }`
   ];
 });
