@@ -83,7 +83,7 @@ const emit = defineEmits<{ open: [] }>();
 }
 
 .ai-header-gloss {
-  /* 光泽每 6 秒扫过一次。用按钮图本身做遮罩：只落在按钮上，不会出现在切角外的透明处 */
+  /* 光泽从左到右再从右到左连续扫过（每个方向 3 秒）。用按钮图本身做遮罩：只落在按钮上，不会出现在切角外的透明处 */
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -93,28 +93,46 @@ const emit = defineEmits<{ open: [] }>();
 
 .ai-header-sheen {
   position: absolute;
-  top: -20%;
-  left: -50%;
-  width: 35%;
-  height: 140%;
+  top: -60%;
+  left: -75%;
+  width: 50%;
+  height: 220%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(255 255 255 / 0%) 18%,
+    rgb(255 255 255 / 20%) 38%,
+    rgb(255 255 255 / 58%) 50%,
+    rgb(255 255 255 / 20%) 62%,
+    rgb(255 255 255 / 0%) 82%,
+    transparent 100%
+  );
+  filter: blur(0.4px);
+  transform: translateX(0) skewX(-20deg);
+  animation: ai-sheen-sweep 3s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite
+    alternate;
+}
+
+.ai-header-sheen::before {
+  position: absolute;
+  inset: -25% -55%;
+  content: "";
   background: linear-gradient(
     90deg,
     transparent,
-    rgb(255 255 255 / 28%),
+    rgb(255 255 255 / 18%),
     transparent
   );
-  transform: skewX(-22deg);
-  animation: ai-sheen-sweep 6s ease-in-out infinite;
+  filter: blur(10px);
 }
 
 @keyframes ai-sheen-sweep {
-  0%,
-  65% {
-    transform: translateX(0) skewX(-22deg);
+  from {
+    transform: translateX(0) skewX(-20deg);
   }
 
-  100% {
-    transform: translateX(500%) skewX(-22deg);
+  to {
+    transform: translateX(450%) skewX(-20deg);
   }
 }
 

@@ -823,3 +823,17 @@ body[layout="mix"] {
     transition: none !important;
   }
 }
+
+/*
+ * 二级菜单默认文字用主题蓝色。
+ * 只提高默认态的优先级，不写 !important：激活态(.is-active)和 hover 仍由各自原有规则覆盖，
+ * 所以点击后的蓝底白字和悬停效果不变。
+ */
+body[layout] .sidebar-container .nest-menu.el-menu-item,
+body[layout] .sidebar-container .nest-menu .el-menu-item,
+body[layout] .sidebar-container .nest-menu > .el-sub-menu__title,
+body[layout] .el-menu--popup .nest-menu.el-menu-item,
+body[layout] .el-menu--popup .nest-menu .el-menu-item,
+body[layout] .el-menu--popup .nest-menu > .el-sub-menu__title {
+  color: var(--el-color-primary);
+}
