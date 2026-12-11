@@ -49,7 +49,10 @@ const getBreadcrumb = (): void => {
     if (!parentRoute) return;
     if (
       parentRoute.path === "/" &&
-      !router.currentRoute.value.path?.startsWith("/monit")
+      !(
+        router.currentRoute.value.path?.startsWith("/monit") ||
+        router.currentRoute.value.path?.startsWith("/istio/level1-vs")
+      )
     )
       return;
     matched.push(parentRoute);

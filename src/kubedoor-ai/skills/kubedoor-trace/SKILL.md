@@ -45,7 +45,7 @@ description: 用链路追踪（Jaeger，可选 ClickHouse 加速）排查接口�
 
 1. 先看查完了没有：`coverage`、`scan`。没查完就缩小时间窗口、加条件再查。
 2. 放宽条件：去掉 `operation`（Span 名可能和想的不一样）、改用 `path` 或 `contains`、扩大时间窗口、换个字段（例如 `host` 换成 `path`）；服务名用 `trace_services` 核对，不要自己拼。
-3. 什么条件都查不到链路时，可能是集群对不上：`trace_fields` 的 `cluster` 是按哪个字段（`key`）、哪些值（`values`，集群名和别名）过滤当前集群；有 traceId 时，`trace_get` 结果里的 `trace.clusters` 是链路里实际上报的集群值。对不上时请管理员在 Agent 管理页给集群加别名，或检查「系统管理 → 链路追踪」的集群字段。
+3. 什么条件都查不到链路时，可能是集群对不上：`trace_fields` 的 `cluster` 是按哪个字段（`key`）、哪些值（`values`，集群名和别名）过滤当前集群；有 traceId 时，`trace_get` 结果里的 `trace.clusters` 是链路里实际上报的集群值。对不上时请管理员在「系统管理 → Agent管理」页给集群加别名，或检查「系统管理 → 链路追踪」的集群字段。
 4. 还是没有：可能没被采样、这个服务没接入链路，或者请求根本没到这个服务（看上游网关）。如实告诉用户查了什么、可能的原因。
 
 ## 6. 分析链路：`trace_get`

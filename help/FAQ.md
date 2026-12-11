@@ -100,12 +100,12 @@ Jstack：先显示线程栈，下载地址在最末尾（截图未滚动到底�
 |---|---|
 | 执行机 | 能用 `kubectl` 连上目标集群；bash 4 及以上（macOS 自带的 bash 3.2 不行） |
 | K8S | 1.21 及以上（用到 `batch/v1` 的 CronJob）。每日采集任务 `kubedoor-collect` 和 agent 创建的定时/周期任务都带 `timeZone: Asia/Shanghai`，1.25 及以上才按北京时间执行；更老的集群安装脚本会自动去掉该字段，按 kube-controller-manager 的时区执行 |
-| metrics-server | **每个纳管集群都要有**（`kubectl top nodes` 能出结果）：「Pod」「节点管理」页和 Deployment 明细里的实时 CPU/内存用量、「节点均衡」都依赖它 |
+| metrics-server | **每个纳管集群都要有**（`kubectl top nodes` 能出结果）：「Pods」「Nodes」页和 Deployment 明细里的实时 CPU/内存用量、「节点均衡」都依赖它 |
 | 时序库 | 在 `deploy/victoria-metrics` 用 Docker Compose 独立部署单机 VictoriaMetrics，或使用已有的 Prometheus / VictoriaMetrics；各集群可用自带 vmagent 采集。「Deployment」页、「K8S资源总览」和高峰期采集的数据都来自时序库，集群还没有监控数据时这些页面是空的 |
 | PostgreSQL | 用 `deploy/postgres` 的 docker compose 起 PostgreSQL 18，或用现成的 PostgreSQL（建议 14 及以上）；K8S 里的 Pod 要能访问到 |
 | 存储 | 独立 Compose 部署的 PostgreSQL 和 VictoriaMetrics 各自使用 Docker 数据卷；KubeDoor 安装不再要求为时序库准备 StorageClass |
 | CPU 架构 | 官方镜像只有 amd64 |
-| 命名空间 | `NAMESPACE` 保持 `kubedoor`：准入 webhook、定时任务、「Agent管理」的「更新」都写死了这个命名空间 |
+| 命名空间 | `NAMESPACE` 保持 `kubedoor`：准入 webhook、定时任务、「系统管理 → Agent管理」的「更新」都写死了这个命名空间 |
 
 ### Q：精简配置里找不到镜像、组件开关或其他高级参数？
 
@@ -145,7 +145,7 @@ Jstack：先显示线程栈，下载地址在最末尾（截图未滚动到底�
 
 - 常见原因：本机这份 `.ai-secrets` 不是这个集群的，例如换了机器或目录执行、而那里留着别的环境的 `.ai-secrets`，或者先执行过 `./install.sh render master` 生成了一份新的；设置了与集群不一致的环境变量 `AI_INTERNAL_TOKEN` / `AI_ENCRYPTION_KEY` 也会这样。本机没有 `.ai-secrets` 时不会报错，脚本会直接沿用集群里的密钥。
 - 处理：恢复与集群对应的 `.ai-secrets` 备份；或者删掉（移走）本机这份不一致的 `.ai-secrets`（并去掉上面两个环境变量），脚本会沿用集群里已有的密钥并重新写出该文件。
-- 加密密钥一旦丢失或更换，「Agent管理」→「AI Kubeconfig」里保存过的 kubeconfig 都无法解密，只能重新上传。
+- 加密密钥一旦丢失或更换，「系统管理 → Agent管理」→「AI Kubeconfig」里保存过的 kubeconfig 都无法解密，只能重新上传。
 - 请把 `kubedoor.conf.ai-secrets`、`kubectl -n kubedoor get secret kubedoor-ai-security -o yaml` 的输出和 PostgreSQL 数据一起备份，不要提交到 Git。
 
 ### Q：kubedoor-master 一直重启，日志里有「PostgreSQL 初始化失败」？
@@ -209,7 +209,7 @@ Web 里的 nginx 启动时要解析配置中引用的 Service（`kubedoor-master
 - 更新完整发布包后，控制端执行 `./install.sh master`，每个业务集群执行 `./install.sh agent`。推荐镜像版本由 `deploy/install.sh` 顶部的镜像配置区提供；如果旧 `kubedoor.conf` 中已有 `TAG_*`，请同步更新或删除覆盖项。需要固定版本时，在自己的配置中追加 `TAG_*`，master、web、ai 请使用相互匹配的版本。
 - 所有镜像都是 `imagePullPolicy: Always`，同一个 tag 想重新拉取时执行 `kubectl -n kubedoor rollout restart deploy/<名称>`。
 - master 和 kubedoor-ai 使用 Recreate 方式更新，升级期间会短暂不可用，agent 会自动重连。**开启了「准入控制」的集群，在 master 重启期间 Deployment 的创建、发布、扩缩容会被拒绝**，请避开发布时段，或者先关闭准入控制。
-- 也可以在「Agent管理」点「更新」只升级某个集群的 agent 镜像。之后请在该集群配置里追加或更新 `TAG_AGENT` 为同一版本，否则下次 `./install.sh agent` 会改回去；新版本改了部署模板（权限、端口等）时仍要重跑 `./install.sh agent`。
+- 也可以在「系统管理 → Agent管理」点「更新」只升级某个集群的 agent 镜像。之后请在该集群配置里追加或更新 `TAG_AGENT` 为同一版本，否则下次 `./install.sh agent` 会改回去；新版本改了部署模板（权限、端口等）时仍要重跑 `./install.sh agent`。
 - 从 2.0.x 升级到 2.1：外部 MCP 改由 kubedoor-ai 提供，固定 2.1 版本时在 `kubedoor.conf` 中追加 `TAG_AI="2.1.0"`；旧的 `kubedoor-mcp` 不会被脚本删除，可手动删除 `kubectl -n kubedoor delete deploy/kubedoor-mcp svc/kubedoor-mcp --ignore-not-found`；MCP 客户端地址改为 `/mcp`（`/sse` 仍兼容）。
 - 升级时保留 `kubedoor.conf.ai-secrets` 和 Secret `kubedoor-ai-security`。
 
@@ -217,7 +217,7 @@ Web 里的 nginx 启动时要解析配置中引用的 Service（`kubedoor-master
 
 不能原地升级。2.x 改用 `install.sh` 部署，PostgreSQL 是唯一的数据库，旧 Helm chart 注入的 `CK_*` 变量新版不再读取，旧数据也不能直接沿用，请按全新安装处理：
 
-1. 旧环境开了「准入控制」的，先在旧版 Web 的「Agent管理」里关闭，避免切换期间 webhook 拒绝 Deployment 变更。
+1. 旧环境开了「准入控制」的，先在旧版 Web 的「系统管理 → Agent管理」里关闭，避免切换期间 webhook 拒绝 Deployment 变更。
 2. 用 `helm list -A` 找到旧版的 release，`helm uninstall` 卸载。
 3. 按[部署文档](../deploy/README.md)起 PostgreSQL，再安装控制端和集群端。
 
@@ -225,7 +225,7 @@ Web 里的 nginx 启动时要解析配置中引用的 Service（`kubedoor-master
 
 ### Q：卸载要注意什么？
 
-- **先在「Agent管理」关闭各集群的「准入控制」。** 卸载不会删除集群级的 webhook 配置，残留的配置会继续拒绝该集群的 Deployment 变更；已经卸载了就执行 `kubectl delete mutatingwebhookconfiguration kubedoor-admis-configuration`。
+- **先在「系统管理 → Agent管理」关闭各集群的「准入控制」。** 卸载不会删除集群级的 webhook 配置，残留的配置会继续拒绝该集群的 Deployment 变更；已经卸载了就执行 `kubectl delete mutatingwebhookconfiguration kubedoor-admis-configuration`。
 - `./install.sh uninstall master` 和 `./install.sh uninstall agent` 都会连同 `kubedoor` 命名空间一起删除：控制端和集群端装在同一个集群时，卸载任一端都会把另一端一起删掉；agent 创建的定时任务、旧版遗留在该命名空间内的 VictoriaMetrics PVC 也会被删除。旧版时序库应先备份、迁移并确认查询和写入正常，再清理旧资源。
 - 卸载控制端前，先备份 `kubedoor.conf.ai-secrets` 和 Secret `kubedoor-ai-security`。
 - 独立 Compose 部署的 PostgreSQL 和 VictoriaMetrics 在 K8S 外，数据保存在各自的 Docker 卷里，不受 KubeDoor 卸载影响。
@@ -240,9 +240,9 @@ Web 里的 nginx 启动时要解析配置中引用的 Service（`kubedoor-master
 
 ## Agent 连接
 
-### Q：「Agent管理」里集群一直显示「离线」，或者根本没出现？
+### Q：「系统管理 → Agent管理」里集群一直显示「离线」，或者根本没出现？
 
-agent 装好后会主动用 WebSocket 连接 master，第一次连上时自动登记到「Agent管理」。先在该业务集群看 agent 日志：
+agent 装好后会主动用 WebSocket 连接 master，第一次连上时自动登记到「系统管理 → Agent管理」。先在该业务集群看 agent 日志：
 
 ```bash
 kubectl -n kubedoor logs deploy/kubedoor-agent --tail=50
@@ -290,11 +290,11 @@ Agent 已经能用，只是在 2 分钟的验证时间里，时序库还没查�
 
 - 抓取失败：按报错检查 kube-state-metrics、node-exporter 的 Pod 和端口，或 kubelet（cadvisor）的权限。
 - 抓取正常但查不到：检查 vmagent 日志里的远程写错误、远程写地址和账号，以及控制端的 `PROM_URL` 和远程写地址是不是同一个时序库。
-- 处理完后（或者只是数据到得晚），在「Agent管理」打开这条安装记录点「重新验证指标采集」：只重新查询时序库，不连接集群，也不需要重新上传 kubeconfig。
+- 处理完后（或者只是数据到得晚），在「系统管理 → Agent管理」打开这条安装记录点「重新验证指标采集」：只重新查询时序库，不连接集群，也不需要重新上传 kubeconfig。
 
 旧版 master 按 `timestamp(up{…} == 1)` 判断新样本，在 VictoriaMetrics 上取到的是按 5 分钟对齐的计算时刻，刚装好的集群经常被误判为没通过；更新 master 镜像后点「重新验证指标采集」即可。
 
-### Q：在「Agent管理」核对或重试安装记录时提示「Kubernetes GET /api/v1/namespaces/kube-system：认证失败（HTTP 401）」？
+### Q：在「系统管理 → Agent管理」核对或重试安装记录时提示「Kubernetes GET /api/v1/namespaces/kube-system：认证失败（HTTP 401）」？
 
 目标集群的 API Server 拒绝了这条记录保存的凭据，和已经安装好的 Agent 无关（Agent 用自己的 ServiceAccount）。
 
@@ -306,7 +306,7 @@ Agent 已经能用，只是在 2 分钟的验证时间里，时序库还没查�
 
 目标命名空间里有不属于这次安装的 Agent 资源。最常见的是重装了控制端（新的数据库里没有原来的安装记录），而业务集群里还留着之前装的 Agent；也可能是脚本安装的 Agent，或者集群名称不同的 Agent。提示里列出了每个资源和原因。
 
-确认这些资源可以接管后，点「强制覆盖安装」：安装向导第 6 步在错误提示下方，「Agent管理」的安装弹窗在检测结果下方。确认框会再列一遍要接管的资源，确认后按这次的配置重新安装，原来的 Agent 改连当前控制端。**如果另一套 KubeDoor 还在使用这个 Agent，那套会失去这个集群**，确认前先核对。
+确认这些资源可以接管后，点「强制覆盖安装」：安装向导第 6 步在错误提示下方，「系统管理 → Agent管理」的安装弹窗在检测结果下方。确认框会再列一遍要接管的资源，确认后按这次的配置重新安装，原来的 Agent 改连当前控制端。**如果另一套 KubeDoor 还在使用这个 Agent，那套会失去这个集群**，确认前先核对。
 
 不想接管时，先在目标集群里删掉旧的 Agent 资源再安装。控制端自己记录里的冲突不能强制覆盖：同一个集群名称已被另一个在线的集群使用、同一个集群已用别的名称接入、已有安装任务正在执行。
 
@@ -314,15 +314,15 @@ Agent 已经能用，只是在 2 分钟的验证时间里，时序库还没查�
 
 集群在第一次连接时登记，Web 上目前没有删除入口，旧名字会一直显示为「离线」，资源页的集群下拉框里也还能看到它（选中后实时查询会失败）。
 
-改名相当于接入一个新集群：要重跑 `./install.sh agent`（agent 上报的集群名和 vmagent 打的集群标签都来自 `K8S_NAME`），并在「Agent管理」里重新打开「自动采集」「准入控制」等开关；旧名字下的管控表、采集数据、告警和事件不会迁移到新名字。**改名前请先关闭旧名字的「准入控制」**，否则集群里的 webhook 配置仍在生效，而新名字在库里是未开启状态。
+改名相当于接入一个新集群：要重跑 `./install.sh agent`（agent 上报的集群名和 vmagent 打的集群标签都来自 `K8S_NAME`），并在「系统管理 → Agent管理」里重新打开「自动采集」「准入控制」等开关；旧名字下的管控表、采集数据、告警和事件不会迁移到新名字。**改名前请先关闭旧名字的「准入控制」**，否则集群里的 webhook 配置仍在生效，而新名字在库里是未开启状态。
 
 ---
 
 ## 采集、管控表与看板
 
-### Q：「资源管理」→「Deployment」页是空的，但「Pod」等页面正常？
+### Q：「资源管理 → Deployment」页是空的，但「Pods」等页面正常？
 
-「Deployment」页的列表来自时序库：按 `<PROM_K8S_TAG_KEY>="<K8S_NAME>"` 查询 kube-state-metrics 的 `kube_deployment_spec_replicas` 等指标生成；而「Pod」「Service」「StatefulSet」等页面由 agent 直接查 K8S。这一页为空，说明时序库里查不到这个集群的数据：
+「Deployment」页的列表来自时序库：按 `<PROM_K8S_TAG_KEY>="<K8S_NAME>"` 查询 kube-state-metrics 的 `kube_deployment_spec_replicas` 等指标生成；而「Pods」「Service」「StatefulSet」等页面由 agent 直接查 K8S。这一页为空，说明时序库里查不到这个集群的数据：
 
 1. 采集是否正常：在该业务集群执行 `kubectl -n kubedoor get pods`，确认 vmagent、kube-state-metrics（开启了自带组件时）在运行，再看 `kubectl -n kubedoor logs deploy/vmagent --tail=50` 有没有远程写报错。网页安装需检查 KubeDoor 入口及其 `METRICS_WRITE_URL` 后端是否可达；脚本安装需检查 `REMOTE_WRITE_URL` 是否能从业务集群访问。
 2. 集群标签是否对得上：在 `/grafana/` 的 Explore 里选数据源 KubeDoor-Prometheus（或用时序库自带的查询页面）执行下面的查询，结果里应该有一行的值等于 `<K8S_NAME>`。查不到这个标签，说明 master 与 agent 的 `PROM_K8S_TAG_KEY` 不一致，或者已有的 Prometheus 没有打集群标签；值不一样，说明 `K8S_NAME` 与时序库里的标签值不一致。
@@ -335,7 +335,7 @@ Agent 已经能用，只是在 2 分钟的验证时间里，时序库还没查�
 
 新建的 Deployment 要等被抓取（自带 vmagent 每 30 秒抓取一次）并写入时序库后才会出现。「K8S资源总览」和高峰期采集也都依赖时序库。
 
-### Q：「Pod」「节点管理」页没有 CPU/内存用量，「节点均衡」分析不了？
+### Q：「Pods」「Nodes」页没有 CPU/内存用量，「节点均衡」分析不了？
 
 这些实时用量来自 K8S 的 Metrics API（metrics-server），不是时序库。在该业务集群执行 `kubectl top nodes`、`kubectl top pods -A`，报错就说明没有可用的 metrics-server，装上即可。Deployment 明细里 Pod 的 CPU/内存同理。
 
@@ -343,7 +343,7 @@ Agent 已经能用，只是在 2 分钟的验证时间里，时序库还没查�
 
 这三处的数据都来自高峰期采集（从时序库读取每天高峰时段的用量，写入 PostgreSQL），需要先开启：
 
-1. 「Agent管理」打开该集群的「自动采集」，在「开启自动采集」窗口填写「高峰时段」（格式 `HH:MM:SS-HH:MM:SS`，按北京时间，默认 `10:00:00-11:30:00`）。
+1. 「系统管理 → Agent管理」打开该集群的「自动采集」，在「开启自动采集」窗口填写「高峰时段」（格式 `HH:MM:SS-HH:MM:SS`，按北京时间，默认 `10:00:00-11:30:00`）。
 2. 点「采集」，在「采集历史数据」窗口设置「采集天数」（默认 10，范围 1~90），立即补采历史数据。没打开「自动采集」时「采集」按钮不可用。
 3. 之后 CronJob `kubedoor-collect` 每天北京时间 01:00 对所有开启了「自动采集」的集群采集昨天和今天的数据（今天的高峰时段还没结束就跳过今天）。
 
@@ -481,7 +481,7 @@ kubectl delete mutatingwebhookconfiguration kubedoor-admis-configuration
 kubectl label namespace <命名空间> kubedoor-ignore=true
 ```
 
-KubeDoor 恢复后，在「Agent管理」把「准入控制」拨到关闭（会提示「Webhook is already closed!」）来同步状态，需要时再重新开启。排查时看 `kubectl -n kubedoor logs deploy/kubedoor-agent | grep admis`，以及 master、PostgreSQL 是否正常。
+KubeDoor 恢复后，在「系统管理 → Agent管理」把「准入控制」拨到关闭（会提示「Webhook is already closed!」）来同步状态，需要时再重新开启。排查时看 `kubectl -n kubedoor logs deploy/kubedoor-agent | grep admis`，以及 master、PostgreSQL 是否正常。
 
 ### Q：发布时报「…请先新增服务。」？
 
@@ -492,7 +492,7 @@ admission webhook "kubedoor-admis.mutating.webhook" denied the request: master(a
 该服务不在管控表里，且这个集群没有开「新服务免确认」。二选一：
 
 - 在「高峰资源」→「高峰资源管控」点「新增资源」登记该服务，**「指定Pod」填期望的副本数**（0 表示发布但暂不启动 Pod，新增时不能填 -1）。
-- 在「Agent管理」打开该集群的「新服务免确认」：未登记的服务直接放行、不改写。
+- 在「系统管理 → Agent管理」打开该集群的「新服务免确认」：未登记的服务直接放行、不改写。
 
 ### Q：新登记的服务被缩成了 0 个副本？
 
@@ -559,8 +559,8 @@ DeepSeek 等供应商的填写示例见 [AI 助手说明](../docs/ai-assistant.m
 
 AI 的通用 K8S 工具（K8S API、kubectl、istioctl、Pod 内命令等）要么经支持该能力的 agent 在集群内执行，要么用「AI Kubeconfig」直连。两者都有时优先经 agent（master 复核、agent 二次校验，诊断命令也在业务集群里跑），agent 离线或版本不支持时才用 kubeconfig。任选其一恢复：
 
-- 提示「Agent 不在线」时先让 agent 恢复在线（见上文「Agent 连接」）；提示版本不支持时，把该集群的 agent 升级到与控制端相同的版本（改 `TAG_AGENT` 后 `./install.sh agent`，或在「Agent管理」点「更新」）。
-- 网页安装的 Agent（包括安装向导第 6 步在本集群装的）会在安装时用 Agent 服务账号自动配置「AI Kubeconfig」，列里显示「自动配置」，不用再上传。显示「未配置」的（脚本安装、早先安装的，或自动配置没成功的，原因见该集群的安装记录）可以在「Agent管理」的「AI Kubeconfig」列「上传」kubeconfig（仅系统管理员；YAML / JSON，最大 1 MiB），测试通过后保存。只接受自包含的配置：CA 证书只能内嵌、不能引用文件，凭据只能是 token 或内嵌的客户端证书和私钥，不支持 `exec`、`auth-provider` 插件。手动上传的不会被之后的自动配置覆盖。
+- 提示「Agent 不在线」时先让 agent 恢复在线（见上文「Agent 连接」）；提示版本不支持时，把该集群的 agent 升级到与控制端相同的版本（改 `TAG_AGENT` 后 `./install.sh agent`，或在「系统管理 → Agent管理」点「更新」）。
+- 网页安装的 Agent（包括安装向导第 6 步在本集群装的）会在安装时用 Agent 服务账号自动配置「AI Kubeconfig」，列里显示「自动配置」，不用再上传。显示「未配置」的（脚本安装、早先安装的，或自动配置没成功的，原因见该集群的安装记录）可以在「系统管理 → Agent管理」的「AI Kubeconfig」列「上传」kubeconfig（仅系统管理员；YAML / JSON，最大 1 MiB），测试通过后保存。只接受自包含的配置：CA 证书只能内嵌、不能引用文件，凭据只能是 token 或内嵌的客户端证书和私钥，不支持 `exec`、`auth-provider` 插件。手动上传的不会被之后的自动配置覆盖。
 
 已入库的历史数据和监控指标等现有接口不受影响。
 
@@ -568,7 +568,7 @@ AI 的通用 K8S 工具（K8S API、kubectl、istioctl、Pod 内命令等）要�
 
 AI 自己写 MetricsQL 查询只在时序库是 VictoriaMetrics 时可用（`PROM_TYPE` 为 `Victoria-Metrics-Single` 或 `Victoria-Metrics-Cluster`）。时序库是 Prometheus 时，AI 仍可使用 KubeDoor 现有的指标接口。
 
-### Q：「Agent管理」的「AI Kubeconfig」列显示「AI 未启用」？
+### Q：「系统管理 → Agent管理」的「AI Kubeconfig」列显示「AI 未启用」？
 
 AI 助手没有开关，这个提示表示 Web 暂时连不上 kubedoor-ai（此时「上传」「管理」按钮不可用）。检查：
 
@@ -583,7 +583,7 @@ kubedoor-ai 启动时要连接 PostgreSQL，并读取 Secret `kubedoor-ai-securi
 
 「自动配置」表示网页安装 Agent 时，master 读取了该集群 Secret `kubedoor-agent` 里 Agent 服务账号的长期令牌（权限与 Agent 相同），集群地址和 CA 沿用安装时的 kubeconfig，交给 kubedoor-ai 测试连通后保存。上传的个人 kubeconfig 本身不长期保存。
 
-没有显示「自动配置」时，在「Agent管理」→「安装 Agent」打开该集群的安装记录，「AI Kubeconfig」一行写着原因，常见的有：
+没有显示「自动配置」时，在「系统管理 → Agent管理」→「安装 Agent」打开该集群的安装记录，「AI Kubeconfig」一行写着原因，常见的有：
 
 - kubedoor-ai 连不上该集群的 API Server（测试没通过）：安装时是 master 去连的，kubedoor-ai 和 master 在同一个命名空间，一般网络相同；多半是 API Server 只对安装时的出口放行，或安装后又关了。AI 照样经 Agent 工作，确实需要时再手动上传一份 kubeconfig。
 - 该集群已有手动上传的 kubeconfig（列里显示它的 context 名）：自动配置不会覆盖它。
@@ -617,7 +617,7 @@ kubedoor-ai 启动时要连接 PostgreSQL，并读取 Secret `kubedoor-ai-securi
 
 ### Q：「获取运行配置」点了没反应或报错？AI 能看服务配置、查数据库吗？
 
-「获取运行配置」（Deployment 页、Deployment 明细里的 Pod、Pod 页的操作菜单）调用的是你们自己提供的接口：系统管理员在「系统管理 → 获取运行配置接口」填写接口地址和请求头并保存，页面右侧写明了入参和返回格式。
+「获取运行配置」（Deployment 页、Deployment 明细里的 Pod、Pods 页的操作菜单）调用的是你们自己提供的接口：系统管理员在「系统管理 → 获取运行配置接口」填写接口地址和请求头并保存，页面右侧写明了入参和返回格式。
 
 - 按钮置灰：账号在这个集群没有「查看运行配置」权限（默认读写及以上），在「系统管理 → 人员和AI权限与审批」调整。接口返回的是明文密码，请只给需要的人开放。
 - 提示「还没有配置获取运行配置接口」：接口没配置或没启用。报超时：接口在设定的超时时间内（默认 60 秒，含接口返回 202 后的重试）没有采集完，稍后再点一次，或者调大超时。其他错误会显示接口返回的状态码和原因，可以先在配置页的「测试」卡片里试。
@@ -670,7 +670,7 @@ kubectl -n kubedoor rollout restart deploy/kubedoor-web
 - **集群授权**：在「用户与权限」里给用户指定某个集群「管理员 / 读写 / 只读 / 无」，**优先于全局角色**（系统管理员不能单独授权）；没有单独授权的集群按全局角色兜底。设为「无」的集群在下拉框、告警、事件、AI 助手里都看不到。
 - **能做哪些操作**：在「系统管理 → 人员和AI权限与审批」里按操作类型（重启、扩缩容、删除 Pod、编辑 YAML、网页终端、CoreDNS 修改、Istio 修改等）勾选只读 / 读写 / 管理员能不能做，只有系统管理员能改。默认和以往一样读写及以上能做、只读不能做，只有 CoreDNS 修改、Istio 修改默认只有管理员能做。没有权限时会提示「当前账号在集群 xxx 是「只读」权限，不能执行「扩缩容」」，页面上对应的按钮也会置灰。
 - 选中只读集群时，集群下拉框旁会显示「只读」；是「管理员」权限的集群显示「管理员」。
-- 「Agent管理」和「系统管理」只有系统管理员能看到。
+- 「系统管理」（含 Agent管理）只有系统管理员能看到。
 - 例外：「更新」镜像对没有「更新镜像」权限的只读账号也可能放行，由 master 按「镜像管理 → 镜像更新规则」判断，见 [K8S微服务镜像更新配置说明](K8S微服务镜像更新配置说明.md)。
 - 查看 Secret 的 YAML 需要该集群的「查看 Secret 内容」权限，「获取运行配置」需要「查看运行配置」权限（默认都是读写及以上）。
 - AI 助手、企微机器人按这张表：没有权限的操作直接拒绝；有权限时按表里的「审批」列决定要不要你批准（默认业务变更和 kubectl 等修改要批准）。AI 的共享记忆属于全局资源，要全局角色是读写、集群管理员或系统管理员才能编辑。

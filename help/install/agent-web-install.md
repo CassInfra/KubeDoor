@@ -1,12 +1,12 @@
 # Agent 网页安装方案与实现
 
-在 `/#/workbench/index` 的 Agent 管理页完成目标 K8S 的接入。常规操作为：**上传 kubeconfig → 确认集群信息 → 安装并等待上线**。安装接口、后台任务、独立 Agent 凭据、共享模板及 vmagent 直连时序库均已实现；使用方式见 [安装说明](../../deploy/README.md)。
+在「系统管理 → Agent管理」页（`/#/workbench/index`）完成目标 K8S 的接入。常规操作为：**上传 kubeconfig → 确认集群信息 → 安装并等待上线**。安装接口、后台任务、独立 Agent 凭据、共享模板及 vmagent 直连时序库均已实现；使用方式见 [安装说明](../../deploy/README.md)。
 
 实现入口：master 的 `agent_install/`、Web 的 `views/workbench/AgentInstallDialog.vue`。上线需重新构建 master/Web 镜像并应用新版 master 清单；不要求预先安装 Agent 或启用 AI 功能。浏览器操作使用模拟接口验证，尚未对真实目标 K8S 执行安装。
 
 ## 1. 页面怎么简化
 
-Agent 管理页增加管理员可见的「安装 Agent」按钮，打开三步向导。
+「系统管理 → Agent管理」页增加管理员可见的「安装 Agent」按钮，打开三步向导。
 
 ### 第一步：连接目标集群
 
@@ -117,7 +117,7 @@ Agent 列表的版本号是一个菜单：更新、重启、修复。「修复�
 
 ### 清理重复组件
 
-Agent 管理页的「组件」列会标出重复安装的组件，例如 `vmagent ×2`：KubeDoor 装在 `kubedoor` 命名空间的一套，加上集群里原有监控栈的一套，数据会重复采集。勾选集群后点「清理重复组件」，选择范围：
+「系统管理 → Agent管理」页的「组件」列会标出重复安装的组件，例如 `vmagent ×2`：KubeDoor 装在 `kubedoor` 命名空间的一套，加上集群里原有监控栈的一套，数据会重复采集。勾选集群后点「清理重复组件」，选择范围：
 
 | 范围 | 删除 | 保留 |
 | --- | --- | --- |

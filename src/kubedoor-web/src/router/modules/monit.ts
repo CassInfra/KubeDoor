@@ -34,7 +34,7 @@ export default {
       meta: {
         keepAlive: true,
         usePathKey: true,
-        title: "Pod",
+        title: "Pods",
         icon: "ep:box",
         showLink: VITE_HIDE_HOME === "true" ? false : true
       }
@@ -123,10 +123,41 @@ export default {
       name: "NodeManager",
       component: () => import("@/views/monit/nodemanager/index.vue"),
       meta: {
-        title: "节点管理",
+        title: "Nodes",
         icon: "ep:cpu",
         showLink: VITE_HIDE_HOME === "true" ? false : true
       }
+    },
+    {
+      // ISTIO管理:全局 VirtualService 管理,放在「资源管理」最后
+      path: "/istio",
+      redirect: "/istio/level1-vs",
+      meta: {
+        icon: "ep:connection",
+        title: $t("menus.istioManagement")
+      },
+      children: [
+        {
+          path: "/istio/level1-vs",
+          name: "Level1VirtualService",
+          component: () => import("@/views/istio/level1-vs/index.vue"),
+          meta: {
+            title: $t("menus.istioManagement"),
+            // 切换组只改 ?group=,按 path 复用页面不重建;地址栏变化在页面里 watch 处理
+            usePathKey: true
+          }
+        },
+        {
+          path: "/istio/level1-vs/detail/:id",
+          name: "Level1VirtualServiceDetail",
+          component: () => import("@/views/istio/level1-vs/detail.vue"),
+          meta: {
+            title: "VirtualService详情",
+            showLink: false,
+            activePath: "/istio/level1-vs"
+          }
+        }
+      ]
     }
   ]
 } satisfies RouteConfigsTable;

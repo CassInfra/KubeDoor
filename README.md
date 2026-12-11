@@ -264,7 +264,7 @@ K8S资源总览：多集群资源、风险节点、今日异常告警与事件�
 - 🚪**统一入口**：Web、Grafana、AI助手和MCP共用一个NodePort，登录与权限都由master管理。
 - 👥**账号与权限【2.2】**：本地账号 + LDAP，按集群授权「管理员 / 读写 / 只读 / 无」；「人员和AI权限与审批」【2.6】按27类操作配置每级权限能做什么、AI做哪些操作要人工批准；「MCP权限与审批」单独配置外部MCP的工具类别、读写与审批；写操作全部留痕审计。
 - 🖥**界面配置【2.6】**：通用配置、消息通知、事件告警规则、镜像仓库、LDAP、IM机器人等都在「系统管理」里，保存即生效，敏感值加密保存。
-- 🛰**Agent管理**：网页安装Agent，批量更新与重启，配置采集与准入控制。
+- 🛰**系统管理 → Agent管理**：网页安装Agent，批量更新与重启，配置采集与准入控制。
 
 <details close>
 <summary>🔍点击展开截图 ...</summary>
@@ -312,18 +312,18 @@ sh install.sh
 
 #### ③ 网页安装kubedoor-agent
 
-以`kubedoor`和向导中设置的密码登录，打开「Agent管理」→「安装 Agent」，上传目标集群的kubeconfig、确认集群标识，即可安装Agent和指标采集组件；进度逐步显示，并验证Agent上线和指标写入。控制端要能访问目标集群的API Server。
+以`kubedoor`和向导中设置的密码登录，打开「系统管理 → Agent管理」→「安装 Agent」，上传目标集群的kubeconfig、确认集群标识，即可安装Agent和指标采集组件；进度逐步显示，并验证Agent上线和指标写入。控制端要能访问目标集群的API Server。
 
 #### 首次使用
 
-1. 在「Agent管理」确认集群在线，打开「自动采集」并设置高峰时段，点「采集」补齐历史数据；在「高峰资源管控」确认数据无误后，再按需开启「准入控制」（默认关闭）。
+1. 在「系统管理 → Agent管理」确认集群在线，打开「自动采集」并设置高峰时段，点「采集」补齐历史数据；在「高峰资源管控」确认数据无误后，再按需开启「准入控制」（默认关闭）。
 2. 点顶栏「AI 助手」→「模型设置」，填写模型的Base URL、API Key和模型名，即可开始对话。
 3. 在「系统管理」添加用户、按集群授权或接入LDAP，按需配置消息通知、IM机器人等。
 
 #### 生产环境提示
 
 - 🔒Web默认是HTTP，生产环境建议在前面加HTTPS（需支持WebSocket）；TLS在nginx之前终结时，把「系统管理 → 通用配置」里的Cookie Secure设为`true`。
-- 🚧准入控制为fail-closed，卸载或重装agent前，先在「Agent管理」关闭「准入控制」。
+- 🚧准入控制为fail-closed，卸载或重装agent前，先在「系统管理 → Agent管理」关闭「准入控制」。
 - 💾备份PostgreSQL和`kubedoor`命名空间里的Secret；`kubedoor-ai-security`里的加密密钥变了，已保存的kubeconfig、通知token等都无法解密。
 - 👀对集群只读的账号经AI能做的只读查询（如K8S API GET）比页面更宽，Secret脱敏是尽力而为，请按需分配账号。
 
@@ -340,7 +340,7 @@ sh install.sh upgrade
 
 - 升级前先备份PostgreSQL；可以先执行`sh install.sh upgrade --dry-run`查看升级计划（不修改集群）。
 - 脚本升级master、web、AI和alarm，保留现有配置和数据，旧版本的配置自动迁入数据库。master会重启，开启了准入控制的集群这段时间Deployment变更会被拒绝，建议低峰期操作。
-- Agent在「Agent管理」里勾选集群「批量更新」。
+- Agent在「系统管理 → Agent管理」里勾选集群「批量更新」。
 - 备份文件、旧配置迁移、Grafana看板同步和失败重试等说明见[部署指南 · 更新已有控制端](deploy/README.md#更新已有控制端包括-230)。
 - 从1.x（Helm）升级：数据不迁移，先在旧版关闭准入控制、`helm uninstall`卸载，再按[快速部署](#快速部署)全新安装。2.3之前的旧脚本部署见[旧部署工具](tools/legacy-install/README.md)里各版本的升级说明。
 

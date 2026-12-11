@@ -268,7 +268,7 @@ Peak resource dashboard (Grafana): global peak-hour resource statistics with a T
 - 🚪**Single entry point**: the Web UI, Grafana, the AI assistant and MCP share one NodePort, and logins and permissions are managed by the master.
 - 👥**Accounts and permissions [2.2]**: local accounts plus LDAP, with per-cluster grants (Admin / Read-write / Read-only / None); 「人员和AI权限与审批」 (Person & AI permissions & approvals) [2.6] sets, for 27 operation types, what each level may do and which AI operations need human approval; 「MCP权限与审批」 (MCP permissions & approvals) separately controls external MCP tool categories, read/write levels and approvals; every write operation is audited.
 - 🖥**Console settings [2.6]**: general settings, notifications, event alert rules, image registries, LDAP, the IM bots and more live under 「系统管理」 (System), take effect on save, and store sensitive values encrypted.
-- 🛰**Agent management**: install Agents from the Web UI, update and restart them in bulk, and configure collection and admission control.
+- 🛰**System → Agent management**: install Agents from the Web UI, update and restart them in bulk, and configure collection and admission control.
 
 <details close>
 <summary>🔍Click to expand screenshots ...</summary>
@@ -316,18 +316,18 @@ Open the printed address, enter the setup key and go through the six steps: envi
 
 #### ③ Install kubedoor-agent from the Web UI
 
-Sign in as `kubedoor` with the password set in the wizard, open 「Agent管理」 (Agent Management; English UI: "Workbench") → 「安装 Agent」 (Install Agent), upload the target cluster's kubeconfig and confirm the cluster identifier to install the Agent and the metrics collection components; progress is shown step by step, and both the Agent coming online and its metric writes are verified. The control plane must be able to reach the target cluster's API Server.
+Sign in as `kubedoor` with the password set in the wizard, open 「系统管理 → Agent管理」 (System → Agent Management; English UI: "Workbench") → 「安装 Agent」 (Install Agent), upload the target cluster's kubeconfig and confirm the cluster identifier to install the Agent and the metrics collection components; progress is shown step by step, and both the Agent coming online and its metric writes are verified. The control plane must be able to reach the target cluster's API Server.
 
 #### First Steps
 
-1. In 「Agent管理」, check that the cluster is online, turn on 「自动采集」 (auto collection), set the peak hours and click 「采集」 (Collect) to backfill historical data; once the data in 「高峰资源管控」 (Peak Resource Control) looks right, turn on 「准入控制」 (admission control) as needed (off by default).
+1. In 「系统管理 → Agent管理」 (System → Agent Management), check that the cluster is online, turn on 「自动采集」 (auto collection), set the peak hours and click 「采集」 (Collect) to backfill historical data; once the data in 「高峰资源管控」 (Peak Resource Control) looks right, turn on 「准入控制」 (admission control) as needed (off by default).
 2. Click 「AI 助手」 → 「模型设置」 (Model Settings) in the top bar, enter the model's Base URL, API Key and name, and start chatting.
 3. Under 「系统管理」 (System), add users, grant cluster permissions or connect LDAP, and set up notifications, the IM bots and so on as needed.
 
 #### Production Tips
 
 - 🔒The Web UI uses plain HTTP by default; in production, put HTTPS in front of it (with WebSocket support), and when TLS terminates in front of nginx, set Cookie Secure to `true` under 「系统管理 → 通用配置」 (System → General settings).
-- 🚧Admission control is fail-closed; turn off 「准入控制」 in 「Agent管理」 before uninstalling or reinstalling an agent.
+- 🚧Admission control is fail-closed; turn off 「准入控制」 in 「系统管理 → Agent管理」 before uninstalling or reinstalling an agent.
 - 💾Back up PostgreSQL and the Secrets in the `kubedoor` namespace; if the encryption key in `kubedoor-ai-security` changes, saved kubeconfigs, notification tokens and other encrypted data can no longer be decrypted.
 - 👀Through the AI, accounts with read-only access to a cluster can run a wider range of read-only queries (e.g. K8S API GET) than the pages allow, and Secret redaction is best-effort, so hand out accounts accordingly.
 
@@ -344,7 +344,7 @@ sh install.sh upgrade
 
 - Back up PostgreSQL first; `sh install.sh upgrade --dry-run` shows the upgrade plan without changing the cluster.
 - The script upgrades master, web, AI and alarm, keeps the existing settings and data, and migrates settings from older versions into the database automatically. The master restarts, and in clusters with admission control enabled, Deployment changes are rejected in the meantime, so upgrade off-peak.
-- Agents are updated in 「Agent管理」: select the clusters and use 「批量更新」 (bulk update).
+- Agents are updated in 「系统管理 → Agent管理」: select the clusters and use 「批量更新」 (bulk update).
 - For backup files, settings migration, Grafana dashboard sync and retrying after failures, see [Deployment guide · Updating an existing control plane](deploy/README.md#更新已有控制端包括-230) (Chinese).
 - From 1.x (Helm): data is not migrated; turn off admission control in the old version, run `helm uninstall`, then do a fresh installation as in [Quick Start](#quick-start). For legacy script deployments older than 2.3, see the per-version upgrade notes in the [legacy installer](tools/legacy-install/README.md) (Chinese).
 

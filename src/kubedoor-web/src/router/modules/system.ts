@@ -1,4 +1,7 @@
-// 系统管理:用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
+const { VITE_HIDE_HOME } = import.meta.env;
+import { $t } from "@/plugins/i18n";
+
+// 系统管理:Agent 管理、用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
 export default {
   path: "/system",
   redirect: "/system/users",
@@ -9,6 +12,17 @@ export default {
     roles: ["admin"]
   },
   children: [
+    {
+      // Agent 管理:维护集群、安装 Agent(原一级菜单,按产品要求移到系统管理第一个)
+      path: "/workbench/index",
+      name: "workbench",
+      component: () => import("@/views/workbench/index.vue"),
+      meta: {
+        title: $t("menus.resourceWorkbench"),
+        roles: ["admin"],
+        showLink: VITE_HIDE_HOME === "true" ? false : true
+      }
+    },
     {
       path: "/system/users",
       name: "SystemUsers",

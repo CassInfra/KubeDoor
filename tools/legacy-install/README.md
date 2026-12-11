@@ -32,7 +32,7 @@ KubeDoor 分控制端(master)和集群端(agent)两部分:
 |---|---|
 | 执行机器 | 能直接跑 `kubectl` 并连上目标集群,bash 4 以上、Python 3 和 PyYAML（`python3 -m pip install PyYAML`）。使用完整仓库，Agent 渲染模块位于 `src/kubedoor-master/agent_install/` |
 | K8S | 1.21+(用到了 `batch/v1` 的 CronJob)。每日采集和 agent 建的定时/周期任务按北京时间执行,这需要 1.25+(CronJob 的 `timeZone` 字段);更老的集群安装脚本会自动去掉该字段并提示,按 kube-controller-manager 的时区执行 |
-| metrics-server | 每个纳管集群都要装:Pod、节点管理、Deployment 明细里的实时 CPU/内存用量都靠它,"节点均衡"离不开它 |
+| metrics-server | 每个纳管集群都要装:Pods、Nodes、Deployment 明细里的实时 CPU/内存用量都靠它,"节点均衡"离不开它 |
 | CPU 架构 | KubeDoor 的镜像和 `deploy/install.sh` 里默认的第三方镜像都只有 amd64,ARM 节点需要自己构建 KubeDoor 镜像,并把第三方镜像换成官方的多架构镜像 |
 | 数据库 | 一台装了 docker compose 的机器,K8S 节点能访问到它的 5432 端口;或者直接用现成的 PostgreSQL |
 | 时序库 | 独立部署 VictoriaMetrics，或使用已有 Prometheus / VictoriaMetrics；控制端能访问其查询和写入地址，独立 VM 默认端口为 8428 |
@@ -133,7 +133,7 @@ PROM_K8S_TAG_KEY="origin_prometheus"
 
 已有部署启用此功能时，需要更新 master 和 Web 镜像，并重新执行 `./install.sh master` 应用新增的安装配置（`METRICS_WRITE_URL` 会写进数据库的通用配置，已有的不覆盖）；master 启动时自动创建安装任务表。master 镜像现在从仓库根目录构建（`build.sh` 已处理）；本地运行 master 时还需在仓库根目录执行 `pip install -e src/kubedoor-tools` 安装共享库。
 
-管理员打开「Agent 管理」→「安装 Agent」，上传 kubeconfig、选择目标 context，确认集群标识后检测并安装。默认「完整安装」包含 Agent 和指标采集；已有完整监控链路时可选择「仅安装 kubedoor-agent」，vmagent、kube-state-metrics、node-exporter 也可以单独选装不装。安装进度和失败原因都显示在页面，关闭弹窗不取消后台安装。
+管理员打开「系统管理 → Agent管理」→「安装 Agent」，上传 kubeconfig、选择目标 context，确认集群标识后检测并安装。默认「完整安装」包含 Agent 和指标采集；已有完整监控链路时可选择「仅安装 kubedoor-agent」，vmagent、kube-state-metrics、node-exporter 也可以单独选装不装。安装进度和失败原因都显示在页面，关闭弹窗不取消后台安装。
 
 控制端需能访问 kubeconfig 中的 API Server；目标集群需能访问 KubeDoor 和时序库。通用配置里的 KubeDoor 访问地址（首次安装时来自 `KUBEDOOR_EXTURL`）会预填这个外部连接地址。安装的 vmagent 默认直连通用配置里的远程写地址（首次安装时来自 `METRICS_WRITE_URL`；完整写入路径，不能用查询用的 `PROM_URL` 代替），账号口令放进目标集群的 Secret。
 
@@ -154,7 +154,7 @@ vi kubedoor.conf        # 改 K8S_NAME / MASTER_WS / REMOTE_WRITE_URL(换机器�
 - `MASTER_WS` 必须带 Agent 账号口令:同集群填 `ws://Up4biLko1dNh:<口令>@kubedoor-master.kubedoor`,跨集群填 `ws://Up4biLko1dNh:<口令>@<控制端节点IP>:<Web的NodePort>`。`Up4biLko1dNh` 是内置的 Agent 账号(出厂口令 `qCa22jDkfc9y`),只能用来连 agent、不能登录 Web;装控制端时脚本会把两种写法打印出来。在 Web 上改过它的口令,就要同步改这里。
 - 启用 vmagent 时必须显式填写 `REMOTE_WRITE_URL`，例如 `http://monit:<URL编码口令>@<VM宿主机IP>:8428/api/v1/write`，地址需能从目标集群访问。网页安装默认使用通用配置里的远程写地址，不必在每个集群配置。
 
-几十秒后在 Web 控制台的"Agent管理"里就能看到这个集群上线了。
+几十秒后在 Web 控制台的"系统管理 → Agent管理"里就能看到这个集群上线了。
 
 ---
 
@@ -253,7 +253,7 @@ ENABLE_MCP="false"
 - **全局角色**(没有单独授权的集群按它兜底):
   | 全局角色 | 能做什么 |
   |---|---|
-  | 系统管理员 | 所有集群都是管理员,并且能做系统管理:用户、LDAP、企微 AI 机器人、Agent 管理、权限与审批;不能再单独指定集群权限 |
+  | 系统管理员 | 所有集群都是管理员,并且能做系统管理:用户、LDAP、企微 AI 机器人、Agent管理、权限与审批;不能再单独指定集群权限 |
   | 集群管理员 | 没单独授权的集群都是管理员(CoreDNS、Istio 的修改默认只有管理员能做),可以按集群单独授权降低;不能做系统管理 |
   | 读写 | 所有集群读写(K8S 操作、数据库写入、AI 助手执行修改),不能做系统管理 |
   | 只读(默认) | 所有集群只读,不能修改 K8S 和数据库,AI 助手也只能查询 |
@@ -320,7 +320,7 @@ kubectl -n kubedoor rollout restart deploy/vmalert
 
 设为 `0` 表示不清理。另外「AI 对话检查点保留天数」(默认 7 天)由 kubedoor-ai 每 6 小时清理一次:企微里再也不会继续的旧 AI 对话删除它的检查点(LangGraph checkpoint),会话和消息记录保留。
 
-节点终端(节点管理页的「终端」)会在该节点所在集群的 `kubedoor` 命名空间临时起一个特权 pod,默认镜像 `registry.cn-shenzhen.aliyuncs.com/starsl/alpine:3` 已内置在 agent 里。集群拉不到这个镜像时,在「系统管理 → 通用配置」设置节点终端镜像(需含 `nsenter`,比如内网仓库里的 alpine),之后开终端时由 master 下发给 agent,不用改各集群的 agent。
+节点终端(Nodes 页的「终端」)会在该节点所在集群的 `kubedoor` 命名空间临时起一个特权 pod,默认镜像 `registry.cn-shenzhen.aliyuncs.com/starsl/alpine:3` 已内置在 agent 里。集群拉不到这个镜像时,在「系统管理 → 通用配置」设置节点终端镜像(需含 `nsenter`,比如内网仓库里的 alpine),之后开终端时由 master 下发给 agent,不用改各集群的 agent。
 
 当然,改 `kubedoor.conf` 后重新跑 `./install.sh master` 也可以,是幂等的。但重跑会用模板覆盖上面手工 `kubectl edit` 过的 ConfigMap,想长期保留的改动要同时写进 `kubedoor.conf` 或 `src/kubedoor-setup/resources/manifests/` 下对应的模板;而且只改配置、镜像 tag 没变时 Pod 不会自动重启,仍要按上面的命令重启对应组件。
 
@@ -367,7 +367,7 @@ nginx 启动时要解析上游 service 的域名。如果是刚部署的瞬间 s
   ```bash
   kubectl -n kubedoor create job --from=cronjob/kubedoor-collect collect-now
   ```
-  前提是在 Web 的"Agent管理"里给这个集群开了"自动采集"并设置了高峰时段。
+  前提是在 Web 的"系统管理 → Agent管理"里给这个集群开了"自动采集"并设置了高峰时段。
 - KubeDoor-K8S 和 KubeDoor-Node 查的是 Prometheus,没数据就去查 vmagent 有没有正常远程写。
 - KubeDoor-AI(AI 用量看板)查的是 PostgreSQL 里 AI 助手每轮记录的用量(`kubedoor_ai_runs.usage`),升级到带这个看板的版本之后的对话才有数据。
 
@@ -401,8 +401,8 @@ nginx 启动时要解析上游 service 的域名。如果是刚部署的瞬间 s
 2.3 新增 CoreDNS 管理和企微智能机器人，重构了 Istio VirtualService 管理，并增强了 AI 助手；`kubedoor.conf` 不需要新增配置。
 
 1. 切到 `2.3.0` 标签的代码（`git checkout 2.3.0`，当时的旧脚本在 `deploy/` 目录），在 `kubedoor.conf` 中追加或更新 `TAG_MASTER`、`TAG_AGENT`、`TAG_WEB`、`TAG_AI` 为 `2.3.0`（告警服务没有变化，`TAG_ALARM` 保持 `2.1.0`），执行 `./install.sh master`。master、web 和 AI 这一版要一起升级（新的 AI 依赖 master 的新接口），这一步会一起完成；同时会在 `kubedoor-config` 里加上 `RETENTION_AI_CHECKPOINT_DAYS`（企微旧对话的检查点保留天数，默认 7），并给 Grafana 导入「KubeDoor-AI」用量看板。
-2. agent 只需更换镜像：在「Agent管理」勾选集群「批量更新」到 `2.3.0`，或到各集群重跑 `./install.sh agent`。CoreDNS 管理与网络测试、Istio 的从集群删除 VirtualService 和查看完整现状都需要新版 agent（旧版会提示先升级）；定时 / 周期执行的「临时扩容」、准入控制对直接改副本数的改写也需要新版 agent（旧版不会提示：定时任务到点按普通扩缩容处理，直接改副本数仍会放行）。
-3. Istio VirtualService 管理改为按「Istio组」管理：master 启动时会删除 2.2 试用版的旧表（`vs_global`、`vs_http_routes`、`k8s_cluster`），集群里的 VirtualService 不受影响；升级后在「ISTIO管理」菜单的全局 VirtualService 管理页建组，「刷新现状」后重新纳管即可。
+2. agent 只需更换镜像：在「系统管理 → Agent管理」勾选集群「批量更新」到 `2.3.0`，或到各集群重跑 `./install.sh agent`。CoreDNS 管理与网络测试、Istio 的从集群删除 VirtualService 和查看完整现状都需要新版 agent（旧版会提示先升级）；定时 / 周期执行的「临时扩容」、准入控制对直接改副本数的改写也需要新版 agent（旧版不会提示：定时任务到点按普通扩缩容处理，直接改副本数仍会放行）。
+3. Istio VirtualService 管理改为按「Istio组」管理：master 启动时会删除 2.2 试用版的旧表（`vs_global`、`vs_http_routes`、`k8s_cluster`），集群里的 VirtualService 不受影响；升级后在「资源管理 → ISTIO管理」菜单的全局 VirtualService 管理页建组，「刷新现状」后重新纳管即可。
 4. 企微智能机器人由 kubedoor-ai 主动连接企业微信，需要能出站访问企业微信；不配置不影响其他功能。
 5. **准入控制的行为变化**：管控命名空间里用 `kubectl edit/patch/apply` 直接改受管控服务的 `spec.replicas`，以前按请求的值放行、到下次发布或重启才恢复，升级 agent 后会立即改回管控值（和 `kubectl scale` 一样）。要长期改副本数请修改「指定Pod」，短时扩容用「临时扩容」。
 6. AI 助手的系统提示和工具有变化，升级后每个已有会话的下一次请求不会命中模型的前缀缓存（只发生一次）。
