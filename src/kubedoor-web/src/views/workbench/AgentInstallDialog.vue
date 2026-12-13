@@ -527,7 +527,7 @@ function continueToOptions() {
   stage.value = 1;
 }
 
-// 预检报「目标集群已有 Agent 资源」：确认要接管的资源后可以强制覆盖安装。
+// 预检报「目标集群已有 Agent 资源」或「控制端有旧的安装记录」：确认后可以强制覆盖安装。
 // 修复时目标集群里没有找到这个集群的 Agent 也走这里（takeover 里 kind 为 Agent 的一项），确认 kubeconfig 连对了集群再继续
 const forceable = computed(
   () =>
@@ -537,19 +537,43 @@ const forceable = computed(
     )
 );
 const takeover = computed(() => takeoverParts(task.value?.takeover));
-const takeoverText = computed(() =>
-  takeover.value.missing.length && !takeover.value.resources.length
-    ? `目标集群里没有找到集群 ${repairTarget.value || options.env} 的 Agent。确认 kubeconfig 连接的就是这个集群后，可以继续覆盖安装。`
-    : "这些资源是之前的安装留下的（例如重装控制端前装的 Agent）。确认可以接管后，可以强制覆盖安装。"
-);
+const takeoverText = computed(() => {
+  const { missing, records, resources } = takeover.value;
+  if (records.length && !missing.length && !resources.length) {
+    return "控制端有旧的安装记录（旧 Agent 已离线）。确认后删除这些记录，再重新检测并安装。";
+  }
+  if (missing.length && !records.length && !resources.length) {
+    return `目标集群里没有找到集群 ${repairTarget.value || options.env} 的 Agent。确认 kubeconfig 连接的就是这个集群后，可以继续覆盖安装。`;
+  }
+  return "这些资源是之前的安装留下的（例如重装控制端前装的 Agent），可能还有旧的安装记录。确认可以接管后，可以强制覆盖安装。";
+});
 
 async function forcePreflight() {
   if (!task.value || locked.value || !forceable.value) return;
-  const { missing, resources } = takeover.value;
+  const { missing, records, resources } = takeover.value;
   const env = repairTarget.value || options.env;
+  const recordsOnly =
+    records.length > 0 && !missing.length && !resources.length;
   try {
     await ElMessageBox.confirm(
       h("div", { class: "takeover-confirm" }, [
+        ...(records.length
+          ? [
+              h(
+                "p",
+                "将删除控制端里这些旧的安装记录（只删除记录，不会删除集群里正在运行的 Agent）："
+              ),
+              h(
+                "ul",
+                records.map(item =>
+                  h(
+                    "li",
+                    `${item.name}${item.target_uid ? `（集群 UID ${item.target_uid}）` : ""}：${item.reason}`
+                  )
+                )
+              )
+            ]
+          : []),
         // 没找到 Agent 的那一项不是要接管的资源：只显示服务端的说明（里面已经请用户确认集群）
         ...missing.map(item => h("p", item.reason)),
         ...(missing.length
@@ -582,10 +606,12 @@ async function forcePreflight() {
             ]
           : [])
       ]),
-      "强制覆盖安装",
+      recordsOnly ? "删除旧安装记录" : "强制覆盖安装",
       {
         type: "warning",
-        confirmButtonText: "强制覆盖并重新检测",
+        confirmButtonText: records.length
+          ? "删除旧记录并重新检测"
+          : "强制覆盖并重新检测",
         cancelButtonText: "取消"
       }
     );

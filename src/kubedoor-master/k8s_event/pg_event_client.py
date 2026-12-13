@@ -39,6 +39,16 @@ def clamp_limit(limit) -> int:
     return min(max(int(limit), 1), EVENT_QUERY_MAX_LIMIT)
 
 
+def normalize_eventstatus(value) -> Optional[List[str]]:
+    """eventstatus 筛选值:页面传数组,其他调用方可能传逗号分隔字符串;[全部] 和空值表示不过滤。"""
+    if value in (None, ''):
+        return None
+    items = value.split(',') if isinstance(value, str) else list(value)
+    items = [str(item).strip() for item in items if item not in (None, '')]
+    items = [item for item in items if item and item != '[全部]']
+    return items or None
+
+
 def build_events_query(
     k8s: str,
     start_time,
@@ -53,6 +63,7 @@ def build_events_query(
     reporting_component: str = None,
     reporting_instance: str = None,
     message: str = None,
+    eventstatus=None,
 ) -> tuple[str, List[Any]]:
     """高级查询 K8S 事件的 SQL 和参数(参数化,ILIKE 大小写不敏感包含匹配)。"""
     where = []
@@ -76,6 +87,11 @@ def build_events_query(
         add("count >= ?", count)
     if level:
         add("level = ?", level)
+    statuses = normalize_eventstatus(eventstatus)
+    if statuses:
+        placeholders = ', '.join(f'${len(params) + index + 1}' for index in range(len(statuses)))
+        where.append(f"eventstatus IN ({placeholders})")
+        params.extend(statuses)
     if kind and kind != "[全部]":
         if kind == "[空值]":
             where.append("(kind IS NULL OR kind = '')")

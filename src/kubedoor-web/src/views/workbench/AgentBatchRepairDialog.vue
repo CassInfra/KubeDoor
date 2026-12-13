@@ -56,6 +56,10 @@ const emit = defineEmits<{ changed: [] }>();
 
 const items = ref<RepairItem[]>([]);
 const version = ref("");
+/** 勾选后覆盖各集群上次安装的采集选项：补装 vmagent，另外两个自动检测 */
+const installCollectors = ref(false);
+/** 通用配置里有没有时序库远程写地址；没有时不能补装 vmagent */
+const metricsAvailable = ref(true);
 const force = ref(true);
 const confirmed = ref(false);
 const running = ref(false);
@@ -107,10 +111,15 @@ watch(
     confirmed.value = false;
     running.value = false;
     version.value = "";
+    installCollectors.value = false;
+    metricsAvailable.value = true;
     agentInstallApi
       .defaults()
       .then(defaults => {
-        if (current === generation) version.value = defaults.agent_tag || "";
+        if (current !== generation) return;
+        version.value = defaults.agent_tag || "";
+        metricsAvailable.value = defaults.metrics_available !== false;
+        if (!metricsAvailable.value) installCollectors.value = false;
       })
       .catch(() => {});
   },
@@ -184,10 +193,17 @@ async function repairOne(item: RepairItem) {
     }
     if (task.status !== "ready") {
       item.message = "正在预检…";
+      const opts = { ...task.options, notification: null };
+      // 不勾选时沿用各集群上次安装的采集组件；上次选「不安装」的不会补装 vmagent
+      if (installCollectors.value) {
+        opts.vmagent = "install";
+        opts.ksm = "auto";
+        opts.node_exporter = "auto";
+      }
       task = await agentInstallApi.preflight(
         task.id,
         task.context,
-        { ...task.options, notification: null },
+        opts,
         force.value
       );
     }
@@ -281,9 +297,22 @@ async function start() {
     <div class="batch-repair-toolbar">
       <span>共 {{ items.length }} 个集群</span>
       <span v-if="version">Agent 版本：{{ version }}</span>
+      <el-checkbox
+        v-model="installCollectors"
+        :disabled="!metricsAvailable"
+      >
+        补装 vmagent（kube-state-metrics、node-exporter 自动检测）
+      </el-checkbox>
       <el-checkbox v-model="force">强制覆盖已有 Agent 资源</el-checkbox>
       <el-checkbox v-model="confirmed">我确认执行覆盖安装</el-checkbox>
     </div>
+    <p v-if="!metricsAvailable" class="batch-repair-note">
+      通用配置里还没有时序库远程写地址，不能补装 vmagent；请先在系统管理 → 通用配置填写。
+    </p>
+    <p class="batch-repair-note">
+      不勾选时沿用各集群上次安装的采集组件；上次选「不安装」的集群不会补装
+      vmagent。
+    </p>
     <el-progress
       :percentage="percentage"
       :status="progressStatus"

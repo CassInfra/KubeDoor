@@ -201,6 +201,15 @@
                       >
                         修复
                       </el-dropdown-item>
+                      <!-- 只删控制端的安装记录，不碰集群里正在运行的 Agent -->
+                      <el-dropdown-item
+                        v-if="isAdmin"
+                        command="delete-record"
+                        :icon="Delete"
+                        divided
+                      >
+                        删除安装记录
+                      </el-dropdown-item>
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
@@ -807,6 +816,7 @@ import {
 } from "element-plus";
 import {
   ArrowDown,
+  Delete,
   FirstAidKit,
   Loading,
   QuestionFilled,
@@ -1287,6 +1297,7 @@ function handleAgentCommand(command: unknown, row: AgentData) {
   if (command === "update") handleUpdate(row);
   else if (command === "restart") void handleRestart(row);
   else if (command === "repair") openHealth(row.key);
+  else if (command === "delete-record") void handleDeleteInstallRecord(row);
 }
 
 const loadNamespaceOptions = async (env: string) => {
@@ -1693,6 +1704,47 @@ const submitUpdate = async () => {
 const restartFailure = (res: AgentOpResult) =>
   res.error_list?.[0]?.reason ||
   (res.success === false ? res.message || res.error || "重启失败" : "");
+
+// 删除安装记录：只删控制端历史，不影响集群里正在运行的 Agent；正在执行的安装任务不会被删除
+const handleDeleteInstallRecord = async (row: AgentData) => {
+  try {
+    await ElMessageBox.confirm(
+      h("div", [
+        h("p", `将删除集群 ${row.key} 在控制端的安装记录。`),
+        h(
+          "p",
+          row.online
+            ? "这个集群的 Agent 当前在线：删除安装记录不会删除它，但之后「修复」会按新安装处理。"
+            : "只删除控制端的历史记录，不会删除集群里正在运行的 Agent；正在执行的安装任务不会被删除。"
+        ),
+        h("p", "删除后，这个集群的「修复」会按新安装处理。")
+      ]),
+      "删除安装记录",
+      { confirmButtonText: "删除", cancelButtonText: "取消", type: "warning" }
+    );
+  } catch {
+    return; // 取消
+  }
+  try {
+    const result = await agentInstallApi.deleteEnv(row.key);
+    if (result.deleted.length) {
+      message(`已删除 ${result.deleted.length} 条安装记录`, {
+        type: "success"
+      });
+    } else {
+      message("没有可删除的安装记录", { type: "info" });
+    }
+    if (result.running.length) {
+      message(`${result.running.length} 条安装任务正在执行，未删除`, {
+        type: "warning"
+      });
+    }
+  } catch (error) {
+    message((error as Error).message || "删除安装记录失败", {
+      type: "error"
+    });
+  }
+};
 
 // 重启 agent
 const handleRestart = async (row: AgentData) => {

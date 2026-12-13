@@ -87,11 +87,11 @@ export function healthSummary(health: Pick<AgentHealth, "online" | "checks">): {
  */
 export function repairHint(kubeconfig?: AgentHealth["kubeconfig"]): string {
   const head =
-    "修复会用 kubeconfig 重新安装这个集群的 Agent（覆盖安装），集群唯一标识和命名空间不变。";
+    "修复会用 kubeconfig 重新安装这个集群的 Agent（覆盖安装），集群唯一标识和命名空间不变。采集组件默认沿用上次安装的选择；要补装 vmagent，请在修复弹框里勾选「补装 vmagent」。";
   if (!kubeconfig)
     return (
       head +
-      "有 AI Kubeconfig 时直接用它进入「确认信息」，没有时要上传 kubeconfig。"
+      "有 AI Kubeconfig 时直接用它打开修复弹框，没有时要上传 kubeconfig。"
     );
   if (!kubeconfig.configured)
     return (
@@ -102,7 +102,7 @@ export function repairHint(kubeconfig?: AgentHealth["kubeconfig"]): string {
     kubeconfig.origin === "agent-install"
       ? "自动配置"
       : kubeconfig.context || "手动上传";
-  return head + `将直接用保存的 AI Kubeconfig（${label}）进入「确认信息」。`;
+  return head + `将直接用保存的 AI Kubeconfig（${label}）打开修复弹框。`;
 }
 
 /** 检查时间显示成本地时间 YYYY-MM-DD HH:mm:ss；解析不了就原样显示 */

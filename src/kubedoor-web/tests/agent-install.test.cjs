@@ -455,6 +455,13 @@ const TAKEOVER = [
     reason: "属于另一项安装：安装记录不在当前控制端，或集群名称不同"
   }
 ];
+const OLD_RECORD = {
+  kind: "InstallationRecord",
+  id: "old-record",
+  name: "production",
+  reason:
+    "旧安装记录（Agent 已上线，2026-11-13 19:53），Agent 已离线，可删除后重装"
+};
 
 function takeoverPreflight(preflights) {
   return async (id, context, selected, force) => {
@@ -506,6 +513,59 @@ test("预检报目标集群已有 Agent 资源时，确认后带 force 重新检
   assert.equal(vm.canInstall, true);
   await vm.start(false);
   assert.equal(calls.start, 1);
+});
+
+test("预检报控制端有旧安装记录时，确认框列出记录并带 force 重新检测", async t => {
+  const preflights = [];
+  const confirms = [];
+  const { vm } = await harness(
+    t,
+    {
+      list: async () => [task()],
+      preflight: async (id, context, selected, force) => {
+        preflights.push(force);
+        return force
+          ? task({ id, context, options: selected, status: "ready", revision: 3 })
+          : task({
+              id,
+              context,
+              options: selected,
+              status: "draft",
+              revision: 2,
+              takeover: [OLD_RECORD],
+              checks: [
+                {
+                  name: "安装预检",
+                  status: "error",
+                  message:
+                    "控制端有旧的安装记录：production（旧安装记录（Agent 已上线，2026-11-13 19:53），Agent 已离线，可删除后重装）。确认删除旧安装记录后，选择「强制覆盖安装」",
+                  forceable: true
+                }
+              ]
+            });
+      }
+    },
+    {
+      ElMessageBox: {
+        confirm: async (...args) => {
+          confirms.push(args);
+          return "confirm";
+        }
+      }
+    }
+  );
+  await vm.preflight();
+  assert.equal(vm.forceable, true);
+  assert.match(vm.takeoverText, /旧的安装记录/);
+  await vm.forcePreflight();
+  assert.equal(confirms[0][1], "删除旧安装记录");
+  assert.equal(confirms[0][2].confirmButtonText, "删除旧记录并重新检测");
+  const texts = confirms[0][0].children.map(child => child.children);
+  assert.equal(
+    texts[0],
+    "将删除控制端里这些旧的安装记录（只删除记录，不会删除集群里正在运行的 Agent）："
+  );
+  assert.deepEqual(preflights, [false, true]);
 });
 
 test("强制覆盖的确认框点取消时不重新检测，普通检测不会带 force", async t => {
@@ -1103,12 +1163,14 @@ test("修复时目标集群里没有找到这个集群的 Agent：确认 kubecon
   // 拆分：kind 为 Agent 的是没找到 Agent，其余是要接管的资源
   assert.deepEqual(utils.takeoverParts(undefined), {
     missing: [],
+    records: [],
     resources: []
   });
   assert.deepEqual(
     utils.takeoverParts([missing, ...TAKEOVER]).resources,
     TAKEOVER
   );
+  assert.deepEqual(utils.takeoverParts([OLD_RECORD]).records, [OLD_RECORD]);
   // AI Kubeconfig 的称呼和 Agent 列表那一列一样
   assert.equal(utils.connectionLabel({ origin: "agent-install" }), "自动配置");
   assert.equal(
@@ -1152,6 +1214,32 @@ test("修复相关接口：健康检查、开始修复，上传时带上要修�
   });
   await api.inspect("kc");
   assert.deepEqual(requests[3][2].data, { kubeconfig: "kc" });
+});
+
+test("删除安装记录接口：按记录 id 或按集群标识", async () => {
+  const requests = [];
+  const api = compile("../src/api/agent-install.ts", {
+    "@/utils/http": {
+      http: {
+        request: async (...args) => {
+          requests.push(args);
+          return { success: true, data: { deleted: [], running: [] } };
+        }
+      }
+    }
+  }).agentInstallApi;
+  await api.delete("old-id");
+  assert.deepEqual(requests[0].slice(0, 3), [
+    "delete",
+    "/api/admin/agent-installations/old-id",
+    { params: undefined }
+  ]);
+  await api.deleteEnv("prod");
+  assert.deepEqual(requests[1].slice(0, 3), [
+    "delete",
+    "/api/admin/agent-installations",
+    { params: { env: "prod" } }
+  ]);
 });
 
 const check = (key, group, status, name = key) => ({
@@ -1231,12 +1319,13 @@ test("修复弹框：检查项按分组显示，汇总说明离线 / 异常 / �
     healthUtils.repairHint(undefined)
   ];
   for (const hint of hints) assert.match(hint, /集群唯一标识和命名空间不变/);
-  assert.match(hints[0], /保存的 AI Kubeconfig（自动配置）进入「确认信息」/);
+  assert.match(hints[0], /保存的 AI Kubeconfig（自动配置）打开修复弹框/);
+  assert.match(hints[0], /补装 vmagent/);
   assert.match(hints[1], /保存的 AI Kubeconfig（admin@prod）/);
   assert.match(hints[2], /还没有 AI Kubeconfig，需要上传/);
   assert.match(
     hints[3],
-    /有 AI Kubeconfig 时直接用它进入「确认信息」，没有时要上传/
+    /有 AI Kubeconfig 时直接用它打开修复弹框，没有时要上传/
   );
   assert.equal(healthUtils.formatCheckedAt("not a time"), "not a time");
   assert.equal(healthUtils.formatCheckedAt(""), "");
@@ -1429,6 +1518,47 @@ test("批量修复：有 AI Kubeconfig 的建任务并开始，没有的跳过�
   assert.equal(vm.summary, "成功 1，跳过 1");
   assert.equal(vm.version, "2.7.0");
   assert.equal(events.changed, 1);
+});
+
+test("批量修复：勾选补装 vmagent 时覆盖上次安装的采集选项", async t => {
+  const calls = { preflight: [] };
+  const api = {
+    defaults: async () => ({ agent_tag: "2.7.0", metrics_available: true }),
+    repair: async env => ({ task: batchTask(env), message: "" }),
+    preflight: async (id, context, opts, force) => {
+      calls.preflight.push({
+        vmagent: opts.vmagent,
+        ksm: opts.ksm,
+        node_exporter: opts.node_exporter
+      });
+      return batchTask(opts.env, { status: "ready", revision: 2 });
+    },
+    start: async (id, revision) =>
+      batchTask(id.replace("repair-", ""), {
+        status: "running",
+        revision
+      }),
+    get: async id =>
+      batchTask(id.replace("repair-", ""), { status: "succeeded" })
+  };
+  const { vm } = mountBatchRepair(t, [{ key: "prod-e", online: true }], api);
+  vm.installCollectors = true;
+  vm.confirmed = true;
+  await vm.start();
+  assert.deepEqual(calls.preflight, [
+    { vmagent: "install", ksm: "auto", node_exporter: "auto" }
+  ]);
+});
+
+test("批量修复：通用配置没有远程写地址时不能补装 vmagent", async t => {
+  const api = {
+    defaults: async () => ({ agent_tag: "2.7.0", metrics_available: false }),
+    repair: async env => ({ task: batchTask(env), message: "" })
+  };
+  const { vm } = mountBatchRepair(t, [{ key: "prod-f", online: true }], api);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(vm.metricsAvailable, false);
+  assert.equal(vm.installCollectors, false);
 });
 
 test("批量修复：预检要强制覆盖时先失败，勾选后重试并显示结果", async t => {

@@ -225,17 +225,22 @@ export function repairNotice(
 }
 
 /**
- * 强制覆盖确认框的内容：kind 为 Agent 的一项是修复时目标集群里没有找到这个集群的 Agent（reason 是说明），
+ * 强制覆盖确认框的内容：kind 为 Agent 的一项是修复时目标集群里没有找到这个集群的 Agent（reason 是说明）；
+ * kind 为 InstallationRecord 的是控制端里旧的安装记录（旧 Agent 已离线，确认后删除）；
  * 其余是要接管的已有资源
  */
 export function takeoverParts(items: InstallTakeover[] | undefined): {
   missing: InstallTakeover[];
+  records: InstallTakeover[];
   resources: InstallTakeover[];
 } {
   const list = items || [];
   return {
     missing: list.filter(item => item.kind === "Agent"),
-    resources: list.filter(item => item.kind !== "Agent")
+    records: list.filter(item => item.kind === "InstallationRecord"),
+    resources: list.filter(
+      item => item.kind !== "Agent" && item.kind !== "InstallationRecord"
+    )
   };
 }
 

@@ -109,6 +109,7 @@ async def query_k8s_events_handler(request):
             reporting_component=_pick(data, 'reporting_component', 'reportingComponent'),
             reporting_instance=_pick(data, 'reporting_instance', 'reportingInstance'),
             message=data.get('message'),
+            eventstatus=data.get('eventstatus'),
         )
         rows = await db.pg_fetch(sql, *params)
 

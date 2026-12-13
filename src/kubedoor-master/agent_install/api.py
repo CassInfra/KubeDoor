@@ -212,12 +212,28 @@ async def listing(request):
     return [service.public(task) for task in await service.repo.list()]
 
 
+@endpoint
+async def delete_env(request):
+    """删除这个集群标识的全部非 running 安装记录（Agent 管理页「删除安装记录」）"""
+    service = request.app[KEY]
+    return await service.delete_env(request.query.get('env'), principal_of(request).username)
+
+
+@endpoint
+async def delete_record(request):
+    """删除一条安装记录（只允许非 running）：只删控制端历史，不碰集群里正在运行的 Agent"""
+    service = request.app[KEY]
+    return await service.delete_record(request.match_info['id'], principal_of(request).username)
+
+
 def register_routes(app, clients, call_agent=None):
     """call_agent：master 内部调 Agent 的函数（kubedoor-master.py 的 call_agent_api），修复弹框的检查要用"""
     app[KEY] = Service(clients, call_agent=call_agent)
     prefix = '/api/admin/agent-installations'
     app.router.add_get(prefix + '/defaults', get_defaults)
     app.router.add_get(prefix, listing)
+    app.router.add_delete(prefix, delete_env)
+    app.router.add_delete(prefix + '/{id}', delete_record)
     app.router.add_post(prefix + '/components/cleanup', components_cleanup)
     app.router.add_post(prefix + '/components/dedupe', components_dedupe)
     app.router.add_post(prefix + '/inspect', inspect)

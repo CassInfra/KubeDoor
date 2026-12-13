@@ -76,6 +76,10 @@ REPAIR_SOURCES = ('ai-connection', 'upload')
 REPAIR_KEEP = ('mode', 'vmagent', 'ksm', 'node_exporter', 'master_url')
 # 修复时目标集群里没有找到这个集群的 Agent：放进强制覆盖清单的一项（kind），确认后才继续
 MISSING_AGENT = 'Agent'
+# 控制端里旧的安装记录：旧 Agent 已离线时放进强制覆盖清单，确认后删除记录再安装
+RECORD = 'InstallationRecord'
+RECORD_STATUS = {'ready': '可以安装', 'succeeded': 'Agent 已上线', 'partial': 'Agent 已连接，指标采集异常',
+                 'failed': '安装失败', 'interrupted': '安装中断'}
 # 清理 KubeDoor 自己命名空间里的采集组件：只删安装器装的那几个固定名字的资源，不碰其他命名空间里的
 # Prometheus / vmagent / kube-state-metrics；vmagent-config 先备份再删（和安装 / 修复同一套备份）
 CLEANUP_RESOURCES = {
@@ -151,6 +155,14 @@ def conflict(kind, name, namespace, reason):
     return {'kind': kind, 'name': name, 'namespace': namespace or '', 'reason': reason}
 
 
+def record_summary(record):
+    """安装记录的公开摘要（删除安装记录接口的返回）"""
+    created = record.get('created_at')
+    return {'id': str(record['id']), 'status': record['status'], 'env': record['env'],
+            'target_uid': record.get('target_uid', ''),
+            'created_at': created.isoformat() if isinstance(created, datetime) else created}
+
+
 def collector_summary(options):
     """预检「采集组件」的说明：自动检测已换成安装或复用之后，三个组件各自装不装"""
     vmagent = installs_vmagent(options)
@@ -200,7 +212,7 @@ def merge_conflicts(*groups):
     """同一个资源只列一次，原因合并"""
     merged = {}
     for item in (item for group in groups for item in group):
-        key = (item['kind'], item['namespace'], item['name'])
+        key = (item['kind'], item['namespace'], item['name'], item.get('id', ''))
         if key not in merged:
             merged[key] = dict(item)
         elif item['reason'] not in merged[key]['reason']:
@@ -209,17 +221,29 @@ def merge_conflicts(*groups):
 
 
 class TakeoverRequired(InstallError):
-    """目标集群里已有 Agent 资源（修复时还可能是找不到这个集群的 Agent）：管理员确认后可以强制覆盖安装
-    （页面据 forceable 显示按钮）"""
+    """目标集群里已有 Agent 资源（修复时还可能是找不到这个集群的 Agent），或控制端有旧安装记录：
+    管理员确认后可以强制覆盖安装（页面据 forceable 显示按钮）"""
 
     def __init__(self, items):
-        resources = [item for item in items if item['kind'] != MISSING_AGENT]
+        resources = [item for item in items if item['kind'] not in (MISSING_AGENT, RECORD)]
+        records = [item for item in items if item['kind'] == RECORD]
         parts = [item['reason'] for item in items if item['kind'] == MISSING_AGENT]
         if resources:
             listed = '、'.join(f'{item["kind"]}/{item["name"]}（{item["reason"]}）' for item in resources[:6])
             more = f' 等 {len(resources)} 个资源' if len(resources) > 6 else ''
             parts.append(f'目标集群已有 Agent 资源，不会直接覆盖：{listed}{more}')
-        what = '可以接管这些资源' if resources else '没有问题'
+        if records:
+            listed = '、'.join(f'{item["name"]}（{item["reason"]}）' for item in records[:6])
+            more = f' 等 {len(records)} 条' if len(records) > 6 else ''
+            parts.append(f'控制端有旧的安装记录：{listed}{more}')
+        if records and resources:
+            what = '删除旧安装记录并接管这些资源'
+        elif records:
+            what = '删除旧安装记录'
+        elif resources:
+            what = '接管这些资源'
+        else:
+            what = '没有问题'
         super().__init__(f'{"。".join(parts)}。确认{what}后，选择「强制覆盖安装」', 409)
         self.items = items
 
@@ -558,11 +582,15 @@ class Service:
                     task['payload']['force'] = apply_force
                     await self.check_resources(kube, resources, force=apply_force)
                     checks.append({'name': '安装权限与资源', 'status': 'success', 'message': '权限、资源归属与可用的服务端预检通过'})
-                    taken = [item for item in takeover if item['kind'] != MISSING_AGENT]
+                    records = [item for item in takeover if item['kind'] == RECORD]
+                    taken = [item for item in takeover if item['kind'] not in (MISSING_AGENT, RECORD)]
+                    if records:
+                        checks.append({'name': '强制覆盖', 'status': 'warning',
+                                       'message': f'将删除 {len(records)} 条旧的安装记录（旧 Agent 已离线）后重装'})
                     if taken:
                         checks.append({'name': '强制覆盖', 'status': 'warning',
                                        'message': f'将接管目标集群里已有的 {len(taken)} 个 Agent 资源，原来的 Agent 会改连当前控制端'})
-                    if len(taken) < len(takeover):
+                    if any(item['kind'] == MISSING_AGENT for item in takeover):
                         checks.append({'name': '强制覆盖', 'status': 'warning',
                                        'message': f'目标集群里没有找到集群 {options["env"]} 的 Agent，已确认用这个 kubeconfig 覆盖安装'})
                     checks.append({'name': '返回控制端的网络', 'status': 'warning',
@@ -582,16 +610,28 @@ class Service:
             return task
 
     async def check_identity(self, task, options, kube, checks=None):
-        """核对集群标识和目标命名空间里已有的 Agent。控制端自己记录里的冲突直接报错；
-        目标集群里已有、不属于这次安装的 Agent 返回成「需要强制覆盖才能接管」的清单。
+        """核对集群标识和目标命名空间里已有的 Agent。控制端自己记录里的冲突：
+        旧记录的 Agent 已离线时放进强制覆盖清单（确认后删除旧记录再安装）；
+        Agent 在线、或安装任务正在执行时仍然直接报错。目标集群里已有、不属于这次安装的 Agent
+        返回成「需要强制覆盖才能接管」的清单。
 
         修复任务（payload.repair）见 repair_identity。checks：预检时传入，修复任务在里面写一行「现有 Agent」
         """
+        records = []
         for other in await self.repo.same_cluster(options['env'], task['target_uid'], task['id']):
-            if other['env'] != options['env'] or other['target_uid'] != task['target_uid']:
-                raise InstallError('集群标识已被其它集群使用，或目标集群已使用另一标识接入', 409)
             if other['status'] == 'running':
                 raise InstallError('目标集群已有安装任务正在执行', 409)
+            if other['env'] != options['env'] or other['target_uid'] != task['target_uid']:
+                if self.agent_online(other['env']):
+                    raise InstallError('集群标识已被其它集群使用，或目标集群已使用另一标识接入', 409)
+                created = other.get('created_at')
+                created_text = created.strftime('%Y-%m-%d %H:%M') if isinstance(created, datetime) else ''
+                status = RECORD_STATUS.get(other['status'], other['status'])
+                records.append({
+                    'kind': RECORD, 'id': other['id'], 'name': other['env'] or '（空）', 'namespace': '',
+                    'target_uid': other['target_uid'],
+                    'reason': f'上次状态：{status}{"，" + created_text if created_text else ""}；现在 Agent 已离线，可删除后重装',
+                })
         repair = task['payload'].get('repair')
         found = await self.repair_identity(task, options, kube, checks) if repair else None
         if options.get('image_pull_secret'):
@@ -616,7 +656,7 @@ class Service:
             if not existing_secret:
                 raise InstallError('指定的镜像拉取 Secret 不存在，请先在 kubedoor 命名空间创建它或使用可公开拉取的镜像')
         if repair:
-            return found
+            return records + (found or [])
         cfg = await kube.request('GET', f'/api/v1/namespaces/{options["namespace"]}/configmaps/{AGENT_CONFIG}', missing_ok=True)
         if cfg:
             reasons = []
@@ -625,10 +665,52 @@ class Service:
                 reasons.append(f'现有 Agent 的集群名称是 {name[:64] or "（空）"}')
             if cfg['metadata'].get('labels', {}).get(MANAGED) != 'web-installer':
                 reasons.append('脚本安装的 Agent')
-            return [conflict('ConfigMap', AGENT_CONFIG, options['namespace'], '；'.join(reasons))] if reasons else []
-        if options['env'] in self.clients:
+            return records + ([conflict('ConfigMap', AGENT_CONFIG, options['namespace'], '；'.join(reasons))] if reasons else [])
+        if self.agent_online(options['env']):
             raise InstallError('这个集群标识已有 Agent 登记，请选择其它标识或核对目标集群', 409)
-        return []
+        return records
+
+    def agent_online(self, env):
+        """这个集群标识的 Agent 当前是否在线（内存里的连接；离线但连过的还在 clients 里）"""
+        return bool((self.clients.get(env) or {}).get('online'))
+
+    async def remove_install_records(self, items):
+        """强制覆盖确认后删除控制端里旧的安装记录（takeover 里 kind 为 InstallationRecord 的项）"""
+        removed = set()
+        for item in items:
+            record_id = item.get('id')
+            if item['kind'] != RECORD or not record_id or record_id in removed:
+                continue
+            try:
+                await self.repo.delete(record_id)
+            except InstallError as exc:
+                if exc.status != 404:
+                    raise
+            removed.add(record_id)
+
+    async def delete_record(self, task_id, username):
+        """删除一条安装记录（只允许非 running）；删的是控制端历史，不影响集群里正在运行的 Agent"""
+        try:
+            uuid.UUID(task_id)
+        except (ValueError, TypeError, AttributeError):
+            raise InstallError('安装记录 id 格式不正确', 400) from None
+        record = await self.repo.delete(task_id)
+        audit.record_bg(username, 'agent.install.delete', env=record.get('env'), target=task_id,
+                        detail={'status': record.get('status')})
+        return {'deleted': [record_summary(record)], 'running': []}
+
+    async def delete_env(self, env, username):
+        """删除一个集群标识的全部非 running 安装记录（Agent 管理页「删除安装记录」）"""
+        if not isinstance(env, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', env):
+            raise InstallError('集群标识无效', 400)
+        deleted, running = await self.repo.delete_env(env)
+        if deleted:
+            audit.record_bg(username, 'agent.install.delete', env=env,
+                            target='、'.join(str(record['id']) for record in deleted),
+                            detail={'deleted': [record_summary(record) for record in deleted],
+                                    'running': [record_summary(record) for record in running]})
+        return {'deleted': [record_summary(record) for record in deleted],
+                'running': [record_summary(record) for record in running]}
 
     async def repair_identity(self, task, options, kube, checks):
         """修复任务核对目标集群：这个集群标识本来就登记过，不按「已有 Agent 登记」拒绝，改为在目标集群里找集群名
@@ -1104,8 +1186,9 @@ class Service:
                         raise InstallError('安装模板已更新，请重新创建安装计划')
                     # 预检之后集群里可能又多了别人的资源：再核对一次；预检时确认过强制覆盖才接管
                     force = bool(task['payload'].get('force'))
-                    await self.takeover_check(task, options, kube, preview, force)
+                    takeover = await self.takeover_check(task, options, kube, preview, force)
                     await self.check_resources(kube, preview, force=force)
+                    await self.remove_install_records(takeover)
                     await self.step(task, 0, 'success')
                     index = 1
                     await self.step(task, index, 'running')

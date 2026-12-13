@@ -41,6 +41,28 @@
             </el-select>
           </div>
 
+          <!-- 状态字段选择:多选,默认 [全部] -->
+          <div class="filter-item">
+            <label class="filter-label">状态</label>
+            <el-select
+              :model-value="selectedStatuses"
+              multiple
+              collapse-tags
+              collapse-tags-tooltip
+              clearable
+              placeholder="默认全部"
+              style="width: 120px"
+              @update:model-value="handleStatusChange"
+            >
+              <el-option
+                v-for="item in STATUS_OPTIONS"
+                :key="item.value"
+                :label="item.label"
+                :value="item.value"
+              />
+            </el-select>
+          </div>
+
           <!-- 下面 6 个菜单字段每个最多 1001 项:用 el-select-v2(虚拟滚动),只渲染看得见的几行;
                fit-input-width=false 让下拉按最长的选项撑开,和原来的 el-select 一样 -->
           <!-- 命名空间字段选择 -->
@@ -56,22 +78,6 @@
               :disabled="!selectedK8s"
               style="width: 100px"
               @clear="() => (selectedNamespace = '[全部]')"
-            />
-          </div>
-
-          <!-- Kind字段选择 -->
-          <div class="filter-item">
-            <label class="filter-label">Kind</label>
-            <el-select-v2
-              v-model="selectedKind"
-              :options="kindOptions"
-              placeholder="请选择Kind"
-              filterable
-              clearable
-              :fit-input-width="false"
-              :disabled="!selectedK8s"
-              style="width: 120px"
-              @clear="() => (selectedKind = '[全部]')"
             />
           </div>
 
@@ -163,6 +169,22 @@
         <!-- 第二行：高级筛选项（可折叠） -->
         <el-collapse-transition>
           <div v-show="showAdvancedFilters" class="filter-row advanced-filters">
+            <!-- 类型字段选择(Kind) -->
+            <div class="filter-item">
+              <label class="filter-label">类型</label>
+              <el-select-v2
+                v-model="selectedKind"
+                :options="kindOptions"
+                placeholder="请选择类型"
+                filterable
+                clearable
+                :fit-input-width="false"
+                :disabled="!selectedK8s"
+                style="width: 120px"
+                @clear="() => (selectedKind = '[全部]')"
+              />
+            </div>
+
             <!-- ReportingComponent字段选择 -->
             <div class="filter-item">
               <label class="filter-label">来源</label>
@@ -413,6 +435,8 @@ const dateRange = ref<[string, string] | null>(getDefaultDateRange());
 const selectedK8s = ref<string>(searchStore.env || "");
 const selectedNamespace = ref<string>("");
 const selectedKind = ref<string>("");
+/** 状态筛选:多选,默认 [全部];[全部] 和具体状态互斥 */
+const selectedStatuses = ref<string[]>(["[全部]"]);
 const selectedName = ref<string>("");
 const selectedReason = ref<string>("");
 const selectedReportingComponent = ref<string>("");
@@ -448,6 +472,32 @@ const reportingComponentOptions = computed(() =>
 const reportingInstanceOptions = computed(() =>
   toOptions(reportingInstanceList.value)
 );
+
+/** 状态选项:值是库里的 eventstatus,显示成和表格「状态」列一样的新增 / 更新 / 删除 */
+const ALL_STATUS = "[全部]";
+const STATUS_OPTIONS = [
+  { value: ALL_STATUS, label: "[全部]" },
+  { value: "ADDED", label: "新增" },
+  { value: "MODIFIED", label: "更新" },
+  { value: "DELETED", label: "删除" }
+];
+/** 真正生效的状态(去掉 [全部]),多个时后端按 IN 过滤 */
+const selectedEventStatuses = computed(() =>
+  selectedStatuses.value.filter(value => value !== ALL_STATUS)
+);
+/** [全部] 和具体状态互斥:新点了 [全部] 就只看全部;原来只有 [全部] 时点了具体状态就去掉 [全部];清空回到 [全部] */
+const handleStatusChange = (values: string[]) => {
+  const hadAll = selectedStatuses.value.includes(ALL_STATUS);
+  const hasAll = values.includes(ALL_STATUS);
+  let next = values;
+  if (hasAll && values.length > 1) {
+    next = hadAll ? values.filter(value => value !== ALL_STATUS) : [ALL_STATUS];
+  }
+  if (!next.length) {
+    next = [ALL_STATUS];
+  }
+  selectedStatuses.value = next;
+};
 
 const getStringFromQuery = (
   value: LocationQueryValue | LocationQueryValue[] | undefined
@@ -521,6 +571,9 @@ const buildRouteQueryFromFilters = (): Record<string, string | undefined> => {
   }
   if (selectedLevel.value) {
     query.level = selectedLevel.value;
+  }
+  if (selectedEventStatuses.value.length) {
+    query.eventstatus = selectedEventStatuses.value.join(",");
   }
   if (selectedCount.value !== null && selectedCount.value !== undefined) {
     query.count = String(selectedCount.value);
@@ -652,6 +705,25 @@ const applyRouteQueryToFilters = () => {
         changed = true;
       }
     });
+
+    const statusFromQuery = getStringFromQuery(route.query.eventstatus);
+    if (statusFromQuery !== undefined) {
+      // [全部] 和具体状态互斥:地址栏里同时出现时按具体状态算
+      const statuses = statusFromQuery
+        .split(",")
+        .map(value => value.trim())
+        .filter(value => value && value !== ALL_STATUS);
+      const nextStatuses = statuses.length ? statuses : [ALL_STATUS];
+      const sameStatuses =
+        selectedStatuses.value.length === nextStatuses.length &&
+        nextStatuses.every(
+          (value, index) => selectedStatuses.value[index] === value
+        );
+      if (!sameStatuses) {
+        selectedStatuses.value = nextStatuses;
+        changed = true;
+      }
+    }
 
     const countValue = getNumberFromQuery(route.query.count);
     const resolvedCount = countValue ?? null;
@@ -869,6 +941,7 @@ const resetFilters = () => {
     }
 
     selectedNamespace.value = "[全部]";
+    selectedStatuses.value = [ALL_STATUS];
     selectedKind.value = "";
     selectedName.value = "[全部]";
     selectedReason.value = "";
@@ -926,6 +999,11 @@ const queryEventsData = async () => {
     // 如果输入了count，添加count参数
     if (selectedCount.value !== null && selectedCount.value !== undefined) {
       params.count = selectedCount.value;
+    }
+
+    // 如果选择了具体状态(多选),添加eventstatus参数
+    if (selectedEventStatuses.value.length) {
+      params.eventstatus = selectedEventStatuses.value;
     }
 
     // 如果选择了kind，添加kind参数
@@ -1172,6 +1250,7 @@ const handleLocalFilterChange = (options?: RequestReloadOptions) => {
 
 const dataOnlyFilterSources = [
   selectedKind,
+  selectedStatuses,
   selectedName,
   selectedReason,
   selectedReportingComponent,

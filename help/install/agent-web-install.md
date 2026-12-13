@@ -107,13 +107,23 @@ Agent 列表的版本号是一个菜单：更新、重启、修复。「修复�
 
 - 集群唯一标识固定为这个集群；命名空间固定为 `kubedoor`，页面不能改，服务端也拒绝其它命名空间。预检时服务端也拒绝改了集群标识的请求。
 - 集群在「AI Kubeconfig」列保存了 kubeconfig 时（`POST /api/admin/agent-installations/repair`），master 经 kubedoor-ai 的内部接口 `GET /api/ai/internal/connections/{env}/kubeconfig`（nginx 对外一律 404，只认系统管理员身份）取回明文，和上传的一样只放进加密的安装材料，对话框直接进入「确认信息」。每个集群只存一份，不管是安装时自动配置的（Agent 服务账号，集群管理员权限）还是手动上传的都用；权限不够或令牌失效（例如坏的正是 Agent 服务账号）时检测会报错，回到第一步上传另一份。没有保存、kubedoor-ai 连不上或解不开时停在第一步上传（`inspect` 带 `repair_env`）。
-- 预填参数沿用这个集群上次网页安装的安装方式、采集组件和 KubeDoor 地址，命名空间固定为 `kubedoor`，Agent 版本用推荐版本；脚本装的集群没有记录，用默认值。通用配置里已经没有远程写地址时不装采集组件（集群里已有的不动）。
+- 预填参数沿用这个集群上次网页安装的安装方式、采集组件和 KubeDoor 地址，命名空间固定为 `kubedoor`，Agent 版本用推荐版本；脚本装的集群没有记录，用默认值。通用配置里已经没有远程写地址时不装采集组件（集群里已有的不动）。批量修复弹框默认沿用各集群上次安装的采集组件；勾选「补装 vmagent」会覆盖为安装 vmagent，并把 kube-state-metrics、node-exporter 改为自动检测。
 - 预检不按「这个集群标识已有 Agent 登记」拒绝，改为在目标集群里找集群名为它的 Agent（全集群按名称列出 ConfigMap `kubedoor-agent-config`）：
   - 找到：只接受 `kubedoor` 命名空间；现有 Agent 在其它命名空间时拒绝修复，提示先迁移到 `kubedoor` 或卸载后重装。脚本装的照常要「强制覆盖安装」确认。同名的有两套时要先删掉多余的。
   - 没找到：命名空间里放着别的集群的 Agent 时拒绝；以前在这个集群网页安装过（集群 UID 一致）就按记录重装；都没有时列进强制覆盖清单，确认 kubeconfig 连的确实是这个集群后才继续。
-  - 这个集群标识以前装在另一个集群（kube-system UID 不同）上时照旧拒绝。
+  - 这个集群标识以前装在另一个集群（kube-system UID 不同）上时：旧 Agent 已离线则列进强制覆盖清单（确认后删除旧记录再重装）；旧 Agent 在线时照旧拒绝。
 - 之后的检测、安装、等待上线和普通安装一样。开始安装前会再核对一次，Agent 在这期间离开 `kubedoor` 命名空间就停下，要求重新检测。
 - 这个集群有正在执行的安装或修复时，点「修复」直接显示那个任务的进度。建修复任务记审计 `agent.repair.start`（detail 带来源 `ai-connection` / `upload`），之后的开始、结束和安装一样记 `agent.install.start` / `agent.install.finish`。
+
+### 旧安装记录冲突：删除旧记录并覆盖安装
+
+预检会核对控制端 `agent_installations` 表里的历史记录（同一个集群标识 `env`，或同一个集群 UID `target_uid`，状态不是 `draft` / `expired`）：
+
+- 同名集群的 Agent **在线**、或已有安装任务正在执行：照旧直接拒绝，不能强制覆盖（另一个集群可能还在使用这个标识）。
+- 冲突记录对应的 Agent **已离线**：把旧记录列进强制覆盖清单，确认后删除旧记录再安装。安装开始前会再核对一次；这期间旧 Agent 又上线就停下。
+- 删除安装记录只删控制端的历史，不会删除集群里正在运行的 Agent；正在执行的安装任务不会被删除。删除后这个集群的「修复」会按新安装处理。
+
+Agent 管理页版本号菜单里新增「删除安装记录」（仅系统管理员）：删除这个集群标识的全部非 `running` 安装记录，正在执行的任务只提示不删。接口是 `DELETE /api/admin/agent-installations?env=<集群标识>`（按标识删全部）和 `DELETE /api/admin/agent-installations/{id}`（删单条），只有系统管理员能用，记审计 `agent.install.delete`。
 
 ### 清理重复组件
 

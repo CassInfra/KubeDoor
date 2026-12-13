@@ -137,6 +137,28 @@ async def test_query_source_filter_special_values(fake_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('value, expected', [
+    (['ADDED'], ['ADDED']),
+    (['ADDED', 'MODIFIED'], ['ADDED', 'MODIFIED']),
+    ('ADDED,DELETED', ['ADDED', 'DELETED']),
+    (['[全部]', 'ADDED'], ['ADDED']),
+    (['[全部]'], None),
+    ([], None),
+])
+async def test_query_filters_by_event_status(fake_db, value, expected):
+    """状态多选筛选:页面传数组(也兼容逗号分隔字符串);[全部] 和空值不过滤"""
+    await search({**BASE, 'eventstatus': value})
+    sql, params = fake_db.calls[0]
+    if expected is None:
+        assert 'eventstatus' not in sql.split('WHERE')[1]
+        assert params == ('prod', datetime(2026, 12, 7), datetime(2026, 12, 8), 100)
+    else:
+        placeholders = ', '.join(f'${4 + index}' for index in range(len(expected)))
+        assert f'eventstatus IN ({placeholders})' in sql
+        assert params[3:-1] == tuple(expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('limit, expected', [(1000, 1000), (5000, 5000), (99999, 5000), ('300', 300), (0, 1)])
 async def test_query_limit_is_capped(fake_db, limit, expected):
     await search({**BASE, 'limit': limit})

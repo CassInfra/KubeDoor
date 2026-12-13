@@ -92,6 +92,22 @@ class MemoryRepository:
         return [t for t in await self.list() if t['id'] != exclude and (t['env'] == env or t['target_uid'] == target_uid)
                 and t['status'] not in ('draft', 'expired')]
 
+    async def delete(self, task_id):
+        row = self.data.get(task_id)
+        if not row:
+            raise InstallError('安装记录不存在', 404)
+        if row['status'] == 'running':
+            raise InstallError('安装任务正在执行，不能删除安装记录', 409)
+        del self.data[task_id]
+        return copy.deepcopy(row)
+
+    async def delete_env(self, env):
+        running = [copy.deepcopy(t) for t in self.data.values() if t['env'] == env and t['status'] == 'running']
+        deleted = [copy.deepcopy(t) for t in self.data.values() if t['env'] == env and t['status'] != 'running']
+        for task in deleted:
+            del self.data[task['id']]
+        return deleted, running
+
     async def installed(self, env):
         done = [t for t in await self.list() if t['env'] == env and t['status'] in ('succeeded', 'partial')]
         return max(done, key=lambda t: t['created_at']) if done else None
@@ -277,6 +293,18 @@ def logs():
     handler_id = logger.add(lambda message: lines.append(str(message)), level='DEBUG')
     yield lines
     logger.remove(handler_id)
+
+
+async def old_install_record(repo, env='production', target_uid='old-cluster-uid', status='succeeded'):
+    """控制端里以前装的记录：集群 UID 和当前假集群不同，Agent 已离线"""
+    record = {'id': '22222222-2222-4222-8222-222222222222', 'status': status, 'revision': 1, 'env': env,
+              'target_uid': target_uid, 'encrypted': '', 'expires_at': module.utcnow(),
+              'created_at': module.utcnow() - timedelta(days=1), 'updated_at': module.utcnow(),
+              'payload': {'created_by': 'admin', 'options': {
+                  'env': env, 'namespace': 'kubedoor', 'mode': 'agent', 'vmagent': 'reuse', 'ksm': 'reuse',
+                  'node_exporter': 'reuse', 'master_url': 'https://intranet.example.test', 'agent_tag': '2.0.0'}}}
+    await repo.create(record)
+    return record
 
 
 async def plan(service, mode='agent'):
@@ -520,6 +548,65 @@ async def test_takeover_is_not_offered_for_conflicts_in_the_control_plane_record
     assert task['status'] == 'draft' and task['payload']['force'] is False
     [error] = [check for check in task['payload']['checks'] if check['status'] == 'error']
     assert '已有 Agent 登记' in error['message'] and 'forceable' not in error
+
+
+@pytest.mark.asyncio
+async def test_offline_stale_record_is_listed_then_deleted_with_force(environment):
+    service, cluster, repo = environment
+    old = await old_install_record(repo)
+    service.clients.clear()
+    task = await service.inspect(CONFIG, 'admin')
+    options = {**task['payload']['options'], **PRESETS['agent']}
+    checked = await service.preflight(task['id'], 'production', options)
+    assert checked['status'] == 'draft'
+    error = next(row for row in checked['payload']['checks'] if row['name'] == '安装预检')
+    assert error['forceable'] is True and '控制端有旧的安装记录' in error['message']
+    [item] = checked['payload']['takeover']
+    assert item['kind'] == module.RECORD and item['id'] == old['id'] and item['name'] == 'production'
+
+    ready = await service.preflight(task['id'], 'production', options, force=True)
+    assert ready['status'] == 'ready', ready['payload']['checks']
+    assert ready['payload']['force'] is True
+    assert any(row['name'] == '强制覆盖' and '将删除 1 条旧的安装记录' in row['message']
+               for row in ready['payload']['checks'])
+    await service.start(ready['id'], ready['revision'])
+    await service.tasks[ready['id']]
+    assert old['id'] not in repo.data
+    assert repo.data[ready['id']]['status'] == 'succeeded'
+
+
+@pytest.mark.asyncio
+async def test_online_stale_record_is_not_forceable(environment):
+    service, cluster, repo = environment
+    await old_install_record(repo)
+    service.clients['production'] = {'online': True}
+    task = await service.inspect(CONFIG, 'admin')
+    checked = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['agent']})
+    error = next(row for row in checked['payload']['checks'] if row['name'] == '安装预检')
+    assert '集群标识已被其它集群使用' in error['message'] and 'forceable' not in error
+
+
+@pytest.mark.asyncio
+async def test_offline_registered_agent_does_not_block_reinstall(environment):
+    service, _, _ = environment
+    service.clients['production'] = {'online': False}
+    task = await plan(service)
+    assert task['status'] == 'ready'
+
+
+@pytest.mark.asyncio
+async def test_delete_install_records_only_removes_non_running(environment):
+    service, _, repo = environment
+    old = await old_install_record(repo)
+    running = {**old, 'id': '33333333-3333-4333-8333-333333333333', 'status': 'running'}
+    await repo.create(running)
+    result = await service.delete_env('production', 'admin')
+    assert [row['id'] for row in result['deleted']] == [old['id']]
+    assert [row['id'] for row in result['running']] == [running['id']]
+    assert old['id'] not in repo.data and running['id'] in repo.data
+    with pytest.raises(InstallError) as error:
+        await service.delete_record(running['id'], 'admin')
+    assert error.value.status == 409
 
 
 @pytest.mark.asyncio

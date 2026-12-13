@@ -228,6 +228,8 @@ export interface EventQueryParams {
   namespace?: string;
   count?: number;
   level?: string;
+  /** 事件状态(ADDED/MODIFIED/DELETED),多选 */
+  eventstatus?: string[];
   kind?: string;
   name?: string;
   reason?: string;

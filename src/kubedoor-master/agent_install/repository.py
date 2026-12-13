@@ -54,6 +54,28 @@ class Repository:
             'SELECT * FROM agent_installations WHERE id<>$1::uuid AND (env=$2 OR target_uid=$3) '
             "AND status NOT IN ('draft','expired') ORDER BY created_at DESC", exclude, env, target_uid)]
 
+    async def delete(self, task_id):
+        """删除一条安装记录：只允许非 running（正在执行的任务不能删）；不存在或正在执行时抛 InstallError"""
+        row = await db.pg_fetchrow(
+            "DELETE FROM agent_installations WHERE id=$1::uuid AND status<>'running' "
+            'RETURNING id,status,env,target_uid,payload,created_at', task_id)
+        if row:
+            return unpack(row)
+        existing = await self.get(task_id)
+        if existing and existing['status'] == 'running':
+            raise InstallError('安装任务正在执行，不能删除安装记录', 409)
+        raise InstallError('安装记录不存在', 404)
+
+    async def delete_env(self, env):
+        """删除一个集群标识的全部非 running 安装记录；running 的只返回不删。返回 (deleted, running)"""
+        running = [unpack(row) for row in await db.pg_fetch(
+            "SELECT id,status,env,target_uid,payload,created_at FROM agent_installations "
+            "WHERE env=$1 AND status='running' ORDER BY created_at DESC", env)]
+        deleted = [unpack(row) for row in await db.pg_fetch(
+            "DELETE FROM agent_installations WHERE env=$1 AND status<>'running' "
+            'RETURNING id,status,env,target_uid,payload,created_at', env)]
+        return deleted, running
+
     async def installed(self, env):
         """这个集群最近一次装上了的网页安装记录（成功，或 Agent 已上线只差指标验证）；没有返回 None"""
         return unpack(await db.pg_fetchrow(

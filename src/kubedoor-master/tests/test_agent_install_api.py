@@ -16,6 +16,7 @@ import general_settings
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'kubedoor-tools'))
 
 from agent_install import api
+from agent_install.kubernetes import InstallError
 from agent_install.service import Service
 from test_auth_flow import add_user, basic, fake, login  # noqa: F401
 
@@ -44,6 +45,22 @@ class MemoryRepository:
 
     async def installed(self, env):
         return None
+
+    async def delete(self, task_id):
+        row = self.rows.get(task_id)
+        if not row:
+            raise InstallError('安装记录不存在', 404)
+        if row['status'] == 'running':
+            raise InstallError('安装任务正在执行，不能删除安装记录', 409)
+        del self.rows[task_id]
+        return copy.deepcopy(row)
+
+    async def delete_env(self, env):
+        running = [copy.deepcopy(row) for row in self.rows.values() if row['env'] == env and row['status'] == 'running']
+        deleted = [copy.deepcopy(row) for row in self.rows.values() if row['env'] == env and row['status'] != 'running']
+        for row in deleted:
+            del self.rows[row['id']]
+        return deleted, running
 
 
 def kubeconfig():
@@ -237,5 +254,46 @@ async def test_agent_components_endpoint_returns_duplicate_vmagent(fake, monkeyp
         assert data['prod']['status'] == 'warning'
         assert 'vmagent ×2' in data['prod']['summary']
         assert data['other']['status'] == 'skipped'
+    finally:
+        await client.close()
+
+
+def install_record(record_id, status='succeeded', env='prod'):
+    return {'id': record_id, 'status': status, 'revision': 1, 'env': env, 'target_uid': 'uid-1',
+            'payload': {'options': {'env': env}}, 'encrypted': '', 'expires_at': None,
+            'created_at': None, 'updated_at': None}
+
+
+@pytest.mark.asyncio
+async def test_delete_install_records_is_admin_only_and_skips_running(fake, monkeypatch):
+    client, repository = await make_api(fake, monkeypatch)
+    try:
+        from agent_install import service as service_module
+        monkeypatch.setattr(service_module.audit, 'record_bg', lambda *a, **kw: None)
+        old_id = '22222222-2222-4222-8222-222222222222'
+        running_id = '33333333-3333-4333-8333-333333333333'
+        repository.rows[old_id] = install_record(old_id)
+        repository.rows[running_id] = install_record(running_id, status='running')
+        await add_user(fake, 'reader', 'read', 'Reader-pass-1')
+        read = {'Authorization': basic('reader', 'Reader-pass-1')}
+        assert (await client.delete('/api/admin/agent-installations', headers=read,
+                                    params={'env': 'prod'})).status == 403
+        assert (await client.delete(f'/api/admin/agent-installations/{old_id}', headers=read)).status == 403
+        await add_user(fake, 'installer', 'admin', 'Installer-pass-1')
+        admin = {'Authorization': basic('installer', 'Installer-pass-1')}
+        response = await client.delete('/api/admin/agent-installations', headers=admin, params={'env': 'prod'})
+        assert response.status == 200, await response.text()
+        data = (await response.json())['data']
+        assert [row['id'] for row in data['deleted']] == [old_id]
+        assert [row['id'] for row in data['running']] == [running_id]
+        assert old_id not in repository.rows and running_id in repository.rows
+        # 正在执行的单条记录不能删；不存在的记录 404；非法集群标识 400
+        response = await client.delete(f'/api/admin/agent-installations/{running_id}', headers=admin)
+        assert response.status == 409 and (await response.json())['success'] is False
+        assert (await client.delete(f'/api/admin/agent-installations/{old_id}', headers=admin)).status == 404
+        assert (await client.delete('/api/admin/agent-installations', headers=admin,
+                                    params={'env': '../x'})).status == 400
+        assert (await client.delete('/api/admin/agent-installations/not-a-uuid',
+                                    headers=admin)).status == 400
     finally:
         await client.close()

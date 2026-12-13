@@ -71,6 +71,23 @@ export interface InstallTakeover {
   name: string;
   namespace?: string;
   reason: string;
+  /** 旧安装记录（kind 为 InstallationRecord）的记录 id，删除时用 */
+  id?: string;
+  target_uid?: string;
+}
+
+/** 删除安装记录接口返回的记录摘要 */
+export interface InstallRecordSummary {
+  id: string;
+  status: InstallStatus;
+  env: string;
+  target_uid: string;
+  created_at?: string;
+}
+
+export interface InstallRecordDeleteResult {
+  deleted: InstallRecordSummary[];
+  running: InstallRecordSummary[];
 }
 
 export interface AgentInstallTask {
@@ -288,6 +305,24 @@ async function request<T>(
   return result.data;
 }
 
+async function del<T>(
+  path: string,
+  params?: Record<string, unknown>
+): Promise<T> {
+  const result = await http.request<Result<T>>(
+    "delete",
+    base + path,
+    { params },
+    { silent: true, timeout: 120000 }
+  );
+  if (!result.success) {
+    throw new Error(
+      result.message || result.error || "删除安装记录失败，请重试"
+    );
+  }
+  return result.data;
+}
+
 /** 健康检查：几项并行，最慢的要等 Agent 回包（各限 20 秒）、时序库、kubedoor-ai，最坏 20~30 秒 */
 async function health(env: string): Promise<AgentHealth> {
   const result = await http.request<Result<AgentHealth>>(
@@ -307,6 +342,11 @@ export const agentInstallApi = {
   list: () => request<AgentInstallTask[]>("get", ""),
   get: (id: string) =>
     request<AgentInstallTask>("get", `/${encodeURIComponent(id)}`),
+  /** 删除一条安装记录（只允许非 running）：只删控制端历史，不碰集群里正在运行的 Agent */
+  delete: (id: string) =>
+    del<InstallRecordDeleteResult>(`/${encodeURIComponent(id)}`),
+  /** 删除这个集群标识的全部非 running 安装记录（Agent 管理页「删除安装记录」） */
+  deleteEnv: (env: string) => del<InstallRecordDeleteResult>("", { env }),
   /** repairEnv：修复这个已接入集群的 Agent（新建的是修复任务，集群唯一标识固定为它） */
   inspect: (kubeconfig: string, repairEnv?: string) =>
     request<AgentInstallTask>(

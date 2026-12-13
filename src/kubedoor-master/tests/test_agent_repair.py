@@ -276,7 +276,7 @@ async def test_no_agent_in_the_target_cluster_needs_confirmation_unless_installe
 
 
 @pytest.mark.asyncio
-async def test_another_clusters_agent_or_cluster_cannot_be_repaired_into(repairing):
+async def test_another_clusters_agent_or_online_record_cannot_be_repaired_into(repairing):
     service, cluster, repo = repairing
     cluster.add_agent('kubedoor', env='staging')
     task = await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'})
@@ -285,12 +285,22 @@ async def test_another_clusters_agent_or_cluster_cannot_be_repaired_into(repairi
     assert checked['status'] == 'draft' and 'forceable' not in error
     assert '命名空间 kubedoor 里是集群 staging 的 Agent，不是 production' in error['message']
 
-    # 这个集群以前装在另一个集群（UID 不同）上：kubeconfig 连错了集群
+    # 这个集群以前装在另一个集群（UID 不同）上：旧 Agent 在线时不能强制覆盖
     cluster.configs.clear()
     record = await installed_before(repo)
     repo.data[record['id']]['target_uid'] = 'another-cluster'
+    service.clients[ENV]['online'] = True
     checked = await preflight(service, await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'}))
-    assert '集群标识已被其它集群使用' in check(checked, '安装预检')['message']
+    error = check(checked, '安装预检')
+    assert '集群标识已被其它集群使用' in error['message'] and 'forceable' not in error
+
+    # 旧 Agent 已离线：列进强制覆盖清单，确认后删除旧记录再重装
+    service.clients[ENV]['online'] = False
+    checked = await preflight(service, await service.inspect(CONFIG, 'admin', repair={'env': ENV, 'source': 'upload'}))
+    error = check(checked, '安装预检')
+    assert error['forceable'] is True and '控制端有旧的安装记录' in error['message']
+    [item] = checked['payload']['takeover']
+    assert item['kind'] == module.RECORD and item['id'] == record['id']
 
 
 @pytest.mark.asyncio
@@ -303,11 +313,21 @@ async def test_two_agents_with_the_same_name_must_be_cleaned_up_first(repairing)
 
 
 @pytest.mark.asyncio
-async def test_a_normal_install_still_refuses_a_registered_cluster_name(repairing):
+async def test_a_normal_install_still_refuses_an_online_registered_cluster_name(repairing):
     service, _, _ = repairing
+    service.clients[ENV]['online'] = True
     task = await service.inspect(CONFIG, 'admin')
     checked = await preflight(service, task, **PRESETS['agent'])
     assert '这个集群标识已有 Agent 登记' in check(checked, '安装预检')['message']
+
+
+@pytest.mark.asyncio
+async def test_an_offline_registered_cluster_can_be_reinstalled(repairing):
+    service, _, _ = repairing
+    service.clients[ENV]['online'] = False
+    task = await service.inspect(CONFIG, 'admin')
+    checked = await preflight(service, task, **PRESETS['agent'])
+    assert checked['status'] == 'ready', checked['payload']['checks']
 
 
 @pytest.mark.asyncio
