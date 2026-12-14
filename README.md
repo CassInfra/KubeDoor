@@ -92,7 +92,7 @@ K8S资源总览：多集群资源、风险节点、今日异常告警与事件�
 </div>
 
 - **控制端**（网页向导部署）：kubedoor-web（统一入口与控制台）、kubedoor-master（API网关、agent连接中心）、kubedoor-ai（AI助手、IM机器人与MCP）、Grafana看板、每日高峰期采集任务，以及可选的告警组件（vmalert、Alertmanager、kubedoor-alarm）。
-- **集群端**（网页安装）：kubedoor-agent主动通过WebSocket连接控制端，业务集群不用开放入站端口；可选装vmagent、kube-state-metrics、node-exporter，指标直接写入时序库。
+- **集群端**（网页安装）：kubedoor-agent主动通过WebSocket连接控制端，业务集群不用开放入站端口；可选装vmagent、kube-state-metrics、node-exporter，指标直接写入时序库。vmagent 统一装在 `kubedoor` 命名空间，额外的抓取任务在「系统管理 → 采集任务配置」统一管理（公共任务 + 每个集群独有的任务，支持批量下发）。
 - **外部依赖**：PostgreSQL 18（唯一数据库）和VictoriaMetrics（各集群的指标用一个标签区分）；可用现成的，也可用`deploy/`下的Docker Compose单独部署。
 
 ---

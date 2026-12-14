@@ -63,6 +63,12 @@ data:
       external_labels:
         __PROM_K8S_TAG_KEY__: __K8S_NAME__
 
+    # 额外的抓取任务从 /config/jobs/*.yml 加载（控制端「采集任务配置」页下发）：
+    # common.yml 是所有集群一样的公共任务，cluster.yml 是这个集群独有的任务。
+    # vmagent 每 30 秒检查一次这些文件，下发后不用重启。
+    scrape_config_files:
+      - /config/jobs/*.yml
+
     scrape_configs:
       - job_name: 'vmagent'
         static_configs:
@@ -180,6 +186,23 @@ data:
           action: replace
           target_label: pod
 ---
+# 额外抓取任务（控制端「系统管理 → 采集任务配置」页下发）：
+# common.yml 公共任务（所有集群一样），cluster.yml 这个集群独有的任务。
+# 安装时先建一个空的，之后由 master 经 Agent 更新；修复 / 重装时会保留已有的内容。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vmagent-jobs
+  namespace: __NAMESPACE__
+  labels:
+    app: vmagent
+data:
+  common.yml: |
+    []
+  cluster.yml: |
+    []
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -203,6 +226,7 @@ spec:
           imagePullPolicy: Always
           args:
             - -promscrape.config=/config/scrape.yml
+            - -promscrape.configCheckInterval=30s
             - '-remoteWrite.url=__REMOTE_WRITE_URL__'
             - -promscrape.maxScrapeSize=500MB
             - -remoteWrite.disableOnDiskQueue
@@ -217,6 +241,9 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /config
+            - name: vmagent-jobs
+              mountPath: /config/jobs
+              readOnly: true
           resources:
             limits:
               cpu: '2'
@@ -228,6 +255,9 @@ spec:
         - name: config
           configMap:
             name: vmagent-config
+        - name: vmagent-jobs
+          configMap:
+            name: vmagent-jobs
 
 ---
 apiVersion: v1

@@ -96,7 +96,7 @@ K8S Resource Overview: multi-cluster resources, at-risk nodes, and today's abnor
 </div>
 
 - **Control plane** (deployed by the Web wizard): kubedoor-web (single entry point and console), kubedoor-master (API gateway and agent connection hub), kubedoor-ai (AI assistant, WeCom/Feishu bots and MCP), the Grafana dashboards and the daily peak-hour collection job, plus the optional alerting components (vmalert, Alertmanager, kubedoor-alarm).
-- **Cluster side** (installed from the Web UI): kubedoor-agent initiates a WebSocket connection to the control plane, so workload clusters need no inbound ports; vmagent, kube-state-metrics and node-exporter are optional, and metrics are written straight to the time-series database.
+- **Cluster side** (installed from the Web UI): kubedoor-agent initiates a WebSocket connection to the control plane, so workload clusters need no inbound ports; vmagent, kube-state-metrics and node-exporter are optional, and metrics are written straight to the time-series database. vmagent is installed in the `kubedoor` namespace; extra scrape jobs are managed centrally under **System → Scrape Jobs** (common jobs plus per-cluster jobs, with batch push).
 - **External dependencies**: PostgreSQL 18 (the only database) and VictoriaMetrics (each cluster's metrics are told apart by one label); use existing ones, or deploy them separately with the Docker Compose files under `deploy/`.
 
 ---

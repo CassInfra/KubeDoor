@@ -84,7 +84,8 @@ RECORD_STATUS = {'ready': '可以安装', 'succeeded': 'Agent 已上线', 'parti
 # Prometheus / vmagent / kube-state-metrics；vmagent-config 先备份再删（和安装 / 修复同一套备份）
 CLEANUP_RESOURCES = {
     'vmagent': (('apps/v1', 'Deployment', 'vmagent'), ('v1', 'Service', 'vmagent'),
-                ('v1', 'ServiceAccount', 'vmagent'), ('v1', 'ConfigMap', 'vmagent-config')),
+                ('v1', 'ServiceAccount', 'vmagent'), ('v1', 'ConfigMap', 'vmagent-config'),
+                ('v1', 'ConfigMap', 'vmagent-jobs')),
     'kube-state-metrics': (('apps/v1', 'Deployment', 'kube-state-metrics'), ('v1', 'Service', 'kube-state-metrics'),
                            ('v1', 'ServiceAccount', 'kube-state-metrics')),
 }
@@ -1108,6 +1109,20 @@ class Service:
             {'by': username, 'at': utcnow().isoformat(), 'source': 'dedupe', 'changes': changes})
         await self.repo.save(previous)
 
+    async def preserve_vmagent_jobs(self, kube, resource):
+        """修复 / 重装时保留控制端「采集任务配置」页下发过的 vmagent-jobs。
+
+        安装模板里的 vmagent-jobs 是空的；集群里已有的 common.yml / cluster.yml 是管理员在页面上
+        配置并下发过的，不能被空内容覆盖。没有或读不到时按模板里的空内容安装。
+        """
+        if resource.get('kind') != 'ConfigMap' or resource.get('metadata', {}).get('name') != 'vmagent-jobs':
+            return
+        existing = await kube.get(resource)
+        data = (existing or {}).get('data') or {}
+        for key in ('common.yml', 'cluster.yml'):
+            if isinstance(data.get(key), str):
+                resource.setdefault('data', {})[key] = data[key]
+
     async def resource_conflicts(self, task, kube, resources):
         """目标集群里已有、但不属于这次安装的资源：没有确认强制覆盖时不能接管"""
         found = []
@@ -1288,6 +1303,7 @@ class Service:
                     for resource in resources:
                         if resource['kind'] == 'Namespace':
                             continue
+                        await self.preserve_vmagent_jobs(kube, resource)
                         await kube.apply(resource, force=force)
                         task['payload'].setdefault('applied', []).append(summary(resource))
                         await self.repo.save(task)

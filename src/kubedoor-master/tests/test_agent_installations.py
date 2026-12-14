@@ -1163,6 +1163,33 @@ def test_legacy_render_has_no_installation_marker():
 
 
 @pytest.mark.asyncio
+async def test_reinstall_preserves_vmagent_jobs_config(environment, monkeypatch):
+    """修复 / 重装只更新安装模板里的空 vmagent-jobs，不能覆盖页面上配置并下发过的抓取任务。"""
+    service, cluster, repo = environment
+    service.clients.clear()
+    cluster.resources[('ConfigMap', 'vmagent-jobs')] = {
+        'apiVersion': 'v1', 'kind': 'ConfigMap',
+        'metadata': {'name': 'vmagent-jobs', 'namespace': 'kubedoor',
+                     'labels': {'kubedoor.io/managed-by': 'web-installer'}},
+        'data': {'common.yml': '- job_name: keep-common\n', 'cluster.yml': '- job_name: keep-cluster\n'}}
+    task = await plan(service, 'full')
+    monkeypatch.setattr(service, 'metrics_received', AsyncMock(return_value=True))
+    await service.start(task['id'], task['revision'])
+    await service.tasks[task['id']]
+    done = await repo.get(task['id'])
+    assert done['status'] == 'succeeded', done['payload']
+    jobs = cluster.resources['ConfigMap', 'vmagent-jobs']['data']
+    assert jobs == {'common.yml': '- job_name: keep-common\n', 'cluster.yml': '- job_name: keep-cluster\n'}
+    # 模板里的 vmagent 已经挂载 jobs 卷，并打开自动加载
+    vmagent = cluster.resources['Deployment', 'vmagent']['spec']['template']['spec']
+    assert '-promscrape.configCheckInterval=30s' in vmagent['containers'][0]['args']
+    assert {'name': 'vmagent-jobs', 'mountPath': '/config/jobs', 'readOnly': True} in \
+        vmagent['containers'][0]['volumeMounts']
+    scrape = yaml.safe_load(cluster.resources['ConfigMap', 'vmagent-config']['data']['scrape.yml'])
+    assert scrape['scrape_config_files'] == ['/config/jobs/*.yml']
+
+
+@pytest.mark.asyncio
 async def test_full_install_writes_straight_to_time_series_without_exposing_credentials(environment, monkeypatch):
     service, cluster, repo = environment
     service.clients.clear()

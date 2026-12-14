@@ -20,6 +20,7 @@ import general_settings
 import auth
 from auth import principal_of
 from agent_install import api as agent_install_api
+import vmagent_jobs
 import jvm_config
 from multidict import MultiDict
 from istio_route import handlers as istio_handlers
@@ -1170,6 +1171,7 @@ logsearch_api.register_routes(app, clients)
 cluster_architecture_api.register_routes(app, clients)
 # 网页安装 / 修复 Agent(/api/admin/agent-installations/*,修复弹框的检查 /api/admin/agent-health)
 agent_install_api.register_routes(app, clients, call_agent_api)
+vmagent_jobs.register_routes(app, clients, call_agent_api)  # 采集任务配置（vmagent 额外抓取任务）
 # 镜像更新检查(系统管理员；顶部通知图标 + 组件列表 + 手动检查 / 批量更新)
 image_updates.register_routes(app, clients, call_agent_api)
 

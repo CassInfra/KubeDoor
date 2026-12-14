@@ -1,7 +1,7 @@
 const { VITE_HIDE_HOME } = import.meta.env;
 import { $t } from "@/plugins/i18n";
 
-// 系统管理:Agent 管理、用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP、通用配置、镜像管理、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
+// 系统管理:Agent 管理、用户与权限、人员和AI权限与审批、MCP权限与审批、LDAP、通用配置、镜像管理、采集任务配置、AI助手、获取代码接口、获取运行配置接口、消息通知、事件告警规则、AI 用量看板、操作审计,只对管理员开放(后端 /api/admin/* 同样只认管理员)
 export default {
   path: "/system",
   redirect: "/system/users",
@@ -76,6 +76,16 @@ export default {
       component: () => import("@/views/system/image-settings/index.vue"),
       meta: {
         title: "镜像管理",
+        roles: ["admin"]
+      }
+    },
+    {
+      // vmagent 额外抓取任务：公共任务 + 每个集群独有的任务，保存后手动下发到 kubedoor/vmagent-jobs
+      path: "/system/vmagent-jobs",
+      name: "SystemVmagentJobs",
+      component: () => import("@/views/system/vmagent-jobs/index.vue"),
+      meta: {
+        title: "采集任务配置",
         roles: ["admin"]
       }
     },

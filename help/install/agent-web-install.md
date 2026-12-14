@@ -244,6 +244,19 @@ master 重启后，未结束任务标记为待核对；重连目标集群检查�
 
 使用 Kubernetes API 按 Namespace → RBAC/Secret/ConfigMap → Service/工作负载顺序应用。采用 Server-Side Apply，固定 field manager；对外部管理字段发生冲突时明确报告，不默认强制接管。给配置增加摘要 annotation，使配置/Secret 变更能触发所需的滚动更新。
 
+### vmagent 额外抓取任务（采集任务配置）
+
+vmagent 统一安装在 `kubedoor` 命名空间。除安装清单里的 6 个内置抓取任务（vmagent、k8s-node-exporter、k8s-kubelet、k8s-cadvisor、kube-state-metrics、k8s-pods-jvm）外，管理员可以在「系统管理 → 采集任务配置」页管理额外的抓取任务：
+
+- **公共任务**：所有集群一样，写进每个集群 `kubedoor/vmagent-jobs` 的 `common.yml`。
+- **独立任务**：每个集群独有，写进 `cluster.yml`。下发独立任务时会把公共任务一起写进去（两个文件在同一个 ConfigMap 里）。
+- 只管理 `scrape_configs`（抓取任务）：每项至少有 `job_name`，同一个集群里公共任务和独立任务的 `job_name` 不能重复，也不能和内置任务重名；不支持 `global`、`remote_write` 等其他配置。
+- 保存只写控制端（`auth_settings` 的 `vmagent_jobs`），点「下发」才经 Agent 更新目标集群的 `vmagent-jobs` ConfigMap。下发公共任务可以选择多个集群；离线的集群会报错，明确「不安装 vmagent」的集群会跳过。
+- 安装模板里 `scrape.yml` 通过 `scrape_config_files: [/config/jobs/*.yml]` 加载这两个文件，并给 vmagent 加了 `-promscrape.configCheckInterval=30s`，所以只更新 ConfigMap 时不用重启，约 1 分钟内自动加载。旧安装（模板里还没有这些）第一次下发时，Agent 会自动补上 `scrape_config_files`、挂载和参数，并重启一次 vmagent。
+- 抓取任务里如果需要账号密码，建议用 `password_file` / `bearer_token_file` 引用集群里的 Secret，不要直接写明文口令；Agent 日志不记录下发的 ConfigMap 原文。
+- 「下发状态」按最近一次下发的内容摘要判断是否同步；在集群里直接改过 ConfigMap 时这里看不出来，重新下发即可覆盖。
+- 修复 / 重装 Agent 时会保留集群里已有的 `vmagent-jobs` 内容，不会被模板里的空配置覆盖；清理 vmagent 组件时会一起删除。
+
 ### 预检与重复安装
 
 - 检测 API 连通性、实际所需资源权限、ClusterRole/Binding 的授权约束、Pod 安全准入、同名资源和已有采集组件。

@@ -13,6 +13,7 @@ from res_manager import service_manager
 from res_manager import ingress_manager
 from res_manager import pod_manager
 from res_manager import istio_manager
+from res_manager import vmagent_manager
 from res_manager import stateful_daemon_manager
 from res_manager.node_manager import get_nodes_list, cordon_nodes, uncordon_nodes
 
@@ -142,6 +143,17 @@ def _message_size(message):
     return len(message) if message.isascii() else len(message.encode())
 
 
+def _body_for_log(path, body):
+    """转发请求日志里的请求体：vmagent 抓取任务可能带 basic_auth 口令，不记原文；其它请求体太长时截断。"""
+    if path == '/api/agent/vmagent/jobs':
+        return '<vmagent 抓取任务 ConfigMap>'
+    try:
+        text = json.dumps(body)
+    except Exception:
+        return '<无法序列化>'
+    return text if len(text) <= 2048 else text[:2048] + '…'
+
+
 async def handle_http_request(
     ws: MasterConnection, request_id: str, method: str, query: dict, body: dict, path: str, headers: dict = None
 ):
@@ -153,7 +165,7 @@ async def handle_http_request(
     """
     message = None
     try:
-        logger.info(f"转发请求: {method} {path}?{urlencode(query)}【{json.dumps(body)}】")
+        logger.info(f"转发请求: {method} {path}?{urlencode(query)}【{_body_for_log(path, body)}】")
         if method not in ("GET", "POST", "DELETE"):
             response_data = {"success": False, "error": f"agent收到master发来的不支持的请求方法: {method}"}
             logger.error(response_data["error"])
@@ -651,6 +663,9 @@ async def setup_routes(app):
     # ConfigMap管理接口
     app.router.add_get('/api/agent/configmaps', lambda request: configmap_manager.get_configmap_list(core_v1, request))
     app.router.add_get('/api/agent/namespaces', lambda request: configmap_manager.get_namespace_list(core_v1, request))
+    # vmagent 额外抓取任务：master「采集任务配置」页下发 vmagent-jobs ConfigMap
+    app.router.add_post('/api/agent/vmagent/jobs',
+                        lambda request: vmagent_manager.apply_jobs(v1, core_v1, request))
     # CoreDNS管理接口(kube-system/coredns 的 hosts 自定义解析)
     app.router.add_get('/api/agent/coredns', lambda request: coredns_manager.get_coredns(core_v1, request))
     app.router.add_post('/api/agent/coredns/save', lambda request: coredns_manager.save_coredns(core_v1, request))
@@ -743,7 +758,8 @@ async def internal_auth_middleware(request, handler):
 
 
 async def create_https_app():
-    app = web.Application(middlewares=[internal_auth_middleware])
+    # 下发 vmagent 抓取任务时 master 会把 ConfigMap（两个 YAML 文件）整体发过来，默认的 1 MiB 可能不够
+    app = web.Application(middlewares=[internal_auth_middleware], client_max_size=4 * 1024 * 1024)
     await setup_routes(app)
     return app
 
