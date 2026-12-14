@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onMounted, reactive, ref } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import dayjs from "dayjs";
@@ -181,7 +181,13 @@ async function saveCommon() {
   saving.value = true;
   try {
     const response = await saveCommonVmagentJobs(commonText.value);
+    const saved = response.data.common ?? "";
     apply(response.data, { common: true });
+    // 服务端会去掉整段多余缩进 / 规范化格式；保存成功后以返回值为准。
+    // 等编辑器把 setValue 触发的 change 事件处理完再写一次，避免被旧值覆盖后按钮又变灰。
+    await nextTick();
+    commonText.value = saved;
+    commonBaseline.value = saved;
     ElMessage.success("公共任务已保存，下发后生效");
   } catch {
     // http 封装已经提示错误
@@ -200,7 +206,14 @@ async function saveCluster() {
   try {
     const env = selectedEnv.value;
     const response = await saveClusterVmagentJobs(env, selectedText.value);
+    const saved =
+      response.data.clusters.find(item => item.env === env)?.yaml ?? "";
     apply(response.data, { env });
+    await nextTick();
+    if (selectedEnv.value === env) {
+      clusterText[env] = saved;
+      clusterBaseline[env] = saved;
+    }
     ElMessage.success(`集群 ${env} 的独立任务已保存，下发后生效`);
   } catch {
     // http 封装已经提示错误
@@ -471,7 +484,8 @@ onMounted(() => load(true));
       <el-alert type="info" :closable="false" class="page-alert">
         <template #title>
           只管理抓取任务（scrape_configs）。公共任务对所有集群生效；独立任务只对选中的集群生效。
-          保存只写入控制端，点「下发」后才会更新集群里的 vmagent。
+          保存只写入控制端，点「下发」后才会更新集群里的
+          vmagent；保存时会自动去掉整段统一多出来的缩进（保留注释）。
         </template>
       </el-alert>
       <el-alert type="info" :closable="false" class="page-alert">
@@ -587,6 +601,7 @@ onMounted(() => load(true));
               :model-value="selectedEnv"
               placeholder="选择集群"
               class="env-select"
+              :disabled="busy"
               @update:model-value="selectCluster"
             >
               <el-option

@@ -97,13 +97,29 @@ async def call(app, method, path, **kwargs):
 # ---------------------------------------------------------------------------
 # 配置校验 / 规范化
 # ---------------------------------------------------------------------------
-def test_normalize_preserves_list_comments_and_converts_mapping():
+def test_normalize_dedents_uniform_indent_and_keeps_comments():
+    text = ('  # 备注\n'
+            '  - job_name: demo\n'
+            '    static_configs:\n'
+            '    - targets: ["a:1"]\n')
+    normalized = config.normalize(text)
+    assert normalized.startswith('# 备注\n- job_name: demo\n')
+    assert '  static_configs:' in normalized
+    assert config.parse_jobs(normalized)[0]['job_name'] == 'demo'
+
+
+def test_normalize_keeps_flat_list_and_converts_mapping():
     text = '# 备注\n- job_name: demo\n  static_configs:\n  - targets: ["a:1"]\n'
     assert config.normalize(text) == text
     mapping = 'scrape_configs:\n- job_name: demo\n  static_configs:\n  - targets: ["a:1"]\n'
     normalized = config.normalize(mapping)
     assert normalized.startswith('- job_name: demo\n')
     assert config.parse_jobs(normalized)[0]['job_name'] == 'demo'
+
+
+def test_canonical_dedents_old_stored_text():
+    text = '  - job_name: old\n    static_configs:\n    - targets: ["a:1"]\n'
+    assert config.canonical(text).startswith('- job_name: old\n')
 
 
 def test_normalize_empty_returns_empty_string():

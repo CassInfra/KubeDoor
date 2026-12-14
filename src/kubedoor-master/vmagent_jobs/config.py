@@ -79,8 +79,32 @@ def parse_jobs(text, label='抓取任务'):
     return _load(text, label)[1]
 
 
+def _dedent(text):
+    """去掉整份 YAML 统一多出来的缩进，保留注释、文档标记和相对缩进。
+
+    例如从别处复制来的任务每行前面都多两个空格：根节点整体缩进在 YAML 里通常仍然合法，
+    但写进 vmagent 的 job 文件时看起来和内置任务不一致。这里按非空、非注释、非 ---/... 的行
+    计算最小公共缩进，整份左移；行内相对缩进不变。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return text
+    lines = text.splitlines()
+    candidates = [line for line in lines
+                  if line.strip() and line.strip() not in ('---', '...')
+                  and not line.lstrip().startswith('#')]
+    if not candidates:
+        return text
+    common = min(len(line) - len(line.lstrip(' ')) for line in candidates)
+    if common <= 0:
+        return text
+    dedented = [line[common:] if line.startswith(' ' * common) else line for line in lines]
+    result = '\n'.join(dedented)
+    return result + ('\n' if text.endswith('\n') else '')
+
+
 def normalize(text, label='抓取任务'):
-    """YAML 文本 → 存库文本：空返回 ''；数组保留原样（含注释），带 scrape_configs 的对象转成数组。"""
+    """YAML 文本 → 存库文本：空返回 ''；去掉整段统一多出来的缩进（保留注释），带 scrape_configs 的对象转成数组。"""
+    text = _dedent(text)
     jobs = parse_jobs(text, label)
     if not jobs:
         return ''
@@ -91,9 +115,10 @@ def normalize(text, label='抓取任务'):
 
 
 def canonical(text):
-    """存库文本 → 写进 ConfigMap 的文本；空任务是 []。也是计算下发摘要的依据。"""
+    """存库文本 → 写进 ConfigMap 的文本；去掉整段统一多出来的缩进，空任务是 []。也是计算下发摘要的依据。"""
     if not isinstance(text, str) or not text.strip():
         return EMPTY
+    text = _dedent(text)
     return text if text.endswith('\n') else text + '\n'
 
 

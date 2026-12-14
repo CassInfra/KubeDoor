@@ -23,6 +23,9 @@ const loading = ref(true);
 let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
 let monaco: MonacoApi | null = null;
 let unmounted = false;
+// 父组件保存后可能把服务端格式化过的内容写回来；setValue 会触发 onDidChangeModelContent，
+// 如果再 emit 一次旧值会把父组件的文本覆盖回去，表现为「保存成功但按钮还是灰的」。
+let applyingExternal = false;
 
 onMounted(async () => {
   const api = await loadMonaco().catch(error => {
@@ -50,7 +53,8 @@ onMounted(async () => {
     unicodeHighlight: { ambiguousCharacters: false }
   });
   editor.onDidChangeModelContent(() => {
-    if (editor) emit("update:modelValue", editor.getValue());
+    if (editor && !applyingExternal)
+      emit("update:modelValue", editor.getValue());
   });
 });
 
@@ -60,7 +64,12 @@ watch(
     if (!editor) return;
     const next = value ?? "";
     if (editor.getValue() !== next) {
-      editor.setValue(next);
+      applyingExternal = true;
+      try {
+        editor.setValue(next);
+      } finally {
+        applyingExternal = false;
+      }
       editor.setScrollPosition({ scrollTop: 0, scrollLeft: 0 });
     }
   }
