@@ -50,20 +50,15 @@ type Collectors = Pick<
   "vmagent" | "ksm" | "node_exporter"
 >;
 
-/** 安装方式对应的三个采集组件默认值：完整安装装 vmagent、另外两个自动检测；仅安装 kubedoor-agent 三个都不装 */
+/** 安装方式对应的三个采集组件默认值：KSM 跟随 vmagent，node-exporter 永远自动检测 */
 export function collectorPreset(mode: AgentInstallOptions["mode"]): Collectors {
   return mode === "full"
-    ? { vmagent: "install", ksm: "auto", node_exporter: "auto" }
-    : { vmagent: "reuse", ksm: "reuse", node_exporter: "reuse" };
+    ? { vmagent: "install", ksm: "install", node_exporter: "auto" }
+    : { vmagent: "reuse", ksm: "reuse", node_exporter: "auto" };
 }
 
-/** 三个采集组件的选项；reuse 显示为「不安装」：装 vmagent 时它去抓集群里已有的，不装时由已有的采集去抓 */
+/** vmagent 的选项；reuse 显示为「不安装」：不装 vmagent 时也不装 kube-state-metrics */
 export const COLLECTOR_CHOICES = {
-  component: [
-    { value: "auto", label: "自动检测" },
-    { value: "install", label: "安装" },
-    { value: "reuse", label: "不安装" }
-  ],
   vmagent: [
     { value: "install", label: "安装" },
     { value: "reuse", label: "不安装" }
@@ -71,11 +66,11 @@ export const COLLECTOR_CHOICES = {
 } as const;
 
 /**
- * 「自动检测」怎么判断（master agent_install/service.py 的 components，每次检测都重新判断）。
- * 安装向导第 6 步（views/setup/index.vue）写着同样的说明，改规则时两处一起改
+ * node-exporter 自动检测：每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；
+ * 只有部分节点有会检测不通过（再装会端口冲突）。
  */
 export const AUTO_DETECT_HINT =
-  "自动检测：kube-state-metrics 看集群里有没有带 app.kubernetes.io/name=kube-state-metrics 标签、端口 8080 的 Service；node-exporter 看是不是每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod。有就复用，没有就安装；node-exporter 只有部分节点有时检测不通过（再装会端口冲突）。检测结果的「采集组件」一行写明是复用还是安装。";
+  "node-exporter 自动检测：每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；只有部分节点有会检测不通过（再装会端口冲突）。";
 
 /** 集群唯一标识在 external_labels 里的键值对（key 是通用配置的集群指标标签 key），例如 origin_prometheus: prod-k8s */
 export function clusterLabelPair(
@@ -96,11 +91,14 @@ export function pickInstallOptions(
     const value = source?.[key];
     if (value !== undefined && value !== null) target[key] = value;
   }
-  // 以前的安装任务没有 vmagent 这一项：和服务端一样按安装方式推，仅安装 kubedoor-agent 什么采集组件都不装
+  // 以前的安装任务没有 vmagent 这一项：和服务端一样按安装方式推
   if (source && !source.vmagent) {
     result.vmagent = result.mode === "full" ? "install" : "reuse";
-    if (result.mode === "agent") result.ksm = result.node_exporter = "reuse";
   }
+  // KSM 跟随 vmagent；node-exporter 永远自动检测。任务里带回的历史值不再使用
+  result.ksm = result.vmagent === "install" ? "install" : "reuse";
+  result.node_exporter = "auto";
+  result.mode = result.vmagent === "install" ? "full" : "agent";
   // Agent 端组件固定装在 kubedoor，任务里带回的历史命名空间也不能改
   result.namespace = "kubedoor";
   return result;

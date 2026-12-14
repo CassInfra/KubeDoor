@@ -197,7 +197,7 @@ async function repairOne(item: RepairItem) {
       // 不勾选时沿用各集群上次安装的采集组件；上次选「不安装」的不会补装 vmagent
       if (installCollectors.value) {
         opts.vmagent = "install";
-        opts.ksm = "auto";
+        opts.ksm = "install";
         opts.node_exporter = "auto";
       }
       task = await agentInstallApi.preflight(
@@ -301,7 +301,7 @@ async function start() {
         v-model="installCollectors"
         :disabled="!metricsAvailable"
       >
-        补装 vmagent（kube-state-metrics、node-exporter 自动检测）
+        补装 vmagent 和 kube-state-metrics（node-exporter 自动检测）
       </el-checkbox>
       <el-checkbox v-model="force">强制覆盖已有 Agent 资源</el-checkbox>
       <el-checkbox v-model="confirmed">我确认执行覆盖安装</el-checkbox>

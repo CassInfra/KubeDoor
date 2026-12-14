@@ -4,6 +4,7 @@ import copy
 from datetime import datetime, timezone
 
 import pytest
+import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -174,8 +175,14 @@ def test_state_ignores_bad_values_and_status():
     assert current['clusters'] == {'prod': '- job_name: p\n'}
     assert set(current['pushed']) == {'prod'}
     status = config.cluster_status(current, 'prod')
-    assert status == {'common_synced': True, 'cluster_synced': True, 'pushed_at': 't', 'pushed_by': 'u'}
+    assert status == {'common_synced': True, 'cluster_synced': True, 'builtin_synced': False,
+                      'pushed_at': 't', 'pushed_by': 'u',
+                      'builtin_pushed_at': None, 'builtin_pushed_by': None}
     assert config.cluster_status(current, 'beta')['common_synced'] is False
+    # 传了内置任务的摘要，且和最近一次下发的一致
+    current['pushed']['prod']['builtin'] = 'builtin-digest'
+    assert config.cluster_status(current, 'prod', 'builtin-digest')['builtin_synced'] is True
+    assert config.cluster_status(current, 'prod', 'other')['builtin_synced'] is False
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +249,7 @@ async def test_push_common_targets_all_clusters_and_records_status():
     assert store.row['value']['pushed']['prod']['common'] == config.digest('- job_name: shared\n')
     assert store.row['value']['pushed']['prod']['cluster'] == config.digest('- job_name: p\n')
     # prod 收到的 ConfigMap 带上公共任务和它自己的独立任务
+    assert 'scrape_yml' not in agent.calls[0]['body']
     body = agent.calls[0]['body']['configmap']
     assert body['metadata']['name'] == 'vmagent-jobs'
     assert body['data'] == {'common.yml': '- job_name: shared\n', 'cluster.yml': '- job_name: p\n'}
@@ -289,6 +297,66 @@ async def test_push_cluster_sends_common_and_cluster_config():
 
 
 @pytest.mark.asyncio
+async def test_push_cluster_accepts_batch_envs():
+    store = FakeStore({'common': '- job_name: shared\n', 'clusters': {'prod': '- job_name: p\n'}})
+    agent = FakeCallAgent()
+    service = make_service(store=store, call_agent=agent)
+    result = await service.push('cluster', ['prod'], None, 'admin')
+    assert result['ok'] == 1
+    assert agent.calls[0]['body']['configmap']['data']['cluster.yml'] == '- job_name: p\n'
+    assert 'scrape_yml' not in agent.calls[0]['body']
+
+
+@pytest.mark.asyncio
+async def test_view_includes_builtin_jobs_read_only():
+    service = make_service()
+    data = await service.view()
+    jobs = yaml.safe_load(data['builtin'])
+    assert [job['job_name'] for job in jobs] == [
+        'vmagent', 'k8s-node-exporter', 'k8s-kubelet', 'k8s-cadvisor', 'kube-state-metrics', 'k8s-pods-jvm']
+
+
+@pytest.mark.asyncio
+async def test_builtin_push_renders_scrape_and_records_status():
+    store = FakeStore({'common': '- job_name: shared\n', 'clusters': {'prod': '- job_name: p\n'}})
+    agent = FakeCallAgent()
+    service = make_service(store=store, call_agent=agent)
+    result = await service.push('builtin', ['prod'], None, 'admin')
+    assert result['ok'] == 1
+    body = agent.calls[0]['body']
+    scrape = yaml.safe_load(body['scrape_yml'])
+    assert scrape['global']['external_labels'] == {'origin_prometheus': 'prod'}
+    assert scrape['scrape_config_files'] == ['/config/jobs/*.yml']
+    assert {job['job_name'] for job in scrape['scrape_configs']} == {
+        'vmagent', 'k8s-node-exporter', 'k8s-kubelet', 'k8s-cadvisor', 'kube-state-metrics', 'k8s-pods-jvm'}
+    ksm = next(job for job in scrape['scrape_configs'] if job['job_name'] == 'kube-state-metrics')
+    assert ksm['kubernetes_sd_configs'] == [
+        {'role': 'service', 'namespaces': {'names': ['kubedoor']}}]
+    # 同时写入当前保存的公共 / 独立任务
+    assert body['configmap']['data'] == {'common.yml': '- job_name: shared\n', 'cluster.yml': '- job_name: p\n'}
+    entry = store.row['value']['pushed']['prod']
+    assert entry['builtin'] == config.digest_text(body['scrape_yml'])
+    assert entry['builtin_by'] == 'admin' and entry['builtin_at']
+    data = await service.view()
+    rows = {item['env']: item for item in data['clusters']}
+    assert rows['prod']['builtin_synced'] is True
+    assert rows['prod']['builtin_pushed_by'] == 'admin'
+
+
+@pytest.mark.asyncio
+async def test_common_push_preserves_builtin_status():
+    store = FakeStore({'common': '- job_name: shared\n', 'clusters': {'prod': '- job_name: p\n'}})
+    agent = FakeCallAgent()
+    service = make_service(store=store, call_agent=agent)
+    await service.push('builtin', ['prod'], None, 'admin')
+    builtin = store.row['value']['pushed']['prod']['builtin']
+    await service.push('common', ['prod'], None, 'other')
+    entry = store.row['value']['pushed']['prod']
+    assert entry['builtin'] == builtin and entry['builtin_by'] == 'admin'
+    assert entry['by'] == 'other'
+
+
+@pytest.mark.asyncio
 async def test_push_reports_agent_errors_and_skips():
     store = FakeStore()
     agent = FakeCallAgent({
@@ -325,6 +393,8 @@ async def test_push_rejects_bad_scope_env_and_empty_targets():
         await service.push('cluster', None, 'bad env!', 'admin')
     with pytest.raises(ValueError, match='没有可下发'):
         await service.push('common', [], None, 'admin')
+    with pytest.raises(ValueError, match='没有可下发'):
+        await service.push('builtin', [], None, 'admin')
 
 
 @pytest.mark.asyncio

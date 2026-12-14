@@ -97,7 +97,7 @@ def agent_functions(oss_module, http_session, spawned):
     """从 kubedoor-agent.py 里取出 process_request、handle_http_request 和它们用到的几个模块级定义,在假的全局变量里执行"""
     source = (AGENT_ROOT / "kubedoor-agent.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    wanted = {"_JSON_CONTENT_TYPE", "_BINARY_CONTENT_TYPES", "_message_size", "handle_http_request", "process_request"}
+    wanted = {"_JSON_CONTENT_TYPE", "_BINARY_CONTENT_TYPES", "_message_size", "_body_for_log", "handle_http_request", "process_request"}
     nodes = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted:

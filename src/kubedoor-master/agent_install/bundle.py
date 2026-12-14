@@ -20,10 +20,10 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import yaml
 
 
-# 采集组件：vmagent 是 install（安装）/ reuse（不安装，用已有的 Prometheus / vmagent 采集）；
-# kube-state-metrics、node-exporter 是 auto（自动检测：已有就复用，没有就安装）/ install / reuse（不安装，用集群里已有的）。
-# mode 是页面上的安装方式，只决定三个组件的默认值：full 完整安装（vmagent 安装，其余自动检测），
-# agent 仅安装 kubedoor-agent（三个都不装）。只传 mode 不传 vmagent（安装向导、本次改动前的安装任务）时按 mode 定三个组件
+# 采集组件：vmagent 是 install（安装）/ reuse（不安装，用已有的 Prometheus / vmagent 采集）。
+# kube-state-metrics 跟随 vmagent：装 vmagent 就一起装 KSM（固定在 kubedoor 命名空间，抓取任务也写死 kubedoor），
+# 不装 vmagent 就不装 KSM；用户不再单独选 KSM。node-exporter 只有自动检测：每个 Linux 节点都有可用的就不装，没有就装。
+# mode 只是给旧安装任务 / 安装向导兼容用的，按 vmagent 推导，页面不再让用户选。
 # Agent 端组件（kubedoor-agent、vmagent、kube-state-metrics、node-exporter）只允许装在这个命名空间。
 # 页面、API、安装向导和旧脚本都统一按这个值渲染，不再接受自定义命名空间。
 AGENT_NAMESPACE = "kubedoor"
@@ -32,7 +32,7 @@ BASE = {
     "namespace": AGENT_NAMESPACE, "master_url": "", "env": "", "aliases": [],
     "mode": "full", "image_repo": "swr.cn-south-1.myhuaweicloud.com/starsl.cn",
     "agent_tag": "2.7.0", "oss_url": "", "remote_write_url": "",
-    "vmagent": "install", "ksm": "auto", "node_exporter": "auto", "image_pull_secret": "",
+    "vmagent": "install", "ksm": "install", "node_exporter": "auto", "image_pull_secret": "",
     "prom_k8s_tag_key": "origin_prometheus",
     # 与 deploy/install.sh 的 IMAGE_VMAGENT 一致（网页安装用的就是它；不一致时安装向导会把它当成改过的值存进通用配置）
     "image_vmagent": "registry.cn-shenzhen.aliyuncs.com/starsl/vmagent",
@@ -103,7 +103,10 @@ def normalize_options(raw: dict, default: dict | None = None) -> dict:
     result = copy.deepcopy(default if default is not None else defaults())
     result.update({k: v for k, v in raw.items() if k in FIELDS})
     if "mode" in raw and "vmagent" not in raw:
-        result["vmagent"] = ""  # 只给了安装方式：下面按安装方式定三个采集组件
+        # 旧安装任务 / 旧安装向导只给了安装方式：完整安装装 vmagent，仅安装 kubedoor-agent 不装
+        if raw["mode"] not in ("full", "agent"):
+            raise ValueError("安装方式必须为 full 或 agent")
+        result["vmagent"] = "install" if raw["mode"] == "full" else "reuse"
     for key in STRINGS:
         if not isinstance(result.get(key, ""), str):
             raise ValueError(f"安装参数 {key} 必须为字符串")
@@ -124,18 +127,13 @@ def normalize_options(raw: dict, default: dict | None = None) -> dict:
     result["aliases"] = list(dict.fromkeys(a.strip() for a in aliases if a.strip()))
     if result["master_url"]:
         result["master_url"] = clean_url(result["master_url"], base=True)
-    if result["mode"] not in ("full", "agent"):
-        raise ValueError("安装方式必须为 full 或 agent")
-    if not result["vmagent"]:
-        # 安装向导、本次改动前的安装任务只有安装方式：完整安装装 vmagent，仅安装 kubedoor-agent 什么采集组件都不装
-        result["vmagent"] = "install" if result["mode"] == "full" else "reuse"
-        if result["mode"] == "agent":
-            result["ksm"] = result["node_exporter"] = "reuse"
     if result["vmagent"] not in ("install", "reuse"):
         raise ValueError("vmagent 必须为 install / reuse")
-    for key in ("ksm", "node_exporter"):
-        if result[key] not in ("auto", "install", "reuse"):
-            raise ValueError(f"{key} 必须为 auto / install / reuse")
+    # 网页安装：KSM 跟随 vmagent，node-exporter 永远自动检测；旧脚本的 _legacy_components 保留独立开关
+    if not result.get("_legacy_components"):
+        result["ksm"] = "install" if result["vmagent"] == "install" else "reuse"
+        result["node_exporter"] = "auto"
+    result["mode"] = "full" if result["vmagent"] == "install" else "agent"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", result["image_repo"]):
         raise ValueError("镜像仓库格式无效")
     result["image_repo"] = result["image_repo"].rstrip("/")
@@ -187,9 +185,10 @@ def _template_dir() -> Path:
     raise ValueError("未找到随发布包提供的 Agent 安装模板")
 
 
-def _load_file(name: str, variables: dict, ksm: bool) -> list[dict]:
+def _load_file(name: str, variables: dict, include_ksm: bool = True) -> list[dict]:
     text = (_template_dir() / name).read_text(encoding="utf-8")
-    if not ksm:
+    if not include_ksm:
+        # 旧脚本单独关了 kube-state-metrics：从 vmagent 模板里去掉 KSM 抓取任务
         text = re.sub(r"(?m)^.*# BEGIN-KSM.*\n[\s\S]*?^.*# END-KSM.*\n", "", text)
     # 用户凭据在解析完成后写入对象，绝不作为模板内容解释。
     for key, value in variables.items():
@@ -199,21 +198,52 @@ def _load_file(name: str, variables: dict, ksm: bool) -> list[dict]:
     return [obj for obj in yaml.safe_load_all(text) if obj]
 
 
-def pin_ksm_job(scrape: dict, options: dict) -> None:
-    """网页安装：vmagent 的 kube-state-metrics 抓取任务只抓一个 kube-state-metrics 的 8080 端口。
+def builtin_scrape_configs() -> list[dict]:
+    """安装模板里内置的抓取任务（scrape_configs），给「采集任务配置」页查看 / 恢复用。
 
-    自带的：本命名空间里的 kube-state-metrics Service。复用已有的：预检选中的那个（ksm_target），锁定它所在的
-    命名空间；同一个命名空间里还有别的 kube-state-metrics 时再按 Service 名锁定（只锁命名空间，对方重装改了
-    Service 名也还能抓到）。集群里有多个 kube-state-metrics 时全集群都抓，指标会重复、按 Pod 数之类的统计会翻倍。
-    没有预检结果（以前的安装计划、不装 vmagent）时不改，和以前一样全集群找。
+    用占位值渲染 20-vmagent.yaml 后只取 vmagent-config 的 scrape_configs：内置任务本身没有集群差异，
+    KSM 的命名空间锁定在页面上显示为默认的 kubedoor；真正下发时按各集群的安装参数重新渲染。
     """
-    if options["ksm"] == "reuse":
-        target = options.get("ksm_target")
-        if not isinstance(target, dict):
-            return
-        namespace, name = target.get("namespace"), target.get("name") if target.get("pin_name") else None
-    else:
-        namespace, name = options["namespace"], KSM_SERVICE
+    variables = {
+        "NAMESPACE": AGENT_NAMESPACE, "IMAGE_VMAGENT": "vmagent",
+        "PROM_K8S_TAG_KEY": "origin_prometheus", "K8S_NAME": "cluster",
+        "REMOTE_WRITE_URL": "",
+    }
+    resources = _load_file("20-vmagent.yaml", variables)
+    config = next(obj for obj in resources if obj["kind"] == "ConfigMap"
+                  and obj["metadata"]["name"] == "vmagent-config")
+    scrape = yaml.safe_load(config["data"]["scrape.yml"])
+    return copy.deepcopy(scrape.get("scrape_configs") or [])
+
+
+def render_builtin_scrape(env: str, tag_key: str = 'origin_prometheus') -> str:
+    """按集群渲染完整的 scrape.yml（global + 内置任务 + scrape_config_files），给「下发内置」用。
+
+    KSM 跟随 vmagent 固定在 kubedoor（和安装时一样）；external_labels 用通用配置的集群指标标签 key
+    和这个集群的标识。relabel.yml 不在这里，由 Agent 保留原 ConfigMap 的其它键。
+    """
+    variables = {
+        "NAMESPACE": AGENT_NAMESPACE, "IMAGE_VMAGENT": "vmagent",
+        "PROM_K8S_TAG_KEY": tag_key, "K8S_NAME": env,
+        "REMOTE_WRITE_URL": "",
+    }
+    resources = _load_file("20-vmagent.yaml", variables)
+    config = next(obj for obj in resources if obj["kind"] == "ConfigMap"
+                  and obj["metadata"]["name"] == "vmagent-config")
+    scrape = yaml.safe_load(config["data"]["scrape.yml"])
+    scrape.setdefault("global", {}).setdefault("external_labels", {})[tag_key] = env
+    scrape["global"]["external_labels"].pop("kubedoor_installation", None)
+    # 内置任务里 KSM 固定 kubedoor/kube-state-metrics（安装时也是这个值）
+    pin_ksm_job(scrape, AGENT_NAMESPACE, KSM_SERVICE)
+    return yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
+
+
+def pin_ksm_job(scrape: dict, namespace: str, name: str | None = None) -> None:
+    """把 kube-state-metrics 抓取任务锁到指定命名空间 / Service。
+
+    安装时 KSM 跟随 vmagent 固定装在 kubedoor，所以安装 / 下发内置配置都用 kubedoor/kube-state-metrics；
+    清理重复组件时可能要改抓剩下的那套，所以保留 namespace / name 参数。
+    """
     if not isinstance(namespace, str) or not DNS_LABEL.fullmatch(namespace) or (
             name is not None and (not isinstance(name, str) or not DNS_LABEL.fullmatch(name))):
         raise ValueError("kube-state-metrics 的命名空间或 Service 名称无效，请重新检测")
@@ -396,16 +426,18 @@ def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
             raise ValueError(f"安装模板变量 {key} 包含无效字符")
     selected = list(FILES[:2])
     if vmagent:
+        # KSM 跟随 vmagent：装 vmagent 就一起装 KSM（固定 kubedoor/kube-state-metrics）
         selected.append(FILES[2])
-    # 三个采集组件各自决定装不装；自动检测（auto）在预检时已换成 install 或 reuse，没检测过的按安装处理
-    if options["ksm"] != "reuse":
         selected.append(FILES[3])
+    # node-exporter 只有自动检测：预检时已换成 install 或 reuse，没检测过的按安装处理
     if options["node_exporter"] != "reuse":
         selected.append(FILES[4])
     # 旧脚本按 ENABLE_* 变量启停三个采集组件
     if options.get("_legacy_components"):
         selected = list(FILES[:2]) + options["_legacy_components"]
-    resources = [obj for filename in selected for obj in _load_file(filename, variables, options["ksm"] != "reuse")]
+    legacy = bool(options.get("_legacy_components"))
+    resources = [obj for filename in selected
+                 for obj in _load_file(filename, variables, include_ksm=not legacy or options["ksm"] != "reuse")]
     # 通知不再由 agent 直接发送（经 master 统一发送），agent 里不保存机器人 token。
     # 对象存储地址：网页安装为空串（master 每次转发 /api/pod/* 时带上通用配置里的地址），旧脚本照旧写入 OSS_URL
     internal_token = hmac.new(
@@ -435,7 +467,7 @@ def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
             # 安装标识只打在 up 指标上（安装后验证用），不要放 external_labels：
             # 那会让这个集群的每一条样本都带一串 UUID，白白占时序库空间
             scrape["global"]["external_labels"].pop("kubedoor_installation", None)
-            pin_ksm_job(scrape, options)
+            pin_ksm_job(scrape, AGENT_NAMESPACE, KSM_SERVICE)
             obj["data"]["scrape.yml"] = yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
             obj["data"][INSTALLATION_RELABEL_KEY] = yaml.safe_dump(
                 installation_relabel(str(options["installation_id"])), allow_unicode=True, sort_keys=False)

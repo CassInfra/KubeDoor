@@ -29,7 +29,6 @@ from . import dedupe, health
 from .backup import backup_existing
 from .bundle import (
     AGENT_NAMESPACE,
-    KSM_PORT,
     WRITE_KEY,
     defaults,
     ensure_webhook_tls_secret_manifest,
@@ -73,7 +72,7 @@ REPAIR_CHECK = '现有 Agent'
 # 修复任务从哪来：用 AI Kubeconfig 列保存的 / 页面上传的
 REPAIR_SOURCES = ('ai-connection', 'upload')
 # 修复时沿用上次网页安装的这几个参数（Agent 版本用推荐版本，集群标识固定，命名空间固定 kubedoor）
-REPAIR_KEEP = ('mode', 'vmagent', 'ksm', 'node_exporter', 'master_url')
+REPAIR_KEEP = ('vmagent', 'master_url')
 # 修复时目标集群里没有找到这个集群的 Agent：放进强制覆盖清单的一项（kind），确认后才继续
 MISSING_AGENT = 'Agent'
 # 控制端里旧的安装记录：旧 Agent 已离线时放进强制覆盖清单，确认后删除记录再安装
@@ -165,21 +164,11 @@ def record_summary(record):
 
 
 def collector_summary(options):
-    """预检「采集组件」的说明：自动检测已换成安装或复用之后，三个组件各自装不装"""
+    """预检「采集组件」的说明：KSM 跟随 vmagent；node-exporter 自动检测已换成安装或复用"""
     vmagent = installs_vmagent(options)
-
-    def state(key):
-        if options[key] == 'install':
-            return '安装'
-        target = options.get('ksm_target') if key == 'ksm' else None
-        if isinstance(target, dict):
-            where = f'{target["namespace"]}/{target["name"]}'
-            if not vmagent:
-                return f'不安装（集群里已有 {where}）'
-            return f'复用 {where}' + (f'（集群里共有 {target["count"]} 个，只抓这一个）' if target['count'] > 1 else '')
-        return '复用集群里已有的' if vmagent else '不安装'
-
-    parts = [f'kube-state-metrics：{state("ksm")}', f'node-exporter：{state("node_exporter")}',
+    node_exporter = '复用集群里已有的' if options['node_exporter'] == 'reuse' else '安装'
+    parts = [f'kube-state-metrics：{"安装" if vmagent else "不安装（跟随 vmagent）"}',
+             f'node-exporter：{node_exporter}',
              'vmagent：' + ('安装，写入通用配置里的远程写地址' if vmagent else '不安装，用已有的 Prometheus / vmagent 采集')]
     return '；'.join(parts) + ('；抓取结果在安装后验证' if vmagent else '')
 
@@ -459,18 +448,22 @@ class Service:
         return task
 
     async def repair_options(self, env, base):
-        """修复的预填参数：集群标识固定为 env；安装方式、采集组件、KubeDoor 地址沿用这个集群上次网页安装的
-        （脚本装的没有记录，用默认值）；Agent 版本用推荐版本。命名空间固定为 kubedoor，不再跟随现有 Agent。"""
-        default = {'env': env, 'mode': 'full' if base['metrics_available'] else 'agent'}
+        """修复的预填参数：集群标识固定为 env；vmagent 和 KubeDoor 地址沿用这个集群上次网页安装的
+        （脚本装的没有记录，用默认值）；KSM 跟随 vmagent，node-exporter 自动检测；Agent 版本用推荐版本。"""
+        default = {'env': env, 'vmagent': 'install' if base['metrics_available'] else 'reuse'}
         picked = dict(default)
         previous = await self.repo.installed(env)
+        previous_options = ((previous or {}).get('payload', {}).get('options') or {})
         for key in REPAIR_KEEP:
-            value = ((previous or {}).get('payload', {}).get('options') or {}).get(key)
+            value = previous_options.get(key)
             if isinstance(value, str) and value:
                 picked[key] = value
-        if not base['metrics_available'] and installs_vmagent(picked):
+        # 本次改动前的安装记录没有 vmagent 这一项：按当时的 mode 还原，避免旧「仅安装 Agent」被修复成安装 vmagent
+        if not previous_options.get('vmagent') and previous_options.get('mode') in ('full', 'agent'):
+            picked['vmagent'] = 'install' if previous_options['mode'] == 'full' else 'reuse'
+        if not base['metrics_available']:
             # 通用配置里已经没有远程写地址，装不了 vmagent：不装采集组件（集群里已有的不动）
-            picked.update(mode='agent', vmagent='reuse', ksm='reuse', node_exporter='reuse')
+            picked['vmagent'] = 'reuse'
         try:
             return normalize_options(picked, base)
         except ValueError:
@@ -754,39 +747,20 @@ class Service:
         return [conflict(MISSING_AGENT, env, '', f'目标集群里没有找到集群 {env} 的 Agent，请确认 kubeconfig 连的是集群 {env}')]
 
     async def components(self, options, kube, checks):
-        """三个采集组件：自动检测换成安装或复用。装 vmagent 时，选了不安装（复用已有）的组件要确认集群里有，
-        不然 vmagent 采不到；不装 vmagent 时选了不安装就不检查（已有的采集自己去抓）"""
+        """采集组件：KSM 跟随 vmagent（装 vmagent 就装 KSM，不装就不装）；node-exporter 永远自动检测：
+        所有 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就复用，否则安装。"""
         vmagent = installs_vmagent(options)
-        if options['ksm'] == 'auto' or (options['ksm'] == 'reuse' and vmagent):
-            services = await kube.list('/api/v1/services', {'labelSelector': 'app.kubernetes.io/name=kube-state-metrics'})
-            # 找到多个时 vmagent 只抓选中的那个（bundle.pin_ksm_job）：优先 Agent 命名空间里的（以前装的自带的），
-            # 其余按命名空间、名称排序取第一个，每次检测结果一样
-            found = sorted({(s['metadata'].get('namespace') or '', s['metadata']['name']) for s in services
-                            if any(p.get('port') == KSM_PORT for p in s['spec'].get('ports', []))},
-                           key=lambda item: (item[0] != options['namespace'], item))
-            if options['ksm'] == 'reuse' and not found:
-                raise InstallError('选择了不安装 kube-state-metrics，但集群里没有可以复用的（监听 8080、带 '
-                                   'app.kubernetes.io/name=kube-state-metrics 标签的 Service），vmagent 采不到对象状态指标；'
-                                   '请改成自动检测或安装')
-            options['ksm'] = 'reuse' if found else 'install'
-            if found:
-                namespace, name = found[0]
-                options['ksm_target'] = {'namespace': namespace, 'name': name, 'count': len(found),
-                                         'pin_name': sum(1 for item in found if item[0] == namespace) > 1}
-        if options['node_exporter'] == 'auto' or (options['node_exporter'] == 'reuse' and vmagent):
-            nodes = await kube.list('/api/v1/nodes')
-            pods = await kube.list('/api/v1/pods', {'fieldSelector': 'status.phase=Running'})
-            covered = {p['spec'].get('nodeName') for p in pods if p['spec'].get('hostNetwork') and any(
-                port.get('containerPort') == 9100 for c in p['spec'].get('containers', []) for port in c.get('ports', []))}
-            needed = {n['metadata']['name'] for n in nodes
-                      if n['metadata'].get('labels', {}).get('kubernetes.io/os', 'linux') == 'linux'}
-            existing = bool(needed and needed <= covered)
-            if options['node_exporter'] == 'reuse' and not existing:
-                raise InstallError('选择了不安装 node-exporter，但没有在所有节点上找到使用主机网络和 9100 端口的 node-exporter，'
-                                   'vmagent 采不到节点指标；请改成自动检测或安装')
-            if covered and not existing:
-                raise InstallError('部分节点已有 9100 采集器，自动安装可能冲突；请先统一节点采集配置')
-            options['node_exporter'] = 'reuse' if existing else 'install'
+        options['ksm'] = 'install' if vmagent else 'reuse'
+        nodes = await kube.list('/api/v1/nodes')
+        pods = await kube.list('/api/v1/pods', {'fieldSelector': 'status.phase=Running'})
+        covered = {p['spec'].get('nodeName') for p in pods if p['spec'].get('hostNetwork') and any(
+            port.get('containerPort') == 9100 for c in p['spec'].get('containers', []) for port in c.get('ports', []))}
+        needed = {n['metadata']['name'] for n in nodes
+                  if n['metadata'].get('labels', {}).get('kubernetes.io/os', 'linux') == 'linux'}
+        existing = bool(needed and needed <= covered)
+        if covered and not existing:
+            raise InstallError('部分节点已有 9100 采集器，自动安装可能冲突；请先统一节点采集配置')
+        options['node_exporter'] = 'reuse' if existing else 'install'
         checks.append({'name': COLLECTOR_CHECK, 'status': 'success', 'message': collector_summary(options)})
 
     async def cleanup_components(self, env, username, components, dry_run=True):
@@ -955,6 +929,15 @@ class Service:
         if not dedupe.sides(found, 'vmagent')[0] and not dedupe.sides(found, 'prometheus')[0]:
             warnings.append('kubedoor 命名空间里没有 vmagent / Prometheus：清理后这个集群不再有 KubeDoor 的采集，'
                             '监控页面会没有数据；要恢复请用「修复」安装 vmagent')
+        if any(component == 'kube-state-metrics' for component, _ in deletions):
+            config = await kube.get(dedupe.VMAGENT_CONFIG)
+            pin = dedupe.current_pin(config) if config else None
+            deleted = {dedupe.meta(workload).get('namespace') for component, workload in deletions
+                       if component == 'kube-state-metrics'}
+            if pin and set(pin['namespaces']) & deleted:
+                namespaces = '、'.join(sorted(set(pin['namespaces']) & deleted))
+                warnings.append(f'KubeDoor 的 vmagent 还指向 {namespaces} 的 kube-state-metrics；'
+                                '清理后请用「修复」同步 vmagent 的抓取配置，否则采不到对象指标')
         return {'items': items, 'skipped': skipped, 'warnings': warnings + notes, 'actions': [],
                 'follow': {'repin': None, 'options': {}}}
 

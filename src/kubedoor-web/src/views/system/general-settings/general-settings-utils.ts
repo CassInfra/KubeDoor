@@ -199,7 +199,7 @@ export const FIELDS: Record<GeneralSettingKey, FieldMeta> = {
     wide: true,
     secret: true,
     placeholder: "例如 http://192.0.2.11:8428/api/v1/write",
-    hint: "以后网页安装 Agent 时，vmagent 把指标写到这里，要能从各 K8S 集群访问到；没有远程写地址时，安装 Agent 不能安装 vmagent（只能选「仅安装 kubedoor-agent」）。"
+    hint: "以后网页安装 Agent 时，vmagent 把指标写到这里，要能从各 K8S 集群访问到；没有远程写地址时，安装 Agent 不能安装 vmagent（只能选择不安装 vmagent）。"
   },
   prom_k8s_tag_key: {
     label: "集群指标标签 key",

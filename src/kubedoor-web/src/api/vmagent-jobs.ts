@@ -11,13 +11,18 @@ export interface VmagentJobsCluster {
   vmagent: "install" | "reuse" | "unknown";
   common_synced: boolean;
   cluster_synced: boolean;
+  builtin_synced: boolean;
   pushed_at: string | null;
   pushed_by: string | null;
+  builtin_pushed_at: string | null;
+  builtin_pushed_by: string | null;
 }
 
 export interface VmagentJobsState {
   /** 公共任务（所有集群一样） */
   common: string;
+  /** 安装清单里的内置任务（只读，用于查看和下发恢复） */
+  builtin: string;
   clusters: VmagentJobsCluster[];
   updated_by: string | null;
   updated_at: string | null;
@@ -79,7 +84,7 @@ export const deleteClusterVmagentJobs = (env: string) =>
  * 下发公共任务到某个集群时会把该集群的独立任务一起写进去。
  */
 export const pushVmagentJobs = (data: {
-  scope: "common" | "cluster";
+  scope: "builtin" | "common" | "cluster";
   envs?: string[];
   env?: string;
 }) =>

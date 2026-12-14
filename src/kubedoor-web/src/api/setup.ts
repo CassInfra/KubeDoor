@@ -122,7 +122,7 @@ export type SetupAgentStatus =
   | "skipped"
   | "unavailable";
 
-/** kube-state-metrics / node-exporter：自动检测、安装或不安装（reuse：用集群里已有的） */
+/** 兼容旧状态：KSM 跟随 vmagent，node-exporter 自动检测；新页面不再提交这两个选项 */
 export type AgentComponentChoice = "auto" | "install" | "reuse";
 
 export interface SetupAgentOptions {
@@ -130,10 +130,12 @@ export interface SetupAgentOptions {
   env: string;
   aliases: string[];
   namespace: string;
-  /** full：完整安装（装 vmagent 采集指标）；agent：仅安装 kubedoor-agent */
-  mode: "full" | "agent";
-  ksm: AgentComponentChoice;
-  node_exporter: AgentComponentChoice;
+  /** install 安装 vmagent（会一起安装 kube-state-metrics）；reuse 不安装，用已有的 Prometheus / vmagent */
+  vmagent: "install" | "reuse";
+  /** 兼容旧状态：按 vmagent 推导，页面不再提交 */
+  mode?: "full" | "agent";
+  ksm?: AgentComponentChoice;
+  node_exporter?: AgentComponentChoice;
 }
 
 export interface SetupAgentStep {

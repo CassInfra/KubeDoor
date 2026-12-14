@@ -118,8 +118,9 @@ def master_url(namespace):
 
 def agent_defaults(config):
     # Agent 端组件只允许装在 kubedoor，和控制端所在命名空间无关。
-    return {'namespace': 'kubedoor', 'mode': 'full' if write_url_of(config) else 'agent',
-            'ksm': 'auto', 'node_exporter': 'auto', 'env': ''}
+    # KSM 跟随 vmagent；node-exporter 只有自动检测。
+    return {'namespace': 'kubedoor', 'vmagent': 'install' if write_url_of(config) else 'reuse',
+            'node_exporter': 'auto', 'env': ''}
 
 
 def new_agent_state(config):
@@ -179,19 +180,19 @@ def normalize_options(raw, defaults, write_url):
     if (not isinstance(aliases, list) or len(aliases) > 20
             or any(not isinstance(alias, str) or len(alias) > 100 or not alias.isprintable() for alias in aliases)):
         raise SetupError('集群别名最多 20 个，每个不超过 100 个字符', 422)
-    mode = raw.get('mode') or defaults.get('mode') or 'agent'
-    if mode not in ('full', 'agent'):
-        raise SetupError('安装方式只能选择 full（完整安装）或 agent（仅安装 kubedoor-agent）', 422)
-    if mode == 'full' and not write_url:
-        raise SetupError('第 3 步没有保存时序库远程写地址，只能选择仅安装 kubedoor-agent', 422)
-    result = {'env': env.strip(), 'aliases': list(dict.fromkeys(alias.strip() for alias in aliases if alias.strip())),
-              'namespace': namespace.strip(), 'mode': mode}
-    for key, title in (('ksm', 'kube-state-metrics'), ('node_exporter', 'node-exporter')):
-        value = raw.get(key) or 'auto'
-        if value not in ('auto', 'install', 'reuse'):
-            raise SetupError(f'{title} 只能选择 auto（自动检测）、install（安装）或 reuse（不安装）', 422)
-        result[key] = value
-    return result
+    vmagent = raw.get('vmagent')
+    if not vmagent and raw.get('mode') in ('full', 'agent'):
+        # 旧版安装页面只传安装方式
+        vmagent = 'install' if raw['mode'] == 'full' else 'reuse'
+    vmagent = vmagent or defaults.get('vmagent') or ('install' if write_url else 'reuse')
+    if vmagent not in ('install', 'reuse'):
+        raise SetupError('vmagent 只能选择 install（安装）或 reuse（不安装）', 422)
+    if vmagent == 'install' and not write_url:
+        raise SetupError('第 3 步没有保存时序库远程写地址，不能安装 vmagent', 422)
+    # KSM 跟随 vmagent；node-exporter 永远自动检测，页面不再让用户选。
+    return {'env': env.strip(), 'aliases': list(dict.fromkeys(alias.strip() for alias in aliases if alias.strip())),
+            'namespace': namespace.strip(), 'vmagent': vmagent, 'mode': 'full' if vmagent == 'install' else 'agent',
+            'ksm': 'install' if vmagent == 'install' else 'reuse', 'node_exporter': 'auto'}
 
 
 def bootstrap_pull_secret():
@@ -210,7 +211,8 @@ def master_options(options, control_namespace):
     Agent 版本等其余参数沿用 master 的默认值；这里只带本集群直连 master 的集群内地址。
     Agent 固定装到 kubedoor；control_namespace 是控制端所在命名空间，用来拼 master 地址、找镜像拉取 Secret。
     """
-    result = {key: copy.deepcopy(options[key]) for key in ('env', 'aliases', 'mode', 'ksm', 'node_exporter')}
+    result = {key: copy.deepcopy(options[key]) for key in ('env', 'aliases', 'vmagent', 'mode', 'ksm', 'node_exporter')
+              if key in options}
     result['namespace'] = 'kubedoor'
     result['master_url'] = master_url(control_namespace)
     pull_secret = bootstrap_pull_secret()

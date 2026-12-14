@@ -132,7 +132,7 @@ async def test_repair_uses_the_saved_kubeconfig_and_keeps_the_last_install_setti
     options = task['payload']['options']
     # 集群标识固定；安装方式、采集组件、KubeDoor 地址沿用上次；命名空间固定 kubedoor；Agent 版本用推荐版本
     assert options['env'] == ENV and options['namespace'] == 'kubedoor' and options['mode'] == 'agent'
-    assert (options['vmagent'], options['ksm'], options['node_exporter']) == ('reuse', 'reuse', 'reuse')
+    assert (options['vmagent'], options['ksm'], options['node_exporter']) == ('reuse', 'reuse', 'auto')
     assert options['master_url'] == 'https://intranet.example.test'
     assert options['agent_tag'] == module.defaults()['agent_tag']
     assert task['payload']['context'] == 'production'

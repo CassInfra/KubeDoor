@@ -810,8 +810,9 @@ const agentOptions = {
   env: "prod-k8s",
   aliases: ["生产"],
   namespace: "kubedoor",
+  vmagent: "install",
   mode: "full",
-  ksm: "auto",
+  ksm: "install",
   node_exporter: "auto"
 };
 
@@ -828,8 +829,9 @@ const agentState = (agent = {}, extra = {}) =>
       defaults: {
         env: "",
         namespace: "kubedoor",
+        vmagent: "install",
         mode: "full",
-        ksm: "auto",
+        ksm: "install",
         node_exporter: "auto"
       },
       ...agent
@@ -843,18 +845,18 @@ test("Agent 安装选项按安装服务的规则校验，别名去重去空", ()
     env: " prod-k8s ",
     aliases: "生产, prod\n生产，，  \n",
     namespace: "kubedoor",
-    mode: "full",
-    ksm: "install",
-    node_exporter: "reuse"
+    vmagent: "install"
   };
   assert.deepEqual(utils.agentPayload(form), {
     env: "prod-k8s",
     aliases: ["生产", "prod"],
     namespace: "kubedoor",
-    mode: "full",
-    ksm: "install",
-    node_exporter: "reuse"
+    vmagent: "install"
   });
+  assert.throws(
+    () => utils.agentPayload({ ...form, vmagent: "bad" }),
+    /请选择 vmagent 的处理方式/
+  );
   assert.throws(
     () => utils.agentPayload({ ...form, env: " " }),
     /请填写集群唯一标识/
@@ -903,18 +905,6 @@ test("Agent 安装选项按安装服务的规则校验，别名去重去空", ()
     utils.agentPayload({ ...form, aliases: " , \n" }).aliases,
     []
   );
-  assert.throws(
-    () => utils.agentPayload({ ...form, mode: "vmagent" }),
-    /请选择安装方式/
-  );
-  assert.throws(
-    () => utils.agentPayload({ ...form, ksm: "yes" }),
-    /kube-state-metrics/
-  );
-  assert.throws(
-    () => utils.agentPayload({ ...form, node_exporter: "" }),
-    /node-exporter/
-  );
 });
 
 test("Agent 阶段、收尾和完成结果在第 6 步，控制端安装中和失败仍在第 5 步", () => {
@@ -952,9 +942,7 @@ test("Agent 表单优先按上次提交的选项预填，完成页按结果给�
       env: "prod-k8s",
       aliases: "",
       namespace: "kubedoor",
-      mode: "agent",
-      ksm: "auto",
-      node_exporter: "auto"
+      vmagent: "reuse"
     }
   );
   assert.deepEqual(
@@ -963,9 +951,7 @@ test("Agent 表单优先按上次提交的选项预填，完成页按结果给�
       defaults: { env: "other" },
       options: {
         ...agentOptions,
-        aliases: ["生产", "prod"],
-        ksm: "install",
-        node_exporter: "reuse"
+        aliases: ["生产", "prod"]
       }
     }),
     {
@@ -973,9 +959,7 @@ test("Agent 表单优先按上次提交的选项预填，完成页按结果给�
       env: "prod-k8s",
       aliases: "生产, prod",
       namespace: "kubedoor",
-      mode: "full",
-      ksm: "install",
-      node_exporter: "reuse"
+      vmagent: "install"
     }
   );
   assert.equal(utils.agentFormFrom().namespace, "kubedoor");
@@ -1041,7 +1025,6 @@ test("第 6 步勾选安装时校验选项后提交，之后锁定页面、不�
   assert.deepEqual(calls.installAgent, []);
   vm.agentForm.env = "prod-k8s";
   vm.agentForm.aliases = "生产，prod\n生产";
-  vm.agentForm.ksm = "install";
   await vm.advance();
   assert.equal(vm.error, "");
   assert.deepEqual(calls.installAgent, [
@@ -1051,9 +1034,7 @@ test("第 6 步勾选安装时校验选项后提交，之后锁定页面、不�
         env: "prod-k8s",
         aliases: ["生产", "prod"],
         namespace: "kubedoor",
-        mode: "full",
-        ksm: "install",
-        node_exporter: "auto"
+        vmagent: "install"
       }
     }
   ]);
@@ -1102,24 +1083,28 @@ test("Agent 安装失败后按上次选项预填，可改选项重试，也可�
   assert.equal(vm.locked, false);
   assert.deepEqual(
     { ...vm.agentForm },
-    { ...agentOptions, install: true, aliases: "生产" }
+    {
+      install: true,
+      env: "prod-k8s",
+      aliases: "生产",
+      namespace: "kubedoor",
+      vmagent: "install"
+    }
   );
   assert.equal(vm.agentDone, 1);
   assert.equal(vm.actionText, "重新安装 Agent");
-  vm.agentForm.mode = "agent";
-  vm.agentForm.ksm = "reuse";
-  vm.agentForm.node_exporter = "reuse";
+  vm.agentForm.vmagent = "reuse";
   await vm.advance();
   const submitted = {
-    ...agentOptions,
-    mode: "agent",
-    ksm: "reuse",
-    node_exporter: "reuse"
+    env: "prod-k8s",
+    aliases: ["生产"],
+    namespace: "kubedoor",
+    vmagent: "reuse"
   };
   assert.deepEqual(calls.installAgent, [{ revision: 5, options: submitted }]);
   assert.equal(vm.agentStatus, "running");
   // 安装中退回失败时按实际提交的选项回填（安装中表单已锁定）
-  vm.agentForm.ksm = "stale";
+  vm.agentForm.vmagent = "install";
   setState(
     agentState(
       { status: "failed", options: submitted, error: "镜像拉取失败" },
@@ -1128,8 +1113,7 @@ test("Agent 安装失败后按上次选项预填，可改选项重试，也可�
   );
   await vm.pollState();
   assert.equal(vm.agentStatus, "failed");
-  assert.equal(vm.agentForm.ksm, "reuse");
-  assert.equal(vm.agentForm.mode, "agent");
+  assert.equal(vm.agentForm.vmagent, "reuse");
   await vm.submitAgent(true);
   assert.deepEqual(calls.skipAgent, [7]);
   assert.equal(calls.installAgent.length, 1);

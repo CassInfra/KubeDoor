@@ -75,4 +75,10 @@ test("状态和 vmagent 文案", () => {
   assert.equal(utils.clusterConfigTagType({ has_config: false, cluster_synced: true }), "info");
   assert.equal(utils.clusterConfigTagType({ has_config: false, cluster_synced: false }), "warning");
   assert.equal(utils.clusterConfigTagType({ has_config: true, cluster_synced: true }), "success");
+  assert.equal(utils.builtinLabel({ builtin_synced: false, builtin_pushed_at: null }), "未下发");
+  assert.equal(utils.builtinLabel({ builtin_synced: true, builtin_pushed_at: "t" }), "已同步");
+  assert.equal(utils.builtinLabel({ builtin_synced: false, builtin_pushed_at: "t" }), "待下发");
+  assert.equal(utils.builtinTagType({ builtin_synced: false, builtin_pushed_at: null }), "info");
+  assert.equal(utils.builtinTagType({ builtin_synced: true, builtin_pushed_at: "t" }), "success");
+  assert.equal(utils.builtinTagType({ builtin_synced: false, builtin_pushed_at: "t" }), "warning");
 });

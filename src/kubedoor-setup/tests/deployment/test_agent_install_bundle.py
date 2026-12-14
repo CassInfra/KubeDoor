@@ -120,15 +120,19 @@ def test_invalid_master_write_url_is_reported_without_leaking_it():
     assert "远程写地址" in str(error.value) and "secret-token" not in str(error.value)
 
 
-def test_mode_and_reuse_keep_scrape_configuration_consistent():
-    assert ("Deployment", "vmagent") not in objects({"mode": "agent"})
-    reused = objects({"ksm": "reuse", "node_exporter": "reuse"})
-    assert ("Deployment", "kube-state-metrics") not in reused
-    assert ("DaemonSet", "node-exporter") not in reused
-    scrape = yaml.safe_load(reused["ConfigMap", "vmagent-config"]["data"]["scrape.yml"])
+def test_vmagent_install_always_installs_ksm_and_pins_kubedoor():
+    docs = objects()
+    assert ("Deployment", "vmagent") in docs
+    assert ("Deployment", "kube-state-metrics") in docs
+    scrape = yaml.safe_load(docs["ConfigMap", "vmagent-config"]["data"]["scrape.yml"])
     ksm = next(j for j in scrape["scrape_configs"] if j["job_name"] == "kube-state-metrics")
-    assert "namespaces" not in ksm["kubernetes_sd_configs"][0]
+    assert ksm["kubernetes_sd_configs"] == [{"role": "service", "namespaces": {"names": ["kubedoor"]}}]
     assert scrape["global"]["external_labels"] == {"origin_prometheus": "demo"}
+    # 不装 vmagent 时也不装 KSM，不生成 vmagent-config
+    reused = objects({"vmagent": "reuse"}, write_url="")
+    assert ("Deployment", "vmagent") not in reused
+    assert ("Deployment", "kube-state-metrics") not in reused
+    assert ("ConfigMap", "vmagent-config") not in reused
 
 
 def test_config_change_rolls_agent_and_remote_credentials_are_not_public():

@@ -77,3 +77,20 @@ export function clusterConfigTagType(cluster: {
   if (!cluster.has_config && cluster.cluster_synced) return "info";
   return syncTagType(cluster.cluster_synced);
 }
+
+/** 内置任务：从没下发过显示「未下发」；下发过再按摘要判断是否已同步 */
+export function builtinLabel(cluster: {
+  builtin_synced: boolean;
+  builtin_pushed_at: string | null;
+}): string {
+  if (!cluster.builtin_pushed_at) return "未下发";
+  return syncLabel(cluster.builtin_synced);
+}
+
+export function builtinTagType(cluster: {
+  builtin_synced: boolean;
+  builtin_pushed_at: string | null;
+}): "success" | "warning" | "info" {
+  if (!cluster.builtin_pushed_at) return "info";
+  return syncTagType(cluster.builtin_synced);
+}

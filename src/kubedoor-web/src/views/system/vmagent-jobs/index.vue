@@ -4,6 +4,7 @@ import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import dayjs from "dayjs";
 import {
+  type VmagentJobsCluster,
   type VmagentJobsPushResult,
   type VmagentJobsState,
   deleteClusterVmagentJobs,
@@ -16,6 +17,8 @@ import YamlEditor from "@/components/YamlEditor.vue";
 import {
   PUSH_STATUS_LABEL,
   PUSH_STATUS_TYPE,
+  builtinLabel,
+  builtinTagType,
   clusterConfigLabel,
   clusterConfigTagType,
   syncLabel,
@@ -33,17 +36,19 @@ const loadError = ref("");
 const saving = ref(false);
 const pushing = ref(false);
 const state = ref<VmagentJobsState | null>(null);
-const activeTab = ref("common");
+const activeTab = ref("builtin");
 const selectedEnv = ref("");
 const commonText = ref("");
 const commonBaseline = ref("");
+const builtinText = ref("");
+const selectedEnvs = ref<string[]>([]);
 const clusterText = reactive<Record<string, string>>({});
 const clusterBaseline = reactive<Record<string, string>>({});
 const resultVisible = ref(false);
 const pushResult = ref<VmagentJobsPushResult[]>([]);
 const pushDialog = reactive<{
   visible: boolean;
-  scope: "common" | "cluster";
+  scope: "builtin" | "common" | "cluster";
   env: string;
   envs: string[];
 }>({ visible: false, scope: "common", env: "", envs: [] });
@@ -82,6 +87,17 @@ const commonSyncedCount = computed(
       item => item.vmagent !== "reuse" && item.common_synced
     ).length
 );
+const builtinSyncedCount = computed(
+  () =>
+    clusters.value.filter(
+      item => item.vmagent !== "reuse" && item.builtin_synced
+    ).length
+);
+const pushTitle = computed(() => {
+  if (pushDialog.scope === "builtin") return "下发内置任务";
+  if (pushDialog.scope === "common") return "下发公共任务";
+  return pushDialog.env ? "下发到集群" : "批量下发独立任务";
+});
 const commonLastPush = computed(() => {
   const times = clusters.value
     .map(item => item.pushed_at)
@@ -120,6 +136,7 @@ function apply(
     }
   }
   state.value = data;
+  builtinText.value = data.builtin ?? "";
   commonBaseline.value = data.common ?? "";
   if (all || options.common || !dirtyCommon)
     commonText.value = data.common ?? "";
@@ -249,7 +266,7 @@ function defaultPushTargets() {
     .map(item => item.env);
 }
 
-function openCommonPush(env?: string) {
+function openPush(scope: "builtin" | "common", env?: string) {
   if (commonDirty.value) {
     ElMessage.warning("请先保存公共任务");
     return;
@@ -265,10 +282,45 @@ function openCommonPush(env?: string) {
     ElMessage.warning(`请先保存集群 ${env} 的独立任务`);
     return;
   }
-  pushDialog.scope = "common";
+  pushDialog.scope = scope;
   pushDialog.env = "";
   pushDialog.envs = env ? [env] : defaultPushTargets();
   pushDialog.visible = true;
+}
+
+function openBatchPush(scope: "builtin" | "common" | "cluster") {
+  if (!selectedEnvs.value.length) return;
+  if (commonDirty.value) {
+    ElMessage.warning("请先保存公共任务");
+    return;
+  }
+  const dirty = selectedEnvs.value.filter(env => dirtyEnvs.value.has(env));
+  if (dirty.length) {
+    ElMessage.warning(`请先保存集群 ${dirty.join("、")} 的独立任务`);
+    return;
+  }
+  const notReady = selectedEnvs.value.filter(env => {
+    const cluster = clusters.value.find(item => item.env === env);
+    return !cluster?.online || cluster.vmagent === "reuse";
+  });
+  if (notReady.length) {
+    ElMessage.warning(
+      `集群 ${notReady.join("、")} 离线或未安装 vmagent，无法下发`
+    );
+    return;
+  }
+  pushDialog.scope = scope;
+  pushDialog.env = "";
+  pushDialog.envs = [...selectedEnvs.value];
+  pushDialog.visible = true;
+}
+
+function handleSelectionChange(rows: VmagentJobsCluster[]) {
+  selectedEnvs.value = rows.map(row => row.env);
+}
+
+function canSelect(row: VmagentJobsCluster) {
+  return row.online && row.vmagent !== "reuse";
 }
 
 function openClusterPush(env = selectedEnv.value) {
@@ -302,14 +354,17 @@ function openClusterPush(env = selectedEnv.value) {
 }
 
 async function confirmPush() {
-  if (pushDialog.scope === "common" && !pushDialog.envs.length) {
+  const singleCluster = pushDialog.scope === "cluster" && !!pushDialog.env;
+  if (!singleCluster && !pushDialog.envs.length) {
     ElMessage.warning("请选择要下发的集群");
     return;
   }
-  if (pushDialog.scope === "common" && !commonText.value.trim()) {
+  if (!commonText.value.trim()) {
     try {
       await ElMessageBox.confirm(
-        "公共任务为空，下发后会清空这些集群的公共抓取任务，是否继续？",
+        pushDialog.scope === "builtin"
+          ? "公共任务为空，下发内置任务时会同时写入空的公共任务，是否继续？"
+          : "公共任务为空，下发后会清空这些集群的公共抓取任务，是否继续？",
         "公共任务为空",
         {
           confirmButtonText: "继续下发",
@@ -324,13 +379,14 @@ async function confirmPush() {
   pushing.value = true;
   try {
     const response = await pushVmagentJobs(
-      pushDialog.scope === "cluster"
+      singleCluster
         ? { scope: "cluster", env: pushDialog.env }
-        : { scope: "common", envs: pushDialog.envs }
+        : { scope: pushDialog.scope, envs: pushDialog.envs }
     );
     pushResult.value = response.data.results;
     resultVisible.value = true;
     pushDialog.visible = false;
+    selectedEnvs.value = [];
     await load();
   } catch {
     // http 封装已经提示错误
@@ -422,8 +478,8 @@ onMounted(() => load(true));
         <template #title>
           安装清单里的 6
           个内置任务（vmagent、k8s-node-exporter、k8s-kubelet、k8s-cadvisor、
-          kube-state-metrics、k8s-pods-jvm）仍由安装 /
-          修复维护，不在这里编辑；这里配置的是额外的抓取任务。抓取任务里如果需要账号密码，建议用
+          kube-state-metrics、k8s-pods-jvm）在「内置任务」页签只读查看；如果在集群里改过，可以在那里下发恢复。
+          「公共任务」「独立任务」里配置的是额外的抓取任务。抓取任务里如果需要账号密码，建议用
           password_file / bearer_token_file 引用集群里的
           Secret，不要直接写明文口令。
         </template>
@@ -447,6 +503,37 @@ onMounted(() => load(true));
         :before-leave="beforeLeaveTab"
         class="jobs-tabs"
       >
+        <el-tab-pane label="内置任务" name="builtin">
+          <div class="section-head">
+            <div>
+              <div class="section-title">安装清单自带的 6 个任务</div>
+              <div class="hint">
+                只读。vmagent、k8s-node-exporter、k8s-kubelet、k8s-cadvisor、kube-state-metrics、
+                k8s-pods-jvm 由安装 /
+                修复维护，不能在这里编辑；如果在集群里改过，可以在这里下发恢复。
+              </div>
+            </div>
+            <div class="section-actions">
+              <span class="hint">
+                已同步 {{ builtinSyncedCount }}/{{ commonTargetCount }}
+              </span>
+              <el-button
+                type="primary"
+                :disabled="!loaded || busy || commonDirty"
+                @click="openPush('builtin')"
+              >
+                下发到集群
+              </el-button>
+            </div>
+          </div>
+          <YamlEditor :model-value="builtinText" height="420px" read-only />
+          <div class="hint builtin-note">
+            下发时会按当前安装模板重新生成内置任务（KSM 固定在 kubedoor
+            命名空间），写入 vmagent-config/scrape.yml，并保留集群里的公共任务 /
+            独立任务。
+          </div>
+        </el-tab-pane>
+
         <el-tab-pane label="公共任务" name="common">
           <div class="section-head">
             <div>
@@ -469,7 +556,7 @@ onMounted(() => load(true));
               <el-button
                 type="primary"
                 :disabled="!loaded || busy || commonDirty"
-                @click="openCommonPush()"
+                @click="openPush('common')"
               >
                 下发到集群
               </el-button>
@@ -616,28 +703,75 @@ onMounted(() => load(true));
               >刷新</el-button
             >
           </div>
+          <div class="status-toolbar">
+            <span class="hint">已选 {{ selectedEnvs.length }} 个集群</span>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="!selectedEnvs.length || busy || commonDirty"
+              @click="openBatchPush('builtin')"
+            >
+              批量下发内置
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="!selectedEnvs.length || busy || commonDirty"
+              @click="openBatchPush('common')"
+            >
+              批量下发公共
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="!selectedEnvs.length || busy || commonDirty"
+              @click="openBatchPush('cluster')"
+            >
+              批量下发独立
+            </el-button>
+          </div>
           <el-table
             :data="clusters"
             border
             size="small"
+            row-key="env"
             empty-text="还没有集群"
+            @selection-change="handleSelectionChange"
           >
-            <el-table-column prop="env" label="集群" min-width="160" />
-            <el-table-column label="在线" width="80" align="center">
+            <el-table-column
+              type="selection"
+              width="45"
+              :selectable="canSelect"
+            />
+            <el-table-column prop="env" label="集群" min-width="150" />
+            <el-table-column label="在线" width="75" align="center">
               <template #default="{ row }">
                 <el-tag :type="row.online ? 'success' : 'info'" size="small">
                   {{ row.online ? "在线" : "离线" }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="vmagent" width="100" align="center">
+            <el-table-column label="vmagent" width="95" align="center">
               <template #default="{ row }">
                 <el-tag :type="vmagentTagType(row.vmagent)" size="small">
                   {{ vmagentLabel(row.vmagent) }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="公共任务" width="100" align="center">
+            <el-table-column label="内置任务" width="95" align="center">
+              <template #default="{ row }">
+                <el-tag v-if="row.vmagent === 'reuse'" type="info" size="small">
+                  不需要
+                </el-tag>
+                <el-tag v-else :type="builtinTagType(row)" size="small">
+                  {{ builtinLabel(row) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="公共任务" width="95" align="center">
               <template #default="{ row }">
                 <el-tag v-if="row.vmagent === 'reuse'" type="info" size="small">
                   不需要
@@ -651,7 +785,7 @@ onMounted(() => load(true));
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="独立任务" width="110" align="center">
+            <el-table-column label="独立任务" width="100" align="center">
               <template #default="{ row }">
                 <el-tag v-if="row.vmagent === 'reuse'" type="info" size="small">
                   不需要
@@ -661,41 +795,70 @@ onMounted(() => load(true));
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="最近下发" min-width="180">
+            <el-table-column label="最近下发" min-width="210">
               <template #default="{ row }">
-                <span v-if="row.pushed_at">
-                  {{ formatTime(row.pushed_at) }}
-                  <span v-if="row.pushed_by" class="hint"
-                    >· {{ row.pushed_by }}</span
-                  >
+                <div v-if="row.builtin_pushed_at" class="push-line">
+                  内置：{{ formatTime(row.builtin_pushed_at) }}
+                  <span v-if="row.builtin_pushed_by" class="hint">
+                    · {{ row.builtin_pushed_by }}
+                  </span>
+                </div>
+                <div v-if="row.pushed_at" class="push-line">
+                  公共/独立：{{ formatTime(row.pushed_at) }}
+                  <span v-if="row.pushed_by" class="hint">
+                    · {{ row.pushed_by }}
+                  </span>
+                </div>
+                <span
+                  v-if="!row.pushed_at && !row.builtin_pushed_at"
+                  class="hint"
+                >
+                  未下发
                 </span>
-                <span v-else class="hint">未下发</span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="180" fixed="right">
+            <el-table-column label="操作" width="315" fixed="right">
               <template #default="{ row }">
                 <el-button
-                  link
+                  size="small"
                   type="primary"
+                  plain
                   :disabled="
                     busy ||
                     !row.online ||
-                    commonDirty ||
                     row.vmagent === 'reuse' ||
+                    commonDirty ||
                     dirtyEnvs.has(row.env)
                   "
-                  @click="openCommonPush(row.env)"
+                  @click="openPush('builtin', row.env)"
+                >
+                  下发内置
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :disabled="
+                    busy ||
+                    !row.online ||
+                    row.vmagent === 'reuse' ||
+                    commonDirty ||
+                    dirtyEnvs.has(row.env)
+                  "
+                  @click="openPush('common', row.env)"
                 >
                   下发公共
                 </el-button>
                 <el-button
-                  link
+                  size="small"
                   type="primary"
+                  plain
                   :disabled="
                     busy ||
                     !row.online ||
+                    row.vmagent === 'reuse' ||
                     commonDirty ||
-                    row.vmagent === 'reuse'
+                    dirtyEnvs.has(row.env)
                   "
                   @click="openClusterPush(row.env)"
                 >
@@ -708,73 +871,104 @@ onMounted(() => load(true));
       </el-tabs>
     </el-card>
 
-    <el-dialog
-      v-model="pushDialog.visible"
-      :title="pushDialog.scope === 'cluster' ? '下发到集群' : '下发公共任务'"
-      width="620px"
-    >
-      <template v-if="pushDialog.scope === 'cluster'">
+    <el-dialog v-model="pushDialog.visible" :title="pushTitle" width="620px">
+      <template v-if="pushDialog.scope === 'builtin'">
         <p>
-          将把公共任务和集群
-          <b>{{ pushDialog.env }}</b> 的独立任务一起下发到这个集群。
+          将按当前安装模板重新生成内置抓取任务（KSM 固定在 kubedoor
+          命名空间），写入 <code>vmagent-config/scrape.yml</code>。
         </p>
         <p class="hint">
-          vmagent 会在约 1 分钟内自动加载；如果这个集群还没挂载
+          同时会写入当前保存的公共任务和独立任务；如果公共任务为空，会把集群里的公共任务清空。
+        </p>
+      </template>
+      <template v-else-if="pushDialog.scope === 'common'">
+        <p>选择要下发公共任务的集群：</p>
+      </template>
+      <template v-else>
+        <p v-if="pushDialog.env">
+          将把公共任务和集群 <b>{{ pushDialog.env }}</b>
+          的独立任务一起下发到这个集群。
+        </p>
+        <p v-else>
+          将把公共任务和以下 {{ pushDialog.envs.length }}
+          个集群各自的独立任务一起下发。
+        </p>
+        <p class="hint">
+          vmagent 会在约 1 分钟内自动加载；如果集群还没挂载
           vmagent-jobs，会自动补上并重启 vmagent。
         </p>
       </template>
-      <template v-else>
-        <p>选择要下发公共任务的集群：</p>
-        <el-checkbox-group v-model="pushDialog.envs" class="push-list">
-          <div v-for="item in clusters" :key="item.env" class="push-row">
-            <el-checkbox
-              :value="item.env"
-              :disabled="
-                !item.online ||
-                item.vmagent === 'reuse' ||
-                dirtyEnvs.has(item.env)
-              "
+
+      <el-checkbox-group
+        v-if="pushDialog.scope !== 'cluster'"
+        v-model="pushDialog.envs"
+        class="push-list"
+      >
+        <div v-for="item in clusters" :key="item.env" class="push-row">
+          <el-checkbox
+            :value="item.env"
+            :disabled="
+              !item.online ||
+              item.vmagent === 'reuse' ||
+              dirtyEnvs.has(item.env)
+            "
+          >
+            <span>{{ item.env }}</span>
+            <el-tag
+              v-if="!item.online"
+              size="small"
+              type="info"
+              class="option-tag"
             >
-              <span>{{ item.env }}</span>
-              <el-tag
-                v-if="!item.online"
-                size="small"
-                type="info"
-                class="option-tag"
-              >
-                离线
-              </el-tag>
-              <el-tag
-                v-else-if="item.vmagent === 'reuse'"
-                size="small"
-                type="warning"
-                class="option-tag"
-              >
-                未安装 vmagent
-              </el-tag>
-              <el-tag
-                v-else-if="dirtyEnvs.has(item.env)"
-                size="small"
-                type="warning"
-                class="option-tag"
-              >
-                有未保存修改
-              </el-tag>
-            </el-checkbox>
-          </div>
-        </el-checkbox-group>
-        <el-alert
-          type="info"
-          :closable="false"
-          title="未安装 vmagent 的集群会自动跳过；离线的集群无法下发。"
-        />
-      </template>
+              离线
+            </el-tag>
+            <el-tag
+              v-else-if="item.vmagent === 'reuse'"
+              size="small"
+              type="warning"
+              class="option-tag"
+            >
+              未安装 vmagent
+            </el-tag>
+            <el-tag
+              v-else-if="dirtyEnvs.has(item.env)"
+              size="small"
+              type="warning"
+              class="option-tag"
+            >
+              有未保存修改
+            </el-tag>
+          </el-checkbox>
+        </div>
+      </el-checkbox-group>
+      <div v-else class="push-list">
+        <div
+          v-for="env in pushDialog.env ? [pushDialog.env] : pushDialog.envs"
+          :key="env"
+          class="push-row"
+        >
+          {{ env }}
+        </div>
+      </div>
+      <el-alert
+        type="info"
+        :closable="false"
+        :title="
+          pushDialog.scope === 'builtin'
+            ? '下发内置任务会同时写入当前保存的公共 / 独立任务；未安装 vmagent 的集群会自动跳过。'
+            : '未安装 vmagent 的集群会自动跳过；离线的集群无法下发。'
+        "
+      />
       <template #footer>
         <el-button @click="pushDialog.visible = false">取消</el-button>
         <el-button
           type="primary"
           :loading="pushing"
-          :disabled="pushDialog.scope === 'common' && !pushDialog.envs.length"
+          :disabled="
+            pushDialog.scope === 'cluster' && pushDialog.env
+              ? false
+              : !pushDialog.envs.length
+          "
           @click="confirmPush"
         >
           确定下发
@@ -919,5 +1113,21 @@ onMounted(() => load(true));
 
 .option-tag {
   margin-left: 6px;
+}
+
+.status-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.push-line {
+  line-height: 1.6;
+}
+
+.builtin-note {
+  margin-top: 8px;
 }
 </style>

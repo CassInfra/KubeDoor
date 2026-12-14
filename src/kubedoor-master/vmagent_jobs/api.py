@@ -20,6 +20,7 @@ from datetime import datetime
 from aiohttp import web
 from loguru import logger
 
+import general_settings
 from agent_install import bundle
 from agent_install.repository import Repository
 from auth import audit, principal_of
@@ -80,11 +81,10 @@ class Service:
                 continue
             seen.add(env)
             row = rows.setdefault(env, {'env': env, 'online': False, 'vmagent': 'unknown'})
-            if row['vmagent'] == 'unknown':
-                payload = task.get('payload') or {}
-                options = payload.get('options') if isinstance(payload, dict) else None
-                if isinstance(options, dict) and options:
-                    row['vmagent'] = 'install' if bundle.installs_vmagent(options) else 'reuse'
+            payload = task.get('payload') or {}
+            options = payload.get('options') if isinstance(payload, dict) else None
+            if isinstance(options, dict) and options and row['vmagent'] == 'unknown':
+                row['vmagent'] = 'install' if bundle.installs_vmagent(options) else 'reuse'
         for env in (current or {}).get('clusters', {}):
             if isinstance(env, str) and env:
                 rows.setdefault(env, {'env': env, 'online': False, 'vmagent': 'unknown'})
@@ -94,13 +94,24 @@ class Service:
         row = await self.store.read()
         current = config.state(row)
         clusters = await self.clusters(current)
+        tag_key = general_settings.value('prom_k8s_tag_key')
         for item in clusters:
             env = item['env']
-            item.update(config.cluster_status(current, env))
+            entry = current['pushed'].get(env)
+            # 只在真的下发过内置任务时才按当前模板重新渲染比较，省掉没下发过的集群的渲染
+            builtin_digest = None
+            if entry and entry.get('builtin'):
+                try:
+                    builtin_digest = config.digest_text(
+                        bundle.render_builtin_scrape(env, tag_key))
+                except Exception as exc:
+                    logger.warning(f'渲染集群 {env} 的内置任务失败: {type(exc).__name__}: {exc}')
+            item.update(config.cluster_status(current, env, builtin_digest))
             item['yaml'] = current['clusters'].get(env, '')
             item['has_config'] = env in current['clusters']
         return {
             'common': current['common'],
+            'builtin': config.builtin_yaml(),
             'clusters': clusters,
             'updated_by': row.get('updated_by') if row else None,
             'updated_at': _iso(row.get('updated_at')) if row else None,
@@ -142,21 +153,26 @@ class Service:
     async def push(self, scope, envs, env, username):
         row = await self.store.read()
         current = config.state(row)
+        rows = await self.clusters(current)
         if scope == 'cluster':
-            if not env:
+            if env:
+                targets = [validate_env(env)]
+            elif isinstance(envs, list):
+                targets = [validate_env(item) for item in envs]
+                targets = list(dict.fromkeys(targets))
+            else:
                 raise ValueError('请选择要下发的集群')
-            targets = [validate_env(env)]
-        elif scope == 'common':
+        elif scope in ('common', 'builtin'):
             if envs is None:
                 # 默认所有集群，但明确「不安装 vmagent」的集群跳过（未知 / 脚本安装的仍然尝试，Agent 会判断）
-                targets = [item['env'] for item in await self.clusters(current) if item['vmagent'] != 'reuse']
+                targets = [item['env'] for item in rows if item['vmagent'] != 'reuse']
             else:
                 if not isinstance(envs, list):
                     raise ValueError('envs 必须是集群数组')
                 targets = [validate_env(item) for item in envs]
                 targets = list(dict.fromkeys(targets))
         else:
-            raise ValueError('scope 必须是 common 或 cluster')
+            raise ValueError('scope 必须是 builtin / common / cluster')
         if not targets:
             raise ValueError('没有可下发的集群')
 
@@ -165,7 +181,14 @@ class Service:
         for env in targets:
             config.validate_combined(common, clusters[env], f'集群 {env}')
 
-        results = list(await asyncio.gather(*(self._push_one(env, common, clusters[env]) for env in targets)))
+        scrapes = {}
+        if scope == 'builtin':
+            tag_key = general_settings.value('prom_k8s_tag_key')
+            for env in targets:
+                scrapes[env] = bundle.render_builtin_scrape(env, tag_key)
+
+        results = list(await asyncio.gather(*(
+            self._push_one(env, common, clusters[env], scrapes.get(env)) for env in targets)))
         successes = [item for item in results if item['status'] == 'success']
         if successes:
             now = datetime.now().astimezone().isoformat()
@@ -174,11 +197,18 @@ class Service:
                 state = config.state({'value': raw})
                 for item in successes:
                     env = item['env']
-                    state['pushed'][env] = {
+                    entry = dict(state['pushed'].get(env) or {})
+                    entry.update({
                         'common': config.digest(common),
                         'cluster': config.digest(clusters[env]),
                         'at': now, 'by': username,
-                    }
+                    })
+                    if scope == 'builtin':
+                        entry.update({
+                            'builtin': config.digest_text(scrapes[env]),
+                            'builtin_at': now, 'builtin_by': username,
+                        })
+                    state['pushed'][env] = entry
                 return state
 
             await self.store.update(change, username)
@@ -189,7 +219,7 @@ class Service:
             'failed': sum(1 for item in results if item['status'] == 'error'),
         }
 
-    async def _push_one(self, env, common, cluster):
+    async def _push_one(self, env, common, cluster, scrape_yml=None):
         async with self.push_semaphore:
             if not (self.clients.get(env) or {}).get('online'):
                 return {'env': env, 'status': 'error', 'message': 'Agent 离线，无法下发'}
@@ -197,8 +227,11 @@ class Service:
                 return {'env': env, 'status': 'error', 'message': '控制端没有提供 Agent 调用'}
             try:
                 configmap = config.render_configmap(common, cluster)
+                body = {'configmap': configmap}
+                if scrape_yml is not None:
+                    body['scrape_yml'] = scrape_yml
                 response = await self.call_agent(env, AGENT_PATH, method='POST',
-                                                 body={'configmap': configmap}, timeout=AGENT_TIMEOUT)
+                                                 body=body, timeout=AGENT_TIMEOUT)
             except Exception as exc:
                 return {'env': env, 'status': 'error', 'message': str(exc) or type(exc).__name__}
             if not isinstance(response, dict):

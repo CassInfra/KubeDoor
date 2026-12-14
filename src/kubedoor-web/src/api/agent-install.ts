@@ -19,13 +19,14 @@ export interface AgentInstallOptions {
   env: string;
   namespace: string;
   master_url: string;
-  /** 安装方式：完整安装 / 仅安装 kubedoor-agent，只决定下面三个采集组件的默认值 */
+  /** 兼容旧任务：服务端按 vmagent 推导，页面不再提交 */
   mode: "full" | "agent";
   agent_tag: string;
-  /** install 安装；reuse 不安装，用已有的 Prometheus / vmagent 采集 */
+  /** install 安装（会一起安装 kube-state-metrics）；reuse 不安装，用已有的 Prometheus / vmagent 采集 */
   vmagent: "install" | "reuse";
-  /** auto 自动检测（集群里已有就复用，没有就安装）；install 安装；reuse 不安装 */
+  /** 服务端按 vmagent 推导：装 vmagent = install，不装 = reuse；页面不再选择 */
   ksm: "auto" | "install" | "reuse";
+  /** 页面不再选择；服务端预检自动检测后换成 install / reuse */
   node_exporter: "auto" | "install" | "reuse";
 }
 

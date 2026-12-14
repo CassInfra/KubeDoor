@@ -20,27 +20,23 @@
 | 字段 | 默认行为 |
 | --- | --- |
 | 集群唯一标识 | 根据 context 提供符合规则的建议值，允许修改，检查唯一性。对应现有 `K8S_NAME`，也是集群指标标签的值：安装的 vmagent 在 external_labels 里配置 `<集群指标标签 key>: <集群唯一标识>`，使用已有的 Prometheus / vmagent 时它们的 external_labels 下也要有这个键值对。对话框按通用配置的标签 key 和填写的标识显示实际的键值对，例如 `origin_prometheus: tx-flink-prod` |
-| 安装方式 | 「完整安装」或「仅安装 kubedoor-agent」，只决定下面三个采集组件的默认值；通用配置里没有远程写地址时「完整安装」不可选 |
-| 采集组件 | kube-state-metrics、node-exporter、vmagent 一行三个，各自单独选。完整安装默认「自动检测 / 自动检测 / 安装」，仅安装 kubedoor-agent 默认三个都「不安装」；切换安装方式时换成对应的默认值，之后每个还能单独改 |
+| vmagent | 「安装 / 不安装」。安装时把指标写入通用配置里的远程写地址，并一起安装 kube-state-metrics；不安装时用已有的 Prometheus / vmagent 采集。通用配置里没有远程写地址时不能安装 |
+| node-exporter | 只有自动检测：每个 Linux 节点都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；不单独选 |
 | KubeDoor 连接地址 | 从通用配置的「KubeDoor 访问地址」自动带出，正常情况下不必修改，特殊网络可以直接改 |
 
 集群别名不在安装对话框里填写：装好后在 Agent 列表的「别名」列编辑（会和其它集群的名称、别名查重）。网页安装不会改动已有的别名，重装集群时保留。
 
-三个采集组件：
+采集组件规则：
 
-- kube-state-metrics、node-exporter：「安装」装发布模板里的；「不安装」用集群里已有的；「自动检测」每次点「检测」时重新判断，结果写在检测结果的「采集组件」一行：
-  - kube-state-metrics：在所有命名空间里找带 `app.kubernetes.io/name=kube-state-metrics` 标签、Service 端口有 8080 的 Service，找到就复用，找不到就安装发布模板里的。
-  - vmagent 只抓一个 kube-state-metrics 的 8080 端口（8081 是它自身的运行指标，不抓）：用自带的，只抓 Agent 命名空间里自带的 `kube-state-metrics` Service；复用已有的，锁定选中的那个所在的命名空间，同一个命名空间里还有别的 kube-state-metrics 时再按 Service 名锁定（只锁命名空间时，对方重装改了 Service 名也还能抓到）。找到多个时优先选 Agent 命名空间里的（通常是以前装的自带的），其余按命名空间、名称排序取第一个，检测结果写明选了哪个、集群里共有几个，例如「kube-state-metrics：复用 monitoring/prom-kube-state-metrics（集群里共有 2 个，只抓这一个）」。只抓一个是因为全集群都抓时，集群里有多个 kube-state-metrics 就会把同样的指标采两份，按 Pod 数之类的统计会翻倍。
-  - 以前（这次改动前）检测的安装计划复用已有的时，仍然全集群按标签找，重新检测后才只抓一个；已经装好的集群要重新安装 Agent 才会换成新的抓取配置。
-  - node-exporter：看每个 Linux 节点（`kubernetes.io/os=linux`，没有这个标签的也算）上有没有运行中、使用主机网络（`hostNetwork: true`）、容器声明了 9100 端口的 Pod。每个节点都有就复用；一个都没有就安装（DaemonSet，主机网络 9100 端口）；只有部分节点有时检测不通过，提示先统一节点采集配置，因为再装一份会在这些节点上端口冲突。vmagent 都是按「节点 IP:9100」去抓。
-  - 只看 Service 标签、端口和 Pod 声明的端口，不看名字：同名 Deployment 不算已有。已有的 node-exporter 如果 Pod 里没声明 9100 端口，会被当成没有（装 vmagent 时选「不安装」也用同样的规则确认，同样过不了），给它的容器补上 `containerPort: 9100` 后再检测。
-- vmagent：「安装」把指标写入通用配置里的远程写地址，装好后验证采集。装 vmagent 时选了不安装的 kube-state-metrics / node-exporter，检测时要确认集群里已有，不然 vmagent 采不到，检测不通过。「不安装」用已有的 Prometheus / vmagent 采集，不等待本次指标写入。
-- 不装 vmagent 时，检测会查时序库（通用配置的查询地址）最近一天有没有 `<集群指标标签 key>="<集群唯一标识>"` 的数据。有就通过；没有时列出时序库里这个标签已有的值（方便发现拼写不一致），提醒在已有的 Prometheus / vmagent 的 external_labels 下配置这个键值对；没有查询地址、连不上、认证失败时也只是提醒。这几种情况都不挡安装：Agent 本身不依赖指标，可以装好以后再改采集配置。
-- 仅安装 kubedoor-agent 时也可以单独装 kube-state-metrics 或 node-exporter，由已有的采集去抓取。
+- kube-state-metrics 跟随 vmagent：装 vmagent 就一起装 `kubedoor/kube-state-metrics`；不装 vmagent 就不装 kube-state-metrics。页面不再单独选择 KSM。
+- vmagent 的 `kube-state-metrics` 抓取任务写死 `kubedoor` 命名空间和 `kube-state-metrics` Service，只抓 8080 端口（8081 是它自身的运行指标，不抓）；不再按集群里已有的 KSM 做检测或改抓。
+- node-exporter 永远自动检测：看每个 Linux 节点（`kubernetes.io/os=linux`，没有这个标签的也算）上有没有运行中、使用主机网络（`hostNetwork: true`）、容器声明了 9100 端口的 Pod。每个节点都有就复用；没有就安装（DaemonSet，主机网络 9100 端口）；只有部分节点有时检测不通过，提示先统一节点采集配置，因为再装一份会在这些节点上端口冲突。vmagent 都是按「节点 IP:9100」去抓。
+- 只看 Pod 声明的端口，不看名字：已有的 node-exporter 如果 Pod 里没声明 9100 端口，会被当成没有，给它的容器补上 `containerPort: 9100` 后再检测。
+- 「不安装 vmagent」时用已有的 Prometheus / vmagent 采集，不等待本次指标写入。检测会查时序库（通用配置的查询地址）最近一天有没有 `<集群指标标签 key>: <集群唯一标识>` 的数据。有就通过；没有时列出时序库里这个标签已有的值（方便发现拼写不一致），提醒在已有的 Prometheus / vmagent 的 external_labels 下配置这个键值对；没有查询地址、连不上、认证失败时也只是提醒。这几种情况都不挡安装：Agent 本身不依赖指标，可以装好以后再改采集配置。
 
-安装向导第 6 步（在本集群安装）的选项名称和这里一致（集群唯一标识；安装方式「完整安装 / 仅安装 kubedoor-agent」；kube-state-metrics、node-exporter「自动检测 / 安装 / 不安装」），但没有单独的 vmagent 选项，只传安装方式：完整安装装 vmagent，仅安装 kubedoor-agent 三个采集组件都不装。
+安装向导第 6 步（在本集群安装）的选项名称和这里一致（集群唯一标识；vmagent「安装 / 不安装」；node-exporter 自动检测）。装 vmagent 会一起安装 kube-state-metrics，不装 vmagent 时也不装 kube-state-metrics。
 
-对话框显示「正在使用的通用配置」：远程写地址、对象存储上传地址（密码显示为 `******`）和镜像仓库，这些都不在对话框里填写。通用配置里还没有某一项时显示提醒「通用配置里还没有……。在系统管理 → 通用配置填写一次，以后安装 Agent 自动使用」；「去通用配置填写」在新标签页打开「系统管理 → 通用配置」，填完回到对话框点「重新读取」。没有远程写地址时不能安装 vmagent（「完整安装」不可选）；检测之后重新读取到的通用配置变了，要重新检测。
+对话框显示「正在使用的通用配置」：远程写地址、对象存储上传地址（密码显示为 `******`）和镜像仓库，这些都不在对话框里填写。通用配置里还没有某一项时显示提醒「通用配置里还没有……。在系统管理 → 通用配置填写一次，以后安装 Agent 自动使用」；「去通用配置填写」在新标签页打开「系统管理 → 通用配置」，填完回到对话框点「重新读取」。没有远程写地址时不能安装 vmagent（vmagent 的「安装」不可选）；检测之后重新读取到的通用配置变了，要重新检测。
 
 KubeDoor 连接地址、命名空间（固定为 `kubedoor`，不可修改）和 Agent 镜像版本（留空用发布包推荐的版本）直接显示在对话框里，没有折叠的高级设置。版本使用发布包的明确推荐值，不假设 Agent 与 master 的镜像标签总是相同。工作负载资源配额使用发布模板的默认值。
 
@@ -107,7 +103,7 @@ Agent 列表的版本号是一个菜单：更新、重启、修复。「修复�
 
 - 集群唯一标识固定为这个集群；命名空间固定为 `kubedoor`，页面不能改，服务端也拒绝其它命名空间。预检时服务端也拒绝改了集群标识的请求。
 - 集群在「AI Kubeconfig」列保存了 kubeconfig 时（`POST /api/admin/agent-installations/repair`），master 经 kubedoor-ai 的内部接口 `GET /api/ai/internal/connections/{env}/kubeconfig`（nginx 对外一律 404，只认系统管理员身份）取回明文，和上传的一样只放进加密的安装材料，对话框直接进入「确认信息」。每个集群只存一份，不管是安装时自动配置的（Agent 服务账号，集群管理员权限）还是手动上传的都用；权限不够或令牌失效（例如坏的正是 Agent 服务账号）时检测会报错，回到第一步上传另一份。没有保存、kubedoor-ai 连不上或解不开时停在第一步上传（`inspect` 带 `repair_env`）。
-- 预填参数沿用这个集群上次网页安装的安装方式、采集组件和 KubeDoor 地址，命名空间固定为 `kubedoor`，Agent 版本用推荐版本；脚本装的集群没有记录，用默认值。通用配置里已经没有远程写地址时不装采集组件（集群里已有的不动）。批量修复弹框默认沿用各集群上次安装的采集组件；勾选「补装 vmagent」会覆盖为安装 vmagent，并把 kube-state-metrics、node-exporter 改为自动检测。
+- 预填参数沿用这个集群上次网页安装的 vmagent 选择和 KubeDoor 地址，命名空间固定为 `kubedoor`，Agent 版本用推荐版本；KSM 跟随 vmagent，node-exporter 自动检测；脚本装的集群没有记录，用默认值。通用配置里已经没有远程写地址时 vmagent 改为不安装（KSM 也不装）。批量修复弹框默认沿用各集群上次的 vmagent；勾选「补装 vmagent 和 kube-state-metrics」会直接覆盖 vmagent 的默认抓取配置，KSM 的命名空间固定 `kubedoor`。
 - 预检不按「这个集群标识已有 Agent 登记」拒绝，改为在目标集群里找集群名为它的 Agent（全集群按名称列出 ConfigMap `kubedoor-agent-config`）：
   - 找到：只接受 `kubedoor` 命名空间；现有 Agent 在其它命名空间时拒绝修复，提示先迁移到 `kubedoor` 或卸载后重装。脚本装的照常要「强制覆盖安装」确认。同名的有两套时要先删掉多余的。
   - 没找到：命名空间里放着别的集群的 Agent 时拒绝；以前在这个集群网页安装过（集群 UID 一致）就按记录重装；都没有时列进强制覆盖清单，确认 kubeconfig 连的确实是这个集群后才继续。
@@ -148,7 +144,7 @@ Agent 管理页版本号菜单里新增「删除安装记录」（仅系统管�
 - 删掉 KubeDoor 的 vmagent 后，这个集群的指标只靠另一套采集器写进时序库，检查结果里会醒目提示。
 - 清理后对 KubeDoor 自身配置的联动：
   - KubeDoor 的 vmagent 正在抓的那套 kube-state-metrics 被删时，改成抓留下的那套（vmagent-config 先备份），并重启 vmagent；
-  - 删了 kubedoor 里的组件时，同步修改这个集群上次安装的采集选项（vmagent 改为不安装，kube-state-metrics、node-exporter 改为自动检测），以后修复不会再装回来。
+  - 删了 kubedoor 里的组件时，同步修改这个集群上次安装的采集选项（vmagent 改为不安装，kube-state-metrics 跟随 vmagent 改为不安装，node-exporter 改为自动检测），以后修复不会再装回来。
 
 ### 清理非 kubedoor 命名空间的采集组件
 
@@ -248,13 +244,14 @@ master 重启后，未结束任务标记为待核对；重连目标集群检查�
 
 vmagent 统一安装在 `kubedoor` 命名空间。除安装清单里的 6 个内置抓取任务（vmagent、k8s-node-exporter、k8s-kubelet、k8s-cadvisor、kube-state-metrics、k8s-pods-jvm）外，管理员可以在「系统管理 → 采集任务配置」页管理额外的抓取任务：
 
+- **内置任务**：安装清单里的 6 个任务（vmagent、k8s-node-exporter、k8s-kubelet、k8s-cadvisor、kube-state-metrics、k8s-pods-jvm）在「内置任务」页签只读查看，不能编辑；如果集群里的内置任务被改过，可以点「下发到集群」按当前模板恢复（KSM 跟随 vmagent 固定在 kubedoor 命名空间）。
 - **公共任务**：所有集群一样，写进每个集群 `kubedoor/vmagent-jobs` 的 `common.yml`。
 - **独立任务**：每个集群独有，写进 `cluster.yml`。下发独立任务时会把公共任务一起写进去（两个文件在同一个 ConfigMap 里）。
 - 只管理 `scrape_configs`（抓取任务）：每项至少有 `job_name`，同一个集群里公共任务和独立任务的 `job_name` 不能重复，也不能和内置任务重名；不支持 `global`、`remote_write` 等其他配置。
 - 保存只写控制端（`auth_settings` 的 `vmagent_jobs`），点「下发」才经 Agent 更新目标集群的 `vmagent-jobs` ConfigMap。下发公共任务可以选择多个集群；离线的集群会报错，明确「不安装 vmagent」的集群会跳过。
 - 安装模板里 `scrape.yml` 通过 `scrape_config_files: [/config/jobs/*.yml]` 加载这两个文件，并给 vmagent 加了 `-promscrape.configCheckInterval=30s`，所以只更新 ConfigMap 时不用重启，约 1 分钟内自动加载。旧安装（模板里还没有这些）第一次下发时，Agent 会自动补上 `scrape_config_files`、挂载和参数，并重启一次 vmagent。
 - 抓取任务里如果需要账号密码，建议用 `password_file` / `bearer_token_file` 引用集群里的 Secret，不要直接写明文口令；Agent 日志不记录下发的 ConfigMap 原文。
-- 「下发状态」按最近一次下发的内容摘要判断是否同步；在集群里直接改过 ConfigMap 时这里看不出来，重新下发即可覆盖。
+- 「下发状态」按最近一次下发的内容摘要判断是否同步；在集群里直接改过 ConfigMap 时这里看不出来，重新下发即可覆盖。状态页支持勾选多个集群，批量下发内置 / 公共 / 独立任务；单集群的三个操作都是按钮。
 - 修复 / 重装 Agent 时会保留集群里已有的 `vmagent-jobs` 内容，不会被模板里的空配置覆盖；清理 vmagent 组件时会一起删除。
 
 ### 预检与重复安装
@@ -284,7 +281,7 @@ vmagent 统一安装在 `kubedoor` 命名空间。除安装清单里的 6 个内
 
 ## 6. 建议首版范围与验收
 
-首版交付完整的管理员网页安装：独立安装 API、临时 kubeconfig、权限和冲突预检、模板共用、后台任务、状态恢复、vmagent 直连时序库、自动地址与凭据，以及完整安装 / 仅安装 kubedoor-agent 两种安装方式（三个采集组件可以单独选）。跨网络集群继续支持脚本；批量安装、云厂商动态登录插件和任意 Helm 管理可后续扩展。
+首版交付完整的管理员网页安装：独立安装 API、临时 kubeconfig、权限和冲突预检、模板共用、后台任务、状态恢复、vmagent 直连时序库、自动地址与凭据，以及 vmagent 安装 / 不安装选择（kube-state-metrics 跟随 vmagent，node-exporter 自动检测）。跨网络集群继续支持脚本；批量安装、云厂商动态登录插件和任意 Helm 管理可后续扩展。
 
 验收重点：
 

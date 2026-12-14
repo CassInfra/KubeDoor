@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 from kubernetes_asyncio.client.exceptions import ApiException
 
 AGENT_ROOT = Path(__file__).resolve().parents[1]
@@ -160,7 +161,8 @@ async def test_old_install_is_upgraded_and_restarted():
     assert response.status == 200, body(response)
     data = body(response)
     assert data['data'] == {'status': 'applied', 'namespace': 'kubedoor', 'configmap': 'created',
-                            'restarted': True, 'message': '已写入集群并重启 vmagent'}
+                            'scrape_updated': True, 'restarted': True,
+                            'message': '已写入集群并重启 vmagent'}
     core.create_namespaced_config_map.assert_awaited_once()
     # 补上 scrape_config_files，再补挂载 / 参数并重启
     assert core.patch_namespaced_config_map.await_count == 1
@@ -196,6 +198,34 @@ async def test_updating_configmap_removes_stale_keys():
     assert len(patches) == 1
     assert patches[0]['data']['stale.yml'] is None
     assert patches[0]['data']['common.yml'] == '- job_name: extra\n'
+
+
+@pytest.mark.asyncio
+async def test_scrape_yml_replaces_vmagent_config_and_adds_config_files():
+    v1, core = apis(deploy=deployment(volume=True, mount=True, check_arg=True), config={
+        'data': {'scrape.yml': 'global:\n  scrape_interval: 30s\n', 'relabel.yml': '[]\n'}})
+    response = await vm.apply_jobs(v1, core, FakeRequest({
+        'configmap': configmap(),
+        'scrape_yml': 'global:\n  scrape_interval: 30s\nscrape_configs:\n- job_name: vmagent\n'}))
+    assert response.status == 200, body(response)
+    assert body(response)['data']['scrape_updated'] is True
+    patches = [call.kwargs['body'] for call in core.patch_namespaced_config_map.await_args_list
+               if call.kwargs['name'] == 'vmagent-config']
+    assert len(patches) == 1
+    scrape = yaml.safe_load(patches[0]['data']['scrape.yml'])
+    assert scrape['scrape_config_files'] == ['/config/jobs/*.yml']
+    assert scrape['scrape_configs'][0]['job_name'] == 'vmagent'
+    # 只改 scrape.yml，relabel.yml 等其它键不动
+    assert set(patches[0]['data']) == {'scrape.yml'}
+
+
+@pytest.mark.asyncio
+async def test_invalid_scrape_yml_is_rejected():
+    v1, core = apis()
+    response = await vm.apply_jobs(v1, core, FakeRequest({
+        'configmap': configmap(), 'scrape_yml': '- not an object\n'}))
+    assert response.status == 422
+    assert 'scrape_yml 必须是对象' in body(response)['error']
 
 
 @pytest.mark.asyncio

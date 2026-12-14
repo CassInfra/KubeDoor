@@ -46,7 +46,7 @@ SKIP_MANAGERS = {
 }
 # 删了 kubedoor 里的组件后，这个集群「上次安装」的采集选项改成什么（免得以后修复又装回来）
 OPTION_CHANGES = {'vmagent': ('vmagent', 'reuse', '不再安装 vmagent'),
-                  'kube-state-metrics': ('ksm', 'auto', 'kube-state-metrics 改为自动检测'),
+                  'kube-state-metrics': ('ksm', 'reuse', 'kube-state-metrics 跟随 vmagent，不再安装'),
                   'node-exporter': ('node_exporter', 'auto', 'node-exporter 改为自动检测')}
 
 
@@ -422,7 +422,7 @@ def repin(scrape_text, target):
     if not isinstance(job, dict):
         raise ValueError('vmagent-config 里没有 kube-state-metrics 抓取任务')
     job['relabel_configs'] = [rule for rule in job.get('relabel_configs') or [] if not pin_rule(rule)]
-    pin_ksm_job(scrape, {'ksm': 'reuse', 'ksm_target': target, 'namespace': AGENT_NAMESPACE})
+    pin_ksm_job(scrape, target['namespace'], target.get('name') if target.get('pin_name') else None)
     return yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
 
 

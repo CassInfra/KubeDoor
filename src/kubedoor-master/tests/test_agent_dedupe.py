@@ -294,7 +294,7 @@ def test_follow_up_repins_when_the_pinned_ksm_goes_and_updates_options():
     pin = {'namespaces': ['kubedoor'], 'name': 'kube-state-metrics'}
     saved = {'vmagent': 'install', 'ksm': 'install', 'node_exporter': 'auto'}
     actions, follow = dedupe.follow_up('kubedoor', [('kube-state-metrics', kubedoor_ksm)], found, ksm, pin, saved)
-    assert follow == {'repin': {'namespace': 'ops', 'name': 'ksm', 'pin_name': False}, 'options': {'ksm': 'auto'}}
+    assert follow == {'repin': {'namespace': 'ops', 'name': 'ksm', 'pin_name': False}, 'options': {'ksm': 'reuse'}}
     assert [action['key'] for action in actions] == ['repin_ksm', 'options']
     # 删的是别的命名空间里的、vmagent 锁的是 kubedoor：不用改抓，也不改安装选项
     actions, follow = dedupe.follow_up('others', [('kube-state-metrics', other_ksm)], found, ksm, pin, saved)
@@ -468,6 +468,10 @@ async def test_foreign_checks_and_deletes_all_outside_kubedoor(deduping, monkeyp
     service, cluster, _, _ = deduping
     cluster.put(workload('StatefulSet', 'monitoring', 'prometheus-k8s'))
     cluster.put(make_service('monitoring', 'prometheus-k8s', {'app': 'prometheus-k8s'}))
+    # 现有 vmagent 还抓着要删的 ops-monit 里的 KSM：检查结果要提醒修复
+    config = cluster.objects['kubedoor', 'ConfigMap', 'vmagent-config']
+    config['data']['scrape.yml'] = dedupe.repin(
+        config['data']['scrape.yml'], {'namespace': 'ops-monit', 'name': None, 'pin_name': False})
     plan = await run_dedupe(service, monkeypatch, 'foreign')
     assert plan['dry_run'] and cluster.deleted == []
     assert {(item['namespace'], item['kind'], item['name']) for item in plan['items']} == {
@@ -478,8 +482,9 @@ async def test_foreign_checks_and_deletes_all_outside_kubedoor(deduping, monkeyp
         ('ops-monit', 'Deployment', 'kube-state-metrics'), ('ops-monit', 'Service', 'kube-state-metrics'),
         ('ops-monit', 'DaemonSet', 'prometheus-node-exporter')}
     assert plan['actions'] == []
-    # kubedoor 里的 vmagent 还在：不提示「清理后没有采集」
+    # kubedoor 里的 vmagent 还在：不提示「清理后没有采集」，但要提醒它还抓着 ops-monit 的 KSM
     assert not any('不再有 KubeDoor 的采集' in text for text in plan['warnings'])
+    assert any('还指向 ops-monit 的 kube-state-metrics' in text for text in plan['warnings'])
     done = await run_dedupe(service, monkeypatch, 'foreign', dry_run=False,
                             confirm=[item['uid'] for item in plan['items']])
     assert all(item['state'] == 'deleted' for item in done['items'])
@@ -521,11 +526,11 @@ async def test_dedupe_kubedoor_removes_kubedoors_own_and_stops_future_repairs_re
 
     done = await run_dedupe(service, monkeypatch, 'kubedoor', dry_run=False, confirm=[item['uid'] for item in plan['items']])
     assert {item['state'] for item in done['items']} == {'deleted'} and done['actions'][0]['state'] == 'done'
-    assert repo.data['last']['payload']['options'] == {'mode': 'full', 'vmagent': 'reuse', 'ksm': 'auto', 'node_exporter': 'auto'}
+    assert repo.data['last']['payload']['options'] == {'mode': 'full', 'vmagent': 'reuse', 'ksm': 'reuse', 'node_exporter': 'auto'}
     assert repo.data['last']['payload']['collector_changes'][0]['by'] == 'admin'
     assert ('ops-monit', 'Deployment', 'vmagent') in cluster.objects
     picked = await service.repair_options(ENV, module.install_defaults())
-    assert (picked['vmagent'], picked['ksm'], picked['node_exporter']) == ('reuse', 'auto', 'auto')
+    assert (picked['vmagent'], picked['ksm'], picked['node_exporter']) == ('reuse', 'reuse', 'auto')
 
 
 @pytest.mark.asyncio

@@ -49,8 +49,8 @@ WECOM_URL = f'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={WECOM}'
 DING = '0123456789abcdef' * 4
 FEISHU = '3f8c1a2b-1111-2222-3333-444455556666'
 # 页面切换安装方式时三个采集组件一起换成的默认值（完整安装 / 仅安装 kubedoor-agent）
-PRESETS = {'full': {'mode': 'full', 'vmagent': 'install', 'ksm': 'auto', 'node_exporter': 'auto'},
-           'agent': {'mode': 'agent', 'vmagent': 'reuse', 'ksm': 'reuse', 'node_exporter': 'reuse'}}
+PRESETS = {'full': {'mode': 'full', 'vmagent': 'install', 'ksm': 'install', 'node_exporter': 'auto'},
+           'agent': {'mode': 'agent', 'vmagent': 'reuse', 'ksm': 'reuse', 'node_exporter': 'auto'}}
 
 
 def masked(url):
@@ -136,6 +136,8 @@ class FakeCluster:
         self.forced = []
         # 集群里已有的 Service（自动检测 kube-state-metrics 时按标签列出）
         self.services = []
+        # (命名空间, Service 名) -> Endpoints；没写的默认按「Service 存在就有一个可用地址」
+        self.endpoints = {}
         # 模拟字段由其它管理器拥有：不带 force 的服务端 apply 会 409
         self.field_manager_conflict = False
 
@@ -165,6 +167,17 @@ class FakeCluster:
             return secret
         if path.endswith('/secrets/kubedoor-agent-webhook-tls'):
             return copy.deepcopy(self.resources.get(('Secret', 'kubedoor-agent-webhook-tls')))
+        if '/endpoints/' in path:
+            parts = path.strip('/').split('/')
+            index = parts.index('endpoints')
+            key = (parts[index - 1], parts[index + 1])
+            if key in self.endpoints:
+                return copy.deepcopy(self.endpoints[key])
+            if any(service['metadata'].get('namespace') == key[0] and service['metadata']['name'] == key[1]
+                   for service in self.services):
+                return {'metadata': {'name': key[1], 'namespace': key[0]},
+                        'subsets': [{'addresses': [{'ip': '10.0.0.1'}]}]}
+            return None
         raise AssertionError((method, path))
 
     async def list(self, path, params=None):
@@ -1271,7 +1284,7 @@ def check(task, name):
 
 @pytest.mark.asyncio
 async def test_each_collector_is_chosen_on_its_own(environment):
-    """不装 vmagent 也可以只装 node-exporter（给已有的采集抓）；不装 vmagent 时不验证指标采集"""
+    """不装 vmagent 时也不装 KSM；node-exporter 永远自动检测，没有就安装；不装 vmagent 时不验证指标采集"""
     service, cluster, repo = environment
     service.clients.clear()
     task = await service.inspect(CONFIG, 'admin')
@@ -1279,7 +1292,7 @@ async def test_each_collector_is_chosen_on_its_own(environment):
                                                               'node_exporter': 'install'})
     assert task['status'] == 'ready', task['payload']['checks']
     assert workloads(task) == {'kubedoor-agent', 'node-exporter'}
-    assert check(task, '采集组件')['message'] == ('kube-state-metrics：不安装；node-exporter：安装；'
+    assert check(task, '采集组件')['message'] == ('kube-state-metrics：不安装（跟随 vmagent）；node-exporter：安装；'
                                                  'vmagent：不安装，用已有的 Prometheus / vmagent 采集')
     assert task['payload']['options']['vmagent'] == 'reuse'
     await service.start(task['id'], task['revision'])
@@ -1291,36 +1304,32 @@ async def test_each_collector_is_chosen_on_its_own(environment):
 
 
 @pytest.mark.asyncio
-async def test_vmagent_needs_the_components_it_does_not_install(environment):
-    """装 vmagent 时选了不装 kube-state-metrics：集群里要有可以复用的，不然 vmagent 采不到；不装 vmagent 时不检查"""
+async def test_kube_state_metrics_follows_vmagent(environment):
+    """装 vmagent 就一定装 KSM（不管页面传什么）；不装 vmagent 就不装 KSM"""
     service, cluster, _ = environment
     service.clients.clear()
     task = await service.inspect(CONFIG, 'admin')
-    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full'], 'ksm': 'reuse'})
-    assert task['status'] == 'draft'
-    assert '选择了不安装 kube-state-metrics，但集群里没有可以复用的' in check(task, '安装预检')['message']
     task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full'],
-                                                              'node_exporter': 'reuse'})
-    assert '选择了不安装 node-exporter，但没有在所有节点上找到' in check(task, '安装预检')['message']
-    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full']})
+                                                              'ksm': 'reuse'})
     assert task['status'] == 'ready', task['payload']['checks']
     assert workloads(task) == {'kubedoor-agent', 'vmagent', 'kube-state-metrics', 'node-exporter'}
+    assert task['payload']['options']['ksm'] == 'install'
     assert check(task, '采集组件')['message'] == ('kube-state-metrics：安装；node-exporter：安装；'
                                                  'vmagent：安装，写入通用配置里的远程写地址；抓取结果在安装后验证')
-    # 页面上还是用户选的「自动检测」（不会变成「安装」或「不安装」），检测出的结果只在加密的计划里
-    assert task['payload']['options']['ksm'] == task['payload']['options']['node_exporter'] == 'auto'
-    assert module.unseal(task)['options']['ksm'] == module.unseal(task)['options']['node_exporter'] == 'install'
-    # 装 vmagent 时不查时序库里已有的指标（这个集群的指标要装好以后才有）
-    assert check(task, module.METRICS_LABEL_CHECK) is None
+    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['agent'],
+                                                              'ksm': 'install'})
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert workloads(task) == {'kubedoor-agent', 'node-exporter'}
+    assert task['payload']['options']['ksm'] == 'reuse'
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode, expected', [
-    ('agent', {'kubedoor-agent'}),
+    ('agent', {'kubedoor-agent', 'node-exporter'}),
     ('full', {'kubedoor-agent', 'vmagent', 'kube-state-metrics', 'node-exporter'}),
 ])
 async def test_install_wizard_only_sends_the_mode(environment, mode, expected):
-    """安装向导第 6 步只传安装方式（ksm / node_exporter 默认 auto）：仅安装 kubedoor-agent 什么采集组件都不装，和以前一样"""
+    """安装向导第 6 步只传安装方式：KSM 跟随 vmagent，node-exporter 自动检测（没有就安装）"""
     service, cluster, _ = environment
     service.clients.clear()
     task = await service.inspect(CONFIG, 'admin')
@@ -1428,67 +1437,37 @@ def keeps(job):
 
 
 @pytest.mark.asyncio
-async def test_reused_kube_state_metrics_is_the_only_one_scraped(environment):
-    """集群里有多个 kube-state-metrics：只抓选中的那个的 8080 端口，锁定它的命名空间，检测结果写明选了哪个"""
+async def test_kube_state_metrics_is_always_installed_with_vmagent(environment):
+    """装 vmagent 就装 KSM，固定在 kubedoor；集群里别的 KSM 不影响"""
     service, cluster, _ = environment
     service.clients.clear()
     cluster.services = [ksm_service('ops', 'kube-state-metrics', 8080),
-                        ksm_service('monitoring', 'prom-kube-state-metrics', 8080, 8081),
-                        ksm_service('secure', 'ksm-https', 8443)]  # 没有 8080 的不算
+                        ksm_service('monitoring', 'prom-kube-state-metrics', 8080, 8081)]
     task = await service.inspect(CONFIG, 'admin')
     task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full']})
     assert task['status'] == 'ready', task['payload']['checks']
-    assert check(task, '采集组件')['message'].startswith(
-        'kube-state-metrics：复用 monitoring/prom-kube-state-metrics（集群里共有 2 个，只抓这一个）；node-exporter：安装；')
-    assert task['payload']['options']['ksm'] == 'auto'
-    assert 'kube-state-metrics' not in workloads(task)
-    job = ksm_job(task)
-    assert job['kubernetes_sd_configs'] == [{'role': 'service', 'namespaces': {'names': ['monitoring']}}]
-    # 命名空间里只有这一个：只锁命名空间，对方改了 Service 名也还能抓到
-    assert keeps(job) == {'__meta_kubernetes_service_label_app_kubernetes_io_name': 'kube-state-metrics',
-                          '__address__': '.+:8080'}
-
-
-@pytest.mark.asyncio
-async def test_kube_state_metrics_in_the_agent_namespace_is_preferred_and_pinned_by_name(environment):
-    """优先 Agent 命名空间里的（以前装的自带的）；同一个命名空间里有多个时再按 Service 名锁定"""
-    service, cluster, _ = environment
-    service.clients.clear()
-    cluster.services = [ksm_service('monitoring', 'a-ksm', 8080), ksm_service('kubedoor', 'other-ksm', 8080),
-                        ksm_service('kubedoor', 'kube-state-metrics', 8080, 8081)]
-    task = await service.inspect(CONFIG, 'admin')
-    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full']})
-    assert check(task, '采集组件')['message'].startswith(
-        'kube-state-metrics：复用 kubedoor/kube-state-metrics（集群里共有 3 个，只抓这一个）')
+    assert 'kube-state-metrics' in workloads(task)
+    assert task['payload']['options']['ksm'] == 'install'
     job = ksm_job(task)
     assert job['kubernetes_sd_configs'] == [{'role': 'service', 'namespaces': {'names': ['kubedoor']}}]
     assert keeps(job)['__meta_kubernetes_service_name'] == 'kube-state-metrics'
-    # 不装 vmagent 时只说明集群里已有（没有 vmagent 的配置）
-    task = await service.preflight(task['id'], 'production',
-                                   {**task['payload']['options'], **PRESETS['agent'], 'ksm': 'auto'})
-    assert check(task, '采集组件')['message'].startswith('kube-state-metrics：不安装（集群里已有 kubedoor/kube-state-metrics）；')
 
 
 @pytest.mark.asyncio
-async def test_own_kube_state_metrics_is_the_only_one_scraped(environment):
-    """装自带的：只抓本命名空间里自带的 kube-state-metrics Service 的 8080 端口，别人的都不抓"""
+async def test_vmagent_reuse_installs_no_vmagent_or_ksm(environment):
+    """不装 vmagent 时也不装 KSM；node-exporter 自动检测（没有就安装）"""
     service, cluster, _ = environment
     service.clients.clear()
-    cluster.services = [ksm_service('monitoring', 'prom-kube-state-metrics', 8080)]
     task = await service.inspect(CONFIG, 'admin')
-    task = await service.preflight(task['id'], 'production',
-                                   {**task['payload']['options'], **PRESETS['full'], 'ksm': 'install'})
+    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['agent']})
     assert task['status'] == 'ready', task['payload']['checks']
-    assert 'kube-state-metrics' in workloads(task)
-    job = ksm_job(task)
-    assert job['kubernetes_sd_configs'] == [{'role': 'service', 'namespaces': {'names': ['kubedoor']}}]
-    assert keeps(job) == {'__meta_kubernetes_service_label_app_kubernetes_io_name': 'kube-state-metrics',
-                          '__address__': '.+:8080',
-                          '__meta_kubernetes_service_name': 'kube-state-metrics'}
+    assert 'vmagent' not in workloads(task)
+    assert 'kube-state-metrics' not in workloads(task)
+    assert task['payload']['options']['ksm'] == 'reuse'
 
 
-def test_plans_without_a_chosen_kube_state_metrics_render_as_before():
-    """以前的安装计划（复用、没有 ksm_target）照旧全集群找；选中的名称不合法时不渲染"""
+def test_vmagent_install_pins_the_builtin_kubedoor_ksm():
+    """vmagent 的 KSM job 写死 kubedoor/kube-state-metrics，不再按集群里已有的 KSM 判断"""
     base = {**module.defaults({module.WRITE_KEY: WRITE_URL}), 'env': 'production',
             'master_url': 'https://kubedoor.example.test', 'installation_id': 'task-1',
             'mode': 'full', 'vmagent': 'install', 'ksm': 'reuse', 'node_exporter': 'reuse'}
@@ -1496,11 +1475,13 @@ def test_plans_without_a_chosen_kube_state_metrics_render_as_before():
     config = next(r for r in resources if r['kind'] == 'ConfigMap' and r['metadata']['name'] == 'vmagent-config')
     job = next(j for j in yaml.safe_load(config['data']['scrape.yml'])['scrape_configs']
                if j['job_name'] == 'kube-state-metrics')
-    assert job['kubernetes_sd_configs'] == [{'role': 'service'}]
-    assert '__address__' not in keeps(job)
-    bad = {**base, 'ksm_target': {'namespace': 'monitoring', 'name': 'x|.*', 'count': 2, 'pin_name': True}}
-    with pytest.raises(ValueError, match='kube-state-metrics 的命名空间或 Service 名称无效'):
-        module.render_agent(bad, username='agent-1', password='secret-1')
+    assert job['kubernetes_sd_configs'] == [{'role': 'service', 'namespaces': {'names': ['kubedoor']}}]
+    assert keeps(job) == {'__meta_kubernetes_service_label_app_kubernetes_io_name': 'kube-state-metrics',
+                          '__address__': '.+:8080',
+                          '__meta_kubernetes_service_name': 'kube-state-metrics'}
+    # 不装 vmagent 时不渲染 vmagent-config
+    reused = module.render_agent({**base, 'vmagent': 'reuse'}, username='agent-1', password='secret-1')
+    assert not any(r['kind'] == 'ConfigMap' and r['metadata']['name'] == 'vmagent-config' for r in reused)
 
 @pytest.mark.asyncio
 async def test_webhook_tls_secret_and_hardened_manifests(environment):

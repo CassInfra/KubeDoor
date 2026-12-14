@@ -31,13 +31,11 @@ import {
   typeHint
 } from "@/views/system/notification/notification-utils";
 import {
-  AUTO_DETECT_HINT,
   COLLECTOR_CHOICES,
   GENERAL_SETTINGS_URL,
   INSTALL_STATUS_TEXT,
   MAX_KUBECONFIG_BYTES,
   clusterLabelPair,
-  collectorPreset,
   connectionLabel,
   emptyInstallOptions,
   installError,
@@ -141,12 +139,8 @@ const labelPair = computed(() =>
 );
 const collectorHint = computed(() =>
   options.vmagent === "install"
-    ? "vmagent 把指标写入通用配置里的远程写地址，装好后验证能采到指标；kube-state-metrics、node-exporter 选了不安装时，vmagent 抓集群里已有的，检测时确认存在。"
-    : "不安装 vmagent 时用已有的 Prometheus / vmagent 采集，检测时会查时序库里有没有这个集群的指标；这里安装的 kube-state-metrics、node-exporter 要由已有的采集去抓取。"
-);
-/** 有组件选了「自动检测」时，说明怎么判断 */
-const autoDetecting = computed(
-  () => options.ksm === "auto" || options.node_exporter === "auto"
+    ? "安装 vmagent 时会一起安装 kube-state-metrics（固定在 kubedoor 命名空间，抓取任务也写死 kubedoor）；node-exporter 自动检测：每个 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就不安装，否则安装。"
+    : "不安装 vmagent 时不安装 kube-state-metrics，使用集群里已有的 Prometheus / vmagent 采集；node-exporter 自动检测：每个 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就不安装，否则安装。"
 );
 /** 这个集群在消息通知里已有的单独配置 */
 const existingChannel = computed(() => {
@@ -246,11 +240,13 @@ function openSection(name: string) {
     expanded.value = [...expanded.value, name];
 }
 
-/** 切换安装方式：三个采集组件换成这种方式的默认值（之后每个还能单独改） */
-function changeMode(value: unknown) {
-  const mode = value === "agent" ? "agent" : "full";
-  options.mode = mode;
-  Object.assign(options, collectorPreset(mode));
+/** 切换 vmagent：KSM 跟随 vmagent；node-exporter 永远自动检测 */
+function changeVmagent(value: unknown) {
+  const install = value === "install";
+  options.vmagent = install ? "install" : "reuse";
+  options.mode = install ? "full" : "agent";
+  options.ksm = install ? "install" : "reuse";
+  options.node_exporter = "auto";
 }
 
 function remember(id?: string) {
@@ -280,6 +276,8 @@ function applyTask(next: AgentInstallTask) {
   task.value = next;
   selectedContext.value = next.context || "";
   Object.assign(options, pickInstallOptions(next.options));
+  if (defaults.value?.metrics_available === false && options.vmagent === "install")
+    changeVmagent("reuse");
   applyNotification(next.options?.notification);
   if (notifyKept.value) openSection("notify");
   checkedFingerprint.value = next.status === "ready" ? fingerprint() : "";
@@ -390,7 +388,7 @@ function newInstall() {
   stage.value = 0;
   expanded.value = [];
   Object.assign(options, pickInstallOptions(defaults.value));
-  if (defaults.value?.metrics_available === false) changeMode("agent");
+  if (defaults.value?.metrics_available === false) changeVmagent("reuse");
   applyNotification(null);
   notify.type = notifySettings.value?.default?.type ?? notify.type;
   remember();
@@ -418,12 +416,9 @@ async function reloadDefaults() {
     error.value = "";
     if (!options.master_url && next.master_url)
       options.master_url = next.master_url;
-    // 远程写地址又没了：不能再装 vmagent，退回仅安装 kubedoor-agent
-    if (
-      !next.metrics_available &&
-      (options.mode === "full" || options.vmagent === "install")
-    )
-      changeMode("agent");
+    // 远程写地址又没了：不能再装 vmagent，改成不安装
+    if (!next.metrics_available && options.vmagent === "install")
+      changeVmagent("reuse");
   } catch (reason) {
     if (generation === current) error.value = installError(reason);
   } finally {
@@ -858,42 +853,9 @@ onBeforeUnmount(() => {
               vmagent 时，它们配置的 external_labels 下也要有这个键值对。
             </div>
           </el-form-item>
-          <el-form-item label="安装方式">
-            <el-radio-group v-model="options.mode" @change="changeMode">
-              <el-radio value="full" :disabled="!metricsAvailable"
-                >完整安装</el-radio
-              >
-              <el-radio value="agent">仅安装 kubedoor-agent</el-radio>
-            </el-radio-group>
-            <div v-if="!metricsAvailable" class="field-hint">
-              通用配置里还没有远程写地址，vmagent
-              不知道往哪里写指标，暂时不能安装
-              vmagent；填好后点下面的「重新读取」。
-            </div>
-          </el-form-item>
           <div class="collector-grid">
-            <el-form-item label="kube-state-metrics">
-              <el-select v-model="options.ksm">
-                <el-option
-                  v-for="item in COLLECTOR_CHOICES.component"
-                  :key="item.value"
-                  :label="item.label"
-                  :value="item.value"
-                />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="node-exporter">
-              <el-select v-model="options.node_exporter">
-                <el-option
-                  v-for="item in COLLECTOR_CHOICES.component"
-                  :key="item.value"
-                  :label="item.label"
-                  :value="item.value"
-                />
-              </el-select>
-            </el-form-item>
             <el-form-item label="vmagent">
-              <el-select v-model="options.vmagent">
+              <el-select v-model="options.vmagent" @change="changeVmagent">
                 <el-option
                   v-for="item in COLLECTOR_CHOICES.vmagent"
                   :key="item.value"
@@ -902,10 +864,17 @@ onBeforeUnmount(() => {
                   :disabled="item.value === 'install' && !metricsAvailable"
                 />
               </el-select>
+              <div v-if="!metricsAvailable" class="field-hint">
+                通用配置里还没有远程写地址，vmagent
+                不知道往哪里写指标，暂时不能安装
+                vmagent；填好后点下面的「重新读取」。
+              </div>
+            </el-form-item>
+            <el-form-item label="node-exporter">
+              <el-input value="自动检测" disabled />
             </el-form-item>
           </div>
           <div class="field-hint collector-hint">
-            <div v-if="autoDetecting">{{ AUTO_DETECT_HINT }}</div>
             <div>{{ collectorHint }}</div>
           </div>
           <div class="settings-panel">
@@ -1272,7 +1241,7 @@ onBeforeUnmount(() => {
 /* 三个采集组件一行 */
 .collector-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 16px;
 }
 

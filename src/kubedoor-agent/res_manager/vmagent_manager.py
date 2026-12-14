@@ -29,6 +29,7 @@ CHECK_ARG = f'-promscrape.configCheckInterval={CHECK_INTERVAL}'
 RESTART_ANNOTATION = 'kubectl.kubernetes.io/restartedAt'
 # 和 master vmagent_jobs/config.py 的 MAX_JOBS_BYTES 一致；ConfigMap 单个不超过 1 MiB
 MAX_JOBS_BYTES = 256 * 1024
+MAX_SCRAPE_BYTES = 1024 * 1024  # 完整 scrape.yml（下发内置任务时）
 KEYS = ('common.yml', 'cluster.yml')
 # 安装清单 20-vmagent.yaml 里自带的抓取任务；master 也会拦，这里再拦一次
 RESERVED_JOBS = frozenset({
@@ -79,8 +80,35 @@ def _jobs(text, label):
     return jobs
 
 
+def _scrape_yml(value):
+    """下发内置任务时带来的完整 scrape.yml：必须是对象，并补上 scrape_config_files。"""
+    if not isinstance(value, str) or not value.strip():
+        raise JobsError('scrape_yml 必须是非空字符串')
+    if len(value.encode()) > MAX_SCRAPE_BYTES:
+        raise JobsError(f'scrape_yml 不能超过 {MAX_SCRAPE_BYTES // 1024} KB')
+    try:
+        scrape = yaml.safe_load(value)
+    except yaml.YAMLError as exc:
+        raise JobsError(f'scrape_yml 不是合法的 YAML：{exc}') from None
+    if not isinstance(scrape, dict):
+        raise JobsError('scrape_yml 必须是对象')
+    files = scrape.get('scrape_config_files')
+    if files is None:
+        files = []
+    elif not isinstance(files, list):
+        raise JobsError('scrape_yml 的 scrape_config_files 必须是列表')
+    if SCRAPE_FILE not in files:
+        scrape['scrape_config_files'] = [*files, SCRAPE_FILE]
+        return yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)
+    return value
+
+
 def _validate_body(body):
-    """请求体 → (namespace, ConfigMap 对象)。只认 kubedoor/vmagent-jobs，数据键固定两个。"""
+    """请求体 → (namespace, ConfigMap 对象, 可选的 scrape.yml)。
+
+    只认 kubedoor/vmagent-jobs，数据键固定两个；scrape_yml 只在「下发内置任务」时带，用来整体替换
+    vmagent-config 的 scrape.yml（global + 内置任务 + scrape_config_files）。
+    """
     if not isinstance(body, dict) or not isinstance(body.get('configmap'), dict):
         raise JobsError('请求体必须是 {"configmap": {...}}')
     cm = body['configmap']
@@ -97,7 +125,8 @@ def _validate_body(body):
     names += [job['job_name'] for job in jobs['cluster.yml']]
     if len(names) != len(set(names)):
         raise JobsError('公共任务和这个集群的独立任务里有重复的 job_name')
-    return NAMESPACE, cm
+    scrape_yml = _scrape_yml(body['scrape_yml']) if body.get('scrape_yml') is not None else None
+    return NAMESPACE, cm, scrape_yml
 
 
 def _scrape_patch(configmap):
@@ -196,7 +225,7 @@ async def apply_jobs(v1, core_v1, request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({'success': False, 'error': '请求体必须是 JSON 对象'}, status=400)
     try:
-        namespace, cm = _validate_body(body)
+        namespace, cm, scrape_yml = _validate_body(body)
     except JobsError as exc:
         return web.json_response({'success': False, 'error': str(exc)}, status=422)
 
@@ -220,11 +249,17 @@ async def apply_jobs(v1, core_v1, request: web.Request) -> web.Response:
                                   'error': f'读取 vmagent-config 失败（HTTP {exc.status}）'}, status=502)
 
     try:
-        scrape_patch = _scrape_patch(_to_dict(config))
+        scrape_patch = None if scrape_yml is not None else _scrape_patch(_to_dict(config))
         deploy_patch = _deployment_patch(deployment)
         configmap = await _apply_configmap(core_v1, namespace, cm)
-        if scrape_patch is not None:
+        scrape_updated = False
+        if scrape_yml is not None:
+            await core_v1.patch_namespaced_config_map(
+                name='vmagent-config', namespace=namespace, body={'data': {'scrape.yml': scrape_yml}})
+            scrape_updated = True
+        elif scrape_patch is not None:
             await core_v1.patch_namespaced_config_map(name='vmagent-config', namespace=namespace, body=scrape_patch)
+            scrape_updated = True
         restarted = False
         if deploy_patch is not None:
             now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -246,7 +281,8 @@ async def apply_jobs(v1, core_v1, request: web.Request) -> web.Response:
 
     message = '已写入集群，vmagent 会在约 1 分钟内自动加载' if not restarted else '已写入集群并重启 vmagent'
     logger.info(f'vmagent 抓取任务已下发: {namespace}/{CONFIGMAP} {configmap}'
+                + ('，已更新 scrape.yml' if scrape_updated else '')
                 + ('，已重启 vmagent' if restarted else ''))
     return web.json_response({'success': True, 'data': {
         'status': 'applied', 'namespace': namespace, 'configmap': configmap,
-        'restarted': restarted, 'message': message}})
+        'scrape_updated': scrape_updated, 'restarted': restarted, 'message': message}})

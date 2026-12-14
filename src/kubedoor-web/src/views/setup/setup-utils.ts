@@ -119,8 +119,6 @@ export const agentStepStatus: Record<string, string> = {
   warning: "请留意"
 };
 
-const componentChoices: AgentComponentChoice[] = ["auto", "install", "reuse"];
-
 /** 第 6 步表单；别名用文本填写，提交时再拆分 */
 export interface AgentForm {
   /** 是否在本集群安装 Agent */
@@ -129,27 +127,21 @@ export interface AgentForm {
   /** 逗号或换行分隔 */
   aliases: string;
   namespace: string;
-  mode: SetupAgentOptions["mode"];
-  ksm: AgentComponentChoice;
-  node_exporter: AgentComponentChoice;
-}
-
-function componentChoice(value?: string): AgentComponentChoice {
-  return componentChoices.find(choice => choice === value) || "auto";
+  /** install 安装 vmagent（会一起安装 kube-state-metrics）；reuse 不安装 */
+  vmagent: "install" | "reuse";
 }
 
 /** 预填 Agent 表单：优先用最近一次提交的选项（重试），否则用默认值；提交过才默认勾选安装 */
 export function agentFormFrom(agent?: SetupAgent): AgentForm {
   const options = agent?.options;
   const source: Partial<SetupAgentOptions> = options || agent?.defaults || {};
+  const vmagent = source.vmagent || (source.mode === "agent" ? "reuse" : "install");
   return {
     install: !!options,
     env: source.env || "",
     aliases: (options?.aliases || []).join(", "),
     namespace: "kubedoor",
-    mode: source.mode === "agent" ? "agent" : "full",
-    ksm: componentChoice(source.ksm),
-    node_exporter: componentChoice(source.node_exporter)
+    vmagent: vmagent === "reuse" ? "reuse" : "install"
   };
 }
 
@@ -181,19 +173,13 @@ export function agentPayload(form: AgentForm): SetupAgentOptions {
   const namespace = form.namespace.trim();
   if (namespace !== "kubedoor")
     throw new Error("Agent 只能安装到 kubedoor 命名空间，不能修改。");
-  if (form.mode !== "full" && form.mode !== "agent")
-    throw new Error("请选择安装方式。");
-  if (!componentChoices.includes(form.ksm))
-    throw new Error("请选择 kube-state-metrics 的处理方式。");
-  if (!componentChoices.includes(form.node_exporter))
-    throw new Error("请选择 node-exporter 的处理方式。");
+  if (form.vmagent !== "install" && form.vmagent !== "reuse")
+    throw new Error("请选择 vmagent 的处理方式。");
   return {
     env,
     aliases,
     namespace,
-    mode: form.mode,
-    ksm: form.ksm,
-    node_exporter: form.node_exporter
+    vmagent: form.vmagent
   };
 }
 

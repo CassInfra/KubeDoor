@@ -43,7 +43,7 @@ const options = (extra = {}) => ({
   mode: "agent",
   agent_tag: "2.3.0",
   vmagent: "reuse",
-  ksm: "auto",
+  ksm: "reuse",
   node_exporter: "auto",
   ...extra
 });
@@ -221,7 +221,7 @@ test("每个安装参数和 context 的变更都会使已检测的计划失效",
     mode: "full",
     agent_tag: "new",
     vmagent: "install",
-    ksm: "reuse",
+    ksm: "install",
     node_exporter: "install"
   }))
     assert.notEqual(
@@ -262,16 +262,16 @@ test("对话框不提交别名、镜像仓库、镜像拉取 Secret 和地址，
   assert.deepEqual({ ...vm.options }, options());
 });
 
-test("安装方式只决定三个采集组件的默认值，以前没有 vmagent 的任务按安装方式推", () => {
+test("KSM 跟随 vmagent，node-exporter 永远自动检测；以前没有 vmagent 的任务按安装方式推", () => {
   assert.deepEqual(utils.collectorPreset("full"), {
     vmagent: "install",
-    ksm: "auto",
+    ksm: "install",
     node_exporter: "auto"
   });
   assert.deepEqual(utils.collectorPreset("agent"), {
     vmagent: "reuse",
     ksm: "reuse",
-    node_exporter: "reuse"
+    node_exporter: "auto"
   });
   // 新建安装默认是完整安装
   assert.deepEqual(
@@ -283,7 +283,7 @@ test("安装方式只决定三个采集组件的默认值，以前没有 vmagent
       mode: "full",
       agent_tag: "",
       vmagent: "install",
-      ksm: "auto",
+      ksm: "install",
       node_exporter: "auto"
     }
   );
@@ -291,16 +291,16 @@ test("安装方式只决定三个采集组件的默认值，以前没有 vmagent
     const { vmagent, ksm, node_exporter } = utils.pickInstallOptions(source);
     return [vmagent, ksm, node_exporter];
   };
-  // 以前的仅安装 Agent 什么采集组件都不装；以前的完整接入装 vmagent，另外两个保留检测出的结果
+  // 以前的仅安装 Agent 什么采集组件都不装；以前的完整接入装 vmagent，KSM 跟随 vmagent
   assert.deepEqual(
     pick({ mode: "agent", ksm: "auto", node_exporter: "auto" }),
-    ["reuse", "reuse", "reuse"]
+    ["reuse", "reuse", "auto"]
   );
   assert.deepEqual(
     pick({ mode: "full", ksm: "install", node_exporter: "reuse" }),
-    ["install", "install", "reuse"]
+    ["install", "install", "auto"]
   );
-  // 新任务按保存的原样恢复：仅安装 kubedoor-agent 也可以单独装某个组件
+  // 任务里带回的 ksm / node_exporter 历史值不再使用：KSM 跟随 vmagent，node-exporter 自动检测
   assert.deepEqual(
     pick({
       mode: "agent",
@@ -308,11 +308,7 @@ test("安装方式只决定三个采集组件的默认值，以前没有 vmagent
       ksm: "reuse",
       node_exporter: "install"
     }),
-    ["reuse", "reuse", "install"]
-  );
-  assert.deepEqual(
-    utils.COLLECTOR_CHOICES.component.map(item => item.label),
-    ["自动检测", "安装", "不安装"]
+    ["reuse", "reuse", "auto"]
   );
   assert.deepEqual(
     utils.COLLECTOR_CHOICES.vmagent.map(item => item.value),
@@ -340,7 +336,7 @@ test("集群唯一标识的说明里显示 external_labels 要有的实际键值
   assert.equal(vm.labelPair, "origin_prometheus: tx-flink-prod");
 });
 
-test("切换安装方式时三个采集组件换成默认值，之后每个还能单独改并随检测提交", async t => {
+test("切换 vmagent 时 KSM 跟随、node-exporter 自动检测，随检测提交", async t => {
   const sent = [];
   const { vm } = await harness(t, {
     list: async () => [task()],
@@ -355,7 +351,7 @@ test("切换安装方式时三个采集组件换成默认值，之后每个还�
       });
     }
   });
-  vm.changeMode("full");
+  vm.changeVmagent("install");
   assert.deepEqual(
     [
       vm.options.mode,
@@ -363,20 +359,10 @@ test("切换安装方式时三个采集组件换成默认值，之后每个还�
       vm.options.ksm,
       vm.options.node_exporter
     ],
-    ["full", "install", "auto", "auto"]
+    ["full", "install", "install", "auto"]
   );
-  // 选了自动检测就说明怎么判断：kube-state-metrics 看 Service，node-exporter 看每个节点的 9100
-  assert.equal(vm.autoDetecting, true);
-  assert.match(
-    utils.AUTO_DETECT_HINT,
-    /app\.kubernetes\.io\/name=kube-state-metrics 标签、端口 8080 的 Service/
-  );
-  assert.match(
-    utils.AUTO_DETECT_HINT,
-    /每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod/
-  );
-  assert.match(vm.collectorHint, /^vmagent 把指标写入通用配置里的远程写地址/);
-  vm.changeMode("agent");
+  assert.match(vm.collectorHint, /一起安装 kube-state-metrics/);
+  vm.changeVmagent("reuse");
   assert.deepEqual(
     [
       vm.options.mode,
@@ -384,18 +370,13 @@ test("切换安装方式时三个采集组件换成默认值，之后每个还�
       vm.options.ksm,
       vm.options.node_exporter
     ],
-    ["agent", "reuse", "reuse", "reuse"]
+    ["agent", "reuse", "reuse", "auto"]
   );
-  assert.equal(vm.autoDetecting, false);
-  assert.match(
-    vm.collectorHint,
-    /^不安装 vmagent 时用已有的 Prometheus \/ vmagent 采集/
-  );
-  vm.options.node_exporter = "install";
+  assert.match(vm.collectorHint, /不安装 vmagent 时不安装 kube-state-metrics/);
   await vm.preflight();
   assert.deepEqual(
     [sent[0].mode, sent[0].vmagent, sent[0].ksm, sent[0].node_exporter],
-    ["agent", "reuse", "reuse", "install"]
+    ["agent", "reuse", "reuse", "auto"]
   );
   assert.equal(vm.canInstall, true);
   // 改了任何一个组件都要重新检测
@@ -673,7 +654,7 @@ test("通用配置缺的项给出提醒，没有远程写地址时只能仅安�
   assert.equal(utils.GENERAL_SETTINGS_URL, "#/system/general-settings");
 });
 
-test("没有远程写地址：完整安装不可选；去通用配置填写后「重新读取」，计划要重新检测", async t => {
+test("没有远程写地址：vmagent 安装不可选；去通用配置填写后「重新读取」，计划要重新检测", async t => {
   let current = {
     ...served({ mode: "full" }),
     metrics_available: false,
@@ -691,7 +672,7 @@ test("没有远程写地址：完整安装不可选；去通用配置填写后�
     ["metrics_write_url", "oss_url"]
   );
   vm.newInstall();
-  assert.equal(vm.options.mode, "agent");
+  assert.equal(vm.options.vmagent, "reuse");
   vm.openGeneralSettings();
   assert.deepEqual(opened, [
     ["#/system/general-settings", "_blank", "noopener"]
@@ -711,8 +692,8 @@ test("没有远程写地址：完整安装不可选；去通用配置填写后�
     ["oss_url"]
   );
   assert.equal(vm.canInstall, false);
-  // 又被删掉了：正在选的完整安装退回仅安装 kubedoor-agent，vmagent 跟着不装
-  vm.changeMode("full");
+  // 又被删掉了：正在选的 vmagent 安装退回不安装
+  vm.changeVmagent("install");
   assert.equal(vm.options.vmagent, "install");
   current = {
     ...current,
@@ -720,10 +701,10 @@ test("没有远程写地址：完整安装不可选；去通用配置填写后�
     settings: settings({ metrics_write_url: "" })
   };
   await vm.reloadDefaults();
-  assert.equal(vm.options.mode, "agent");
+  assert.equal(vm.options.vmagent, "reuse");
   assert.deepEqual(
     [vm.options.vmagent, vm.options.ksm, vm.options.node_exporter],
-    ["reuse", "reuse", "reuse"]
+    ["reuse", "reuse", "auto"]
   );
 });
 
@@ -1546,7 +1527,7 @@ test("批量修复：勾选补装 vmagent 时覆盖上次安装的采集选项",
   vm.confirmed = true;
   await vm.start();
   assert.deepEqual(calls.preflight, [
-    { vmagent: "install", ksm: "auto", node_exporter: "auto" }
+    { vmagent: "install", ksm: "install", node_exporter: "auto" }
   ]);
 });
 

@@ -28,7 +28,7 @@ STATE = '/api/v1/namespaces/kubedoor/configmaps/kubedoor-setup-state'
 JOB = '/apis/batch/v1/namespaces/kubedoor/jobs/kubedoor-setup-finalize'
 SETUP = '/apis/apps/v1/namespaces/kubedoor/deployments/kubedoor-setup'
 STEPS = ['验证安装计划', '创建命名空间和凭据', '应用安装资源', '等待工作负载就绪', '等待 Agent 上线', '验证指标采集']
-OPTIONS = {'env': 'prod-k8s', 'aliases': ['生产', ' 生产 ', ''], 'namespace': '', 'mode': 'full', 'ksm': 'auto', 'node_exporter': 'install'}
+OPTIONS = {'env': 'prod-k8s', 'aliases': ['生产', ' 生产 ', ''], 'namespace': '', 'vmagent': 'install'}
 
 
 class AgentKubernetes(FakeKubernetes):
@@ -249,7 +249,7 @@ async def test_install_runs_master_pipeline_with_in_cluster_kubeconfig_then_fina
             assert state['phase'] == 'agent' and state['step'] == 6
             agent = state['agent']
             assert agent['status'] == 'choice' and 'attempt' not in agent
-            assert agent['defaults'] == {'namespace': 'kubedoor', 'mode': 'full', 'ksm': 'auto', 'node_exporter': 'auto', 'env': ''}
+            assert agent['defaults'] == {'namespace': 'kubedoor', 'vmagent': 'install', 'node_exporter': 'auto', 'env': ''}
             assert datetime.fromisoformat(agent['deadline']) > datetime.now(timezone.utc) + timedelta(minutes=119)
             response = await client.post('/setup-api/agent/install', json={'revision': state['revision'], 'options': OPTIONS})
             assert response.status == 202
@@ -257,7 +257,8 @@ async def test_install_runs_master_pipeline_with_in_cluster_kubeconfig_then_fina
             assert running['revision'] == state['revision'] + 1
             assert running['agent']['status'] == 'running' and 'deadline' not in running['agent']
             assert running['agent']['options'] == {'env': 'prod-k8s', 'aliases': ['生产'], 'namespace': 'kubedoor',
-                                                   'mode': 'full', 'ksm': 'auto', 'node_exporter': 'install'}
+                                                   'vmagent': 'install', 'mode': 'full', 'ksm': 'install',
+                                                   'node_exporter': 'auto'}
             during = await settle(repo, lambda s: s['agent']['steps'] and s['agent']['steps'][0]['status'] == 'running')
             assert during['agent']['message'] == '正在安装 Agent：' + STEPS[0] and during['agent']['task_id']
             # 安装进行中不能重复提交，也不能跳过
@@ -285,8 +286,9 @@ async def test_install_runs_master_pipeline_with_in_cluster_kubeconfig_then_fina
     preflight = master.named('/preflight')[0]['body']
     assert preflight['context'] == 'in-cluster'
     # 远程写地址、镜像仓库由 master 从通用配置取（控制服务就绪时安装服务已写入），这里不再带
-    assert preflight['options'] == {'env': 'prod-k8s', 'aliases': ['生产'], 'namespace': 'kubedoor', 'mode': 'full', 'ksm': 'auto',
-                                    'node_exporter': 'install', 'master_url': 'http://kubedoor-master.kubedoor',
+    assert preflight['options'] == {'env': 'prod-k8s', 'aliases': ['生产'], 'namespace': 'kubedoor',
+                                    'vmagent': 'install', 'mode': 'full', 'ksm': 'install', 'node_exporter': 'auto',
+                                    'master_url': 'http://kubedoor-master.kubedoor',
                                     'image_pull_secret': 'pull-key'}
     assert master.named('/start')[0]['body'] == {'revision': 1}
     # 收尾 Job 由安装服务创建，沿用自己的镜像和拉取凭据
@@ -473,22 +475,23 @@ async def test_force_must_be_a_real_boolean(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_agent_only_mode_sends_no_remote_write_and_full_needs_write_url(tmp_path):
+async def test_vmagent_install_needs_write_url_but_reuse_does_not(tmp_path):
     k8s = AgentKubernetes(tmp_path)
     async with FakeMaster() as master:
         client, repo, _ = await make_client(k8s, master)
         async with client:
             await enter_agent_phase(repo, write_url=False)
             state = await current(client)
-            assert state['agent']['defaults']['mode'] == 'agent'
+            assert state['agent']['defaults']['vmagent'] == 'reuse'
             response = await client.post('/setup-api/agent/install', json={'revision': state['revision'], 'options': OPTIONS})
             assert response.status == 422 and '远程写' in (await response.json())['message']
-            options = {key: value for key, value in OPTIONS.items() if key != 'mode'}
+            options = {**OPTIONS, 'vmagent': 'reuse'}
             response = await client.post('/setup-api/agent/install', json={'revision': state['revision'], 'options': options})
             assert response.status == 202
             await settle(repo, lambda s: s['phase'] == 'finalizing')
     sent = master.named('/preflight')[0]['body']['options']
-    assert sent['mode'] == 'agent' and 'remote_write_url' not in sent
+    assert sent['vmagent'] == 'reuse' and sent['mode'] == 'agent' and sent['ksm'] == 'reuse'
+    assert sent['node_exporter'] == 'auto' and 'remote_write_url' not in sent
     assert 'image_pull_secret' not in sent
 
 
@@ -499,8 +502,7 @@ async def test_agent_only_mode_sends_no_remote_write_and_full_needs_write_url(tm
     ({**OPTIONS, 'namespace': 'Bad_NS'}, '命名空间'), ({**OPTIONS, 'namespace': 'a' * 64}, '命名空间'),
     ({**OPTIONS, 'aliases': 'prod'}, '别名'), ({**OPTIONS, 'aliases': ['a'] * 21}, '别名'),
     ({**OPTIONS, 'aliases': ['x' * 101]}, '别名'), ({**OPTIONS, 'aliases': ['line\nbreak']}, '别名'),
-    ({**OPTIONS, 'mode': 'all'}, '安装方式'), ({**OPTIONS, 'ksm': 'yes'}, 'kube-state-metrics'),
-    ({**OPTIONS, 'node_exporter': 'skip'}, 'node-exporter'),
+    ({**OPTIONS, 'vmagent': 'auto'}, 'vmagent'),
 ])
 async def test_invalid_options_are_rejected_without_changing_state(tmp_path, options, field):
     k8s = AgentKubernetes(tmp_path)
@@ -517,14 +519,15 @@ async def test_invalid_options_are_rejected_without_changing_state(tmp_path, opt
 
 
 def test_option_defaults_and_normalization_follow_master_rules():
-    defaults = {'namespace': 'kubedoor', 'mode': 'full'}
+    defaults = {'namespace': 'kubedoor', 'vmagent': 'install'}
     result = normalize_options({'env': ' prod_1-a ', 'aliases': None}, defaults, 'https://vm/api/v1/write')
-    assert result == {'env': 'prod_1-a', 'aliases': [], 'namespace': 'kubedoor', 'mode': 'full', 'ksm': 'auto', 'node_exporter': 'auto'}
+    assert result == {'env': 'prod_1-a', 'aliases': [], 'namespace': 'kubedoor', 'vmagent': 'install',
+                      'mode': 'full', 'ksm': 'install', 'node_exporter': 'auto'}
     with pytest.raises(SetupError):
-        normalize_options({'env': 'a', 'namespace': 'agent-ns', 'mode': 'agent', 'ksm': 'reuse'}, defaults, '')
+        normalize_options({'env': 'a', 'namespace': 'agent-ns', 'vmagent': 'reuse'}, defaults, '')
     with pytest.raises(SetupError):
         normalize_options({'env': 'a'}, defaults, '')
-    assert normalize_options({'env': 'a'}, {'namespace': 'kubedoor', 'mode': 'agent'}, '')['namespace'] == 'kubedoor'
+    assert normalize_options({'env': 'a'}, {'namespace': 'kubedoor', 'vmagent': 'reuse'}, '')['namespace'] == 'kubedoor'
 
 
 @pytest.mark.asyncio
@@ -774,7 +777,7 @@ async def test_runner_asks_about_agent_after_final_checks(monkeypatch):
     assert not runner.finalized
     state = repo.state
     assert state['phase'] == 'agent' and state['step'] == 6
-    assert state['agent']['status'] == 'choice' and state['agent']['defaults']['mode'] == 'full'
+    assert state['agent']['status'] == 'choice' and state['agent']['defaults']['vmagent'] == 'install'
     assert all(row['status'] == 'ready' for row in state['services'])
     cleanup = next(row for row in state['checks'] if row['name'] == 'cleanup')
     assert cleanup['status'] == 'pending' and 'Agent' in cleanup['message']

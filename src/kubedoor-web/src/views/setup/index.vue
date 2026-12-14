@@ -1823,51 +1823,33 @@ onBeforeUnmount(() => {
                         </p>
                       </div>
                       <div>
-                        <label for="agent-mode">安装方式</label
-                        ><select id="agent-mode" v-model="agentForm.mode">
-                          <option value="full">完整安装（推荐）</option>
-                          <option value="agent">仅安装 kubedoor-agent</option>
+                        <label for="agent-vmagent">vmagent</label
+                        ><select id="agent-vmagent" v-model="agentForm.vmagent">
+                          <option value="install" :disabled="!metrics.write_url">
+                            安装（推荐）
+                          </option>
+                          <option value="reuse">
+                            不安装，用已有的 Prometheus / vmagent
+                          </option>
                         </select>
                         <p class="field-hint">
-                          {{
-                            agentForm.mode === "full"
-                              ? "安装 kubedoor-agent 和指标采集组件，vmagent 把指标直接写入第 3 步的远程写地址。"
-                              : "不安装采集组件，用已有的 Prometheus / vmagent 采集指标，它们的 external_labels 下要有上面的键值对。"
-                          }}
+                          安装 vmagent 时会一起安装 kube-state-metrics（固定在
+                          kubedoor 命名空间，抓取任务也写死
+                          kubedoor）；不安装 vmagent 时不安装 kube-state-metrics。
                         </p>
                       </div>
-                      <template v-if="agentForm.mode === 'full'">
-                        <div>
-                          <label for="agent-ksm">kube-state-metrics</label
-                          ><select id="agent-ksm" v-model="agentForm.ksm">
-                            <option value="auto">自动检测（推荐）</option>
-                            <option value="install">安装</option>
-                            <option value="reuse">不安装</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label for="agent-node-exporter">node-exporter</label
-                          ><select
-                            id="agent-node-exporter"
-                            v-model="agentForm.node_exporter"
-                          >
-                            <option value="auto">自动检测（推荐）</option>
-                            <option value="install">安装</option>
-                            <option value="reuse">不安装</option>
-                          </select>
-                        </div>
-                        <!-- 自动检测的说明和「Agent管理 → 安装 Agent」对话框（workbench/install-utils 的 AUTO_DETECT_HINT）一致，改规则时两处一起改 -->
-                        <p class="field-hint full">
-                          自动检测：kube-state-metrics 看集群里有没有带
-                          app.kubernetes.io/name=kube-state-metrics 标签、端口
-                          8080 的 Service；node-exporter 看是不是每个 Linux
-                          节点上都有使用主机网络、声明 9100 端口的运行中
-                          Pod。有就复用，没有就安装；node-exporter
-                          只有部分节点有时检测不通过（再装会端口冲突）。不安装：vmagent
-                          抓集群里已有的，检测时确认存在。安装 node-exporter
-                          需要主机网络和特权容器权限。
+                      <div>
+                        <label for="agent-node-exporter">node-exporter</label
+                        ><input
+                          id="agent-node-exporter"
+                          value="自动检测"
+                          disabled
+                        />
+                        <p class="field-hint">
+                          每个 Linux 节点都有使用主机网络、9100
+                          端口的运行中 Pod 就不安装，否则安装；只有部分节点有会检测不通过（再装会端口冲突）。
                         </p>
-                      </template>
+                      </div>
                     </div>
                   </fieldset>
                 </div>
@@ -1876,7 +1858,7 @@ onBeforeUnmount(() => {
                   <p>
                     选择安装时，安装服务会用引导阶段授予的临时集群权限在本集群创建
                     Agent{{
-                      agentForm.install && agentForm.mode === "full"
+                      agentForm.install && agentForm.vmagent === "install"
                         ? " 和指标采集组件"
                         : ""
                     }}，安装完成后撤销这些权限。{{

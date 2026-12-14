@@ -12,14 +12,15 @@ import hashlib
 
 import yaml
 
+from agent_install import bundle
+
 NAMESPACE = 'kubedoor'
 CONFIGMAP = 'vmagent-jobs'
 COMMON_KEY = 'common.yml'
 CLUSTER_KEY = 'cluster.yml'
-# 安装清单 20-vmagent.yaml 里自带的抓取任务：这些仍由安装 / 修复维护，不能在这里覆盖
-RESERVED_JOBS = frozenset({
-    'vmagent', 'k8s-node-exporter', 'k8s-kubelet', 'k8s-cadvisor', 'kube-state-metrics', 'k8s-pods-jvm',
-})
+# 安装清单 20-vmagent.yaml 里自带的抓取任务：这些仍由安装 / 修复维护，不能在这里覆盖。
+# 从模板里取，模板以后加 / 改内置任务时这里自动跟着变。
+RESERVED_JOBS = frozenset(job['job_name'] for job in bundle.builtin_scrape_configs())
 MAX_JOBS_BYTES = 256 * 1024  # 单个文件 256 KiB，两个文件加起来不超过 ConfigMap 的 1 MiB 上限
 MAX_JOBS = 200
 EMPTY = '[]\n'
@@ -109,6 +110,11 @@ def digest(text):
     return hashlib.sha256(canonical(text).encode('utf-8')).hexdigest()[:16]
 
 
+def digest_text(text):
+    """任意文本（例如完整的 scrape.yml）的摘要，用于判断内置任务是否和最近一次下发一致。"""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
+
+
 def render_configmap(common, cluster, namespace=NAMESPACE):
     """master 下发给 Agent 的 ConfigMap；Agent 只负责写进集群和确保 vmagent 能加载。"""
     return {
@@ -128,6 +134,11 @@ def render_configmap(common, cluster, namespace=NAMESPACE):
     }
 
 
+def builtin_yaml():
+    """安装模板里的内置任务，给页面只读展示。"""
+    return yaml.safe_dump(bundle.builtin_scrape_configs(), allow_unicode=True, sort_keys=False)
+
+
 def state(row):
     """库里的行（或 None）→ {'common', 'clusters', 'pushed'}；忽略格式不对的旧值。"""
     raw = row.get('value') if isinstance(row, dict) and isinstance(row.get('value'), dict) else {}
@@ -144,12 +155,19 @@ def state(row):
     }
 
 
-def cluster_status(current, env):
-    """某个集群最近一次下发的内容和当前配置是否一致。"""
+def cluster_status(current, env, builtin_digest=None):
+    """某个集群最近一次下发的内容和当前配置是否一致。
+
+    builtin_digest 是当前 master 按这个集群的安装参数渲染出的内置 scrape.yml 摘要；没有传（或这个集群
+    从来没下发过内置任务）时 builtin_synced 为 False。
+    """
     entry = current['pushed'].get(env)
     return {
         'common_synced': bool(entry and entry.get('common') == digest(current['common'])),
         'cluster_synced': bool(entry and entry.get('cluster') == digest(current['clusters'].get(env, ''))),
+        'builtin_synced': bool(entry and builtin_digest and entry.get('builtin') == builtin_digest),
         'pushed_at': entry.get('at') if entry else None,
         'pushed_by': entry.get('by') if entry else None,
+        'builtin_pushed_at': entry.get('builtin_at') if entry else None,
+        'builtin_pushed_by': entry.get('builtin_by') if entry else None,
     }
