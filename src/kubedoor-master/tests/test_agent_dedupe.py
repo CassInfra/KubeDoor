@@ -187,6 +187,33 @@ def test_choose_leaves_single_sided_duplicates_to_the_user():
     assert not deletions and 'kubedoor 命名空间里有 2 套' in skipped[0]['reason']
 
 
+def test_foreign_deletes_all_collectors_outside_kubedoor():
+    found = found_of(
+        workload('Deployment', 'kubedoor', 'vmagent'),
+        workload('StatefulSet', 'monitoring', 'prometheus-k8s'),
+        workload('Deployment', 'ops-monit', 'vmagent'),
+        workload('DaemonSet', 'ops-monit', 'prometheus-node-exporter', spec=node_exporter_spec()),
+        workload('Deployment', 'ops-monit', 'kube-state-metrics'),
+        workload('Deployment', 'old', 'kubedoor-agent'),
+        workload('Deployment', 'argo', 'vmagent',
+                 metadata={'annotations': {'argocd.argoproj.io/tracking-id': 'x'}}),
+        workload('Deployment', 'helm', 'kube-state-metrics',
+                 metadata={'annotations': {'meta.helm.sh/release-name': 'monit'}}))
+    deletions, skipped, warnings = dedupe.foreign(found)
+    assert {(component, dedupe.where(item)) for component, item in deletions} == {
+        ('prometheus', 'monitoring/prometheus-k8s'),
+        ('vmagent', 'ops-monit/vmagent'),
+        ('node-exporter', 'ops-monit/prometheus-node-exporter'),
+        ('kube-state-metrics', 'ops-monit/kube-state-metrics'),
+        ('kube-state-metrics', 'helm/kube-state-metrics')}
+    assert {item['namespace'] for item in skipped} == {'argo'}
+    assert any('Helm release「monit」' in text for text in warnings)
+    # kubedoor 里的、kubedoor-agent 都不删
+    assert not any(component == 'kubedoor-agent' for component, _ in deletions)
+    assert not any(component == 'vmagent' and dedupe.where(item) == 'kubedoor/vmagent'
+                   for component, item in deletions)
+
+
 def namespace_state(workloads, services=(), pods=(), cronjobs=(), configmaps=None, serviceaccounts=None):
     return {'workloads': list(workloads), 'services': list(services), 'pods': list(pods), 'cronjobs': cronjobs,
             'configmaps': configmaps or {}, 'serviceaccounts': serviceaccounts or {}}
@@ -434,6 +461,39 @@ async def test_dedupe_others_checks_then_deletes_only_what_was_confirmed(dedupin
     assert config_item['backup_name'] == backup['backup']
     [(args, kwargs)] = [record for record in records if record[0][1] == 'agent.components.dedupe']
     assert kwargs['target'] == 'others' and 'ops-monit/Deployment/vmagent' in kwargs['detail']['deleted']
+
+
+@pytest.mark.asyncio
+async def test_foreign_checks_and_deletes_all_outside_kubedoor(deduping, monkeypatch):
+    service, cluster, _, _ = deduping
+    cluster.put(workload('StatefulSet', 'monitoring', 'prometheus-k8s'))
+    cluster.put(make_service('monitoring', 'prometheus-k8s', {'app': 'prometheus-k8s'}))
+    plan = await run_dedupe(service, monkeypatch, 'foreign')
+    assert plan['dry_run'] and cluster.deleted == []
+    assert {(item['namespace'], item['kind'], item['name']) for item in plan['items']} == {
+        ('monitoring', 'StatefulSet', 'prometheus-k8s'),
+        ('monitoring', 'Service', 'prometheus-k8s'),
+        ('ops-monit', 'Deployment', 'vmagent'), ('ops-monit', 'Service', 'vmagent'),
+        ('ops-monit', 'ConfigMap', 'vmagent-config'),
+        ('ops-monit', 'Deployment', 'kube-state-metrics'), ('ops-monit', 'Service', 'kube-state-metrics'),
+        ('ops-monit', 'DaemonSet', 'prometheus-node-exporter')}
+    assert plan['actions'] == []
+    # kubedoor 里的 vmagent 还在：不提示「清理后没有采集」
+    assert not any('不再有 KubeDoor 的采集' in text for text in plan['warnings'])
+    done = await run_dedupe(service, monkeypatch, 'foreign', dry_run=False,
+                            confirm=[item['uid'] for item in plan['items']])
+    assert all(item['state'] == 'deleted' for item in done['items'])
+    assert ('kubedoor', 'Deployment', 'vmagent') in cluster.objects
+    assert ('monitoring', 'StatefulSet', 'prometheus-k8s') not in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_foreign_with_no_outside_components_returns_empty(deduping, monkeypatch):
+    service, cluster, _, _ = deduping
+    for key in [key for key in cluster.objects if key[0] != 'kubedoor']:
+        cluster.objects.pop(key)
+    plan = await run_dedupe(service, monkeypatch, 'foreign')
+    assert plan['items'] == [] and '没有需要清理的非 kubedoor 组件' in plan['summary']
 
 
 @pytest.mark.asyncio

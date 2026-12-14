@@ -1824,6 +1824,38 @@ test("清理重复组件：按组件检查结果判断重复、生成摘要和�
   );
 });
 
+test("非 kubedoor 组件：判断集群、摘要和跳过原因", () => {
+  const foreign = componentSummary("prod", [
+    componentRow("kubedoor-agent", 1),
+    componentRow("vmagent", 2, ["kubedoor", "monitoring"]),
+    componentRow("kube-state-metrics", 1, ["ops"]),
+    componentRow("node-exporter", 1, ["kubedoor"])
+  ]);
+  assert.deepEqual(
+    componentUtils.foreignNamespaces(foreign),
+    ["monitoring", "ops"]
+  );
+  assert.equal(componentUtils.hasForeignComponents(foreign), true);
+  assert.equal(
+    componentUtils.foreignSummary(foreign),
+    "vmagent（monitoring）、ksm（ops）"
+  );
+  assert.equal(componentUtils.foreignSkipReason(foreign), "");
+
+  const clean = componentSummary("clean", [
+    componentRow("vmagent", 1, ["kubedoor"])
+  ]);
+  assert.equal(componentUtils.hasForeignComponents(clean), false);
+  assert.equal(
+    componentUtils.foreignSkipReason(clean),
+    "没有非 kubedoor 命名空间的采集组件，跳过"
+  );
+  assert.match(
+    componentUtils.foreignSkipReason(undefined),
+    /还没有组件检查结果/
+  );
+});
+
 test("清理重复组件：资源说明、Helm、状态标签和检查 / 清理结果的汇总", () => {
   // 工作负载自己不写「属于」；ConfigMap 先备份，执行后显示备份名
   assert.deepEqual(componentUtils.dedupeItemNotes(dedupeItem()), []);
@@ -1986,7 +2018,7 @@ test("清理重复组件接口：检查不带 confirm，清理带上核对过的
   });
 });
 
-function mountDedupe(t, rows, components, api) {
+function mountDedupe(t, rows, components, api, extra = {}) {
   const component = compile(
     "../src/views/workbench/AgentDedupeDialog.vue",
     {
@@ -2015,7 +2047,8 @@ function mountDedupe(t, rows, components, api) {
     modelValue: true,
     rows,
     components,
-    onChanged: envs => events.changed.push(envs)
+    onChanged: envs => events.changed.push(envs),
+    ...extra
   };
   const vnode = h(dialog, props);
   renderer.render(vnode, container);
@@ -2042,6 +2075,62 @@ const DEDUPE_ROWS = [
   { key: "clean", online: true },
   { key: "unknown", online: true }
 ];
+
+test("清理非 kubedoor 组件弹框：默认 foreign 范围，只检查有非 kubedoor 组件的集群", async t => {
+  const calls = [];
+  const api = {
+    dedupeComponents: async (env, scope, dryRun, confirm) => {
+      calls.push({ env, scope, dryRun, confirm });
+      return dedupeResult(env, {
+        scope,
+        items: [
+          dedupeItem({
+            component: "node-exporter",
+            namespace: "monitoring",
+            kind: "DaemonSet",
+            name: "prometheus-node-exporter",
+            uid: "uid-node",
+            workload: "DaemonSet/prometheus-node-exporter"
+          })
+        ]
+      });
+    }
+  };
+  const { vm } = mountDedupe(
+    t,
+    DEDUPE_ROWS,
+    DEDUPE_COMPONENTS,
+    api,
+    { initialScope: "foreign" }
+  );
+  await flush();
+  assert.equal(vm.scope, "foreign");
+  assert.deepEqual(
+    vm.skippedEntries.map(entry => entry.env),
+    ["clean", "unknown"]
+  );
+  assert.deepEqual(
+    vm.activeViews.map(row => [row.entry.env, row.duplicates]),
+    [
+      ["prod-a", "非 kubedoor：vmagent（monitoring）、ksm（monitoring）"],
+      ["prod-b", "非 kubedoor：node-exporter（monitoring）"]
+    ]
+  );
+  assert.equal(
+    vm.overview,
+    "共 4 个集群：2 个有非 kubedoor 组件，2 个跳过"
+  );
+  await vm.check();
+  assert.deepEqual(
+    calls.map(call => [call.env, call.scope, call.dryRun]),
+    [
+      ["prod-a", "foreign", true],
+      ["prod-b", "foreign", true]
+    ]
+  );
+  assert.equal(vm.entries[0].phase, "checked");
+  assert.equal(vm.plannedTotal, 2);
+});
 
 test("清理重复组件弹框：没有重复组件的集群跳过，选范围后检查、核对确认再清理", async t => {
   const calls = [];

@@ -31,6 +31,16 @@
               label="仅看组件异常"
               :disabled="componentLoadingAll"
             />
+            <el-tooltip
+              content="只显示在非 kubedoor 命名空间里存在 Prometheus / vmagent / kube-state-metrics / node-exporter 的集群"
+              placement="top"
+            >
+              <el-checkbox
+                v-model="onlyForeignComponents"
+                label="仅看非 kubedoor 组件"
+                :disabled="componentLoadingAll"
+              />
+            </el-tooltip>
           </el-form-item>
 
           <!-- 勾选后出现:批量更新 / 批量重启选中的 agent -->
@@ -65,6 +75,23 @@
                   @click="openDedupe"
                 >
                   清理重复组件 ({{ selectedRows.length }})
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-tooltip
+              v-if="isAdmin"
+              :disabled="!foreignCleanupDisabledReason"
+              :content="foreignCleanupDisabledReason"
+              placement="bottom"
+            >
+              <span class="batch-dedupe">
+                <el-button
+                  type="danger"
+                  plain
+                  :disabled="!!foreignCleanupDisabledReason"
+                  @click="openForeignCleanup(selectedRows)"
+                >
+                  清理非 kubedoor 组件 ({{ selectedRows.length }})
                 </el-button>
               </span>
             </el-tooltip>
@@ -360,6 +387,21 @@
                           {{ componentCheckedAt(scope.row.key) }}
                         </span>
                         <el-button
+                          v-if="isAdmin && hasForeignComponents(componentData[scope.row.key])"
+                          link
+                          type="danger"
+                          size="small"
+                          :disabled="
+                            componentLoadingAll ||
+                            !aiAvailable ||
+                            aiPermission !== 'admin'
+                          "
+                          :title="foreignSummary(componentData[scope.row.key])"
+                          @click="openForeignCleanup([scope.row])"
+                        >
+                          清理非 kubedoor 组件
+                        </el-button>
+                        <el-button
                           v-if="isAdmin"
                           link
                           type="primary"
@@ -548,6 +590,7 @@
         v-model="dedupeDialogVisible"
         :rows="dedupeTargets"
         :components="componentData"
+        :initial-scope="dedupeInitialScope"
         @changed="dedupeChanged"
       />
 
@@ -839,7 +882,7 @@ import {
   type AgentComponentSummary,
   type AgentOpResult
 } from "@/api/workbench";
-import { agentInstallApi } from "@/api/agent-install";
+import { agentInstallApi, type DedupeScope } from "@/api/agent-install";
 
 import { getPromNamespace } from "@/api/monit";
 
@@ -856,8 +899,10 @@ import {
   componentChips,
   componentIssueCount as countComponentIssues,
   componentLabel,
+  foreignSummary,
   hasComponentIssue,
-  hasDuplicateComponents
+  hasDuplicateComponents,
+  hasForeignComponents
 } from "./component-utils";
 import {
   cachedComponents,
@@ -931,6 +976,7 @@ async function batchRepairChanged() {
 const dedupeDialogMounted = ref(false);
 const dedupeDialogVisible = ref(false);
 const dedupeTargets = ref<AgentData[]>([]);
+const dedupeInitialScope = ref<DedupeScope | "">("");
 /** 「清理重复组件」按钮为什么不能点；空串表示能点 */
 const dedupeDisabledReason = computed(() => {
   if (!aiAvailable.value)
@@ -948,6 +994,32 @@ const dedupeDisabledReason = computed(() => {
 function openDedupe() {
   if (!selectedRows.value.length || dedupeDisabledReason.value) return;
   dedupeTargets.value = [...selectedRows.value];
+  dedupeInitialScope.value = "";
+  dedupeDialogMounted.value = true;
+  dedupeDialogVisible.value = true;
+}
+/** 「清理非 kubedoor 组件」按钮为什么不能点；空串表示能点 */
+const foreignCleanupDisabledReason = computed(() => {
+  if (!aiAvailable.value)
+    return "AI 服务未启用或无法连接：清理要用各集群保存的 AI Kubeconfig 连接集群";
+  if (aiPermission.value !== "admin") return "没有管理 AI Kubeconfig 的权限";
+  if (componentLoadingAll.value) return "正在检查组件，稍后再试";
+  if (
+    !selectedRows.value.some(row =>
+      hasForeignComponents(componentData.value[row.key])
+    )
+  )
+    return "勾选的集群里没有非 kubedoor 命名空间的采集组件（按「组件」列的检查结果）";
+  return "";
+});
+/** 打开清理非 kubedoor 组件的弹框；rows 传勾选的集群，组件弹层里传单个集群 */
+function openForeignCleanup(rows: AgentData[]) {
+  if (!aiAvailable.value || aiPermission.value !== "admin") return;
+  if (componentLoadingAll.value) return;
+  if (!rows.some(row => hasForeignComponents(componentData.value[row.key])))
+    return;
+  dedupeTargets.value = [...rows];
+  dedupeInitialScope.value = "foreign";
   dedupeDialogMounted.value = true;
   dedupeDialogVisible.value = true;
 }
@@ -1031,6 +1103,7 @@ const searchForm = reactive({
 const tableData = ref<AgentData[]>([]);
 const loading = ref(false);
 const onlyComponentIssues = ref(false);
+const onlyForeignComponents = ref(false);
 
 // ---- 组件列：表格加载后批量检查，弹层里可以单独重新检查 ----
 const componentData = ref<Record<string, AgentComponentSummary>>({});
@@ -1058,6 +1131,11 @@ const filteredTableData = computed(() => {
   if (onlyComponentIssues.value) {
     rows = rows.filter(item =>
       hasComponentIssue(componentData.value[item.key])
+    );
+  }
+  if (onlyForeignComponents.value) {
+    rows = rows.filter(item =>
+      hasForeignComponents(componentData.value[item.key])
     );
   }
   return rows;

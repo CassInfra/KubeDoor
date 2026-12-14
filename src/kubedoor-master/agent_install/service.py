@@ -866,7 +866,8 @@ class Service:
         """
         env = repair_target(env)
         if scope not in dedupe.SCOPES:
-            raise InstallError('清理范围只能是 kubedoor（kubedoor 命名空间里的）或 others（其他命名空间里的）')
+            raise InstallError('清理范围只能是 kubedoor（kubedoor 命名空间里的）、others（其他命名空间里的重复组件）'
+                              '或 foreign（所有非 kubedoor 命名空间里的采集组件）')
         if not dry_run and (not isinstance(confirm, list) or not confirm
                             or not all(isinstance(uid, str) and uid for uid in confirm)):
             raise InstallError('请先检查，并确认要删除的资源')
@@ -893,6 +894,8 @@ class Service:
 
     async def dedupe_plan(self, kube, env, scope):
         """连着目标集群算出清理计划：{'items', 'skipped', 'warnings', 'actions', 'follow'}（follow 是删除之后要做的事）"""
+        if scope == 'foreign':
+            return await self.foreign_plan(kube, env)
         workloads = []
         for version, kind, plural in dedupe.WORKLOADS:
             for obj in await kube.list(f'/apis/{version}/{plural}'):
@@ -928,6 +931,31 @@ class Service:
                                 '修复时请把采集组件里的 vmagent 改成不安装')
         actions, follow = dedupe.follow_up(scope, deletions, found, ksm_services, pin, saved)
         return {'items': items, 'skipped': skipped, 'warnings': warnings + notes, 'actions': actions, 'follow': follow}
+
+    async def foreign_plan(self, kube, env):
+        """清理非 kubedoor 命名空间里的采集组件：Prometheus、vmagent、kube-state-metrics、node-exporter。
+
+        不要求 kubedoor 里有对应组件，也不做「不删最后一套」的保护（用户明确要清理集群里原有的监控栈）。
+        和 dedupe_plan 一样只删工作负载和只有它在用的 Service、ConfigMap；ConfigMap 先备份。
+        清理后 kubedoor 里没有采集时只提醒，不阻止。
+        """
+        workloads = []
+        for version, kind, plural in dedupe.WORKLOADS:
+            for obj in await kube.list(f'/apis/{version}/{plural}'):
+                obj.update(apiVersion=version, kind=kind)
+                workloads.append(obj)
+        found = dedupe.locate(workloads)
+        deletions, skipped, warnings = dedupe.foreign(found)
+        namespaces = {}
+        for namespace in sorted({workload['metadata']['namespace'] for _, workload in deletions}):
+            deleting = [workload for _, workload in deletions if workload['metadata']['namespace'] == namespace]
+            namespaces[namespace] = await self.namespace_state(kube, namespace, deleting, workloads, 'others')
+        items, notes = dedupe.resources('others', deletions, namespaces)
+        if not dedupe.sides(found, 'vmagent')[0] and not dedupe.sides(found, 'prometheus')[0]:
+            warnings.append('kubedoor 命名空间里没有 vmagent / Prometheus：清理后这个集群不再有 KubeDoor 的采集，'
+                            '监控页面会没有数据；要恢复请用「修复」安装 vmagent')
+        return {'items': items, 'skipped': skipped, 'warnings': warnings + notes, 'actions': [],
+                'follow': {'repin': None, 'options': {}}}
 
     async def namespace_state(self, kube, namespace, deleting, workloads, scope):
         """判断「只有它在用」要看的东西：同命名空间的其他工作负载、Service、Pod、CronJob，
@@ -1038,7 +1066,8 @@ class Service:
             actions.append(action)
         plan['actions'] = actions
         failed = [entry for entry in run if entry['state'] == 'failed']
-        audit.record_bg(username, 'agent.components.dedupe', env=env, target=scope,
+        audit.record_bg(username, 'agent.components.foreign' if scope == 'foreign' else 'agent.components.dedupe',
+                        env=env, target=scope,
                         success=not failed and all(action['state'] == 'done' for action in actions),
                         detail={'scope': scope,
                                 'deleted': [f'{e["namespace"]}/{e["kind"]}/{e["name"]}' for e in run if e['state'] == 'deleted'],

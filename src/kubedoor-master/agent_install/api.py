@@ -163,7 +163,8 @@ async def components_cleanup(request):
 
 @endpoint
 async def components_dedupe(request):
-    """清理重复组件（Agent 管理页批量操作）：scope 为 kubedoor（删 kubedoor 命名空间里的）或 others（删其他命名空间里的）。
+    """清理组件（Agent 管理页批量操作）：scope 为 kubedoor（删 kubedoor 命名空间里的）、
+    others（删其他命名空间里的重复组件）或 foreign（删所有非 kubedoor 命名空间里的采集组件）。
 
     dry_run（默认）只列计划；页面确认后传 dry_run=false 和 confirm（检查结果里要删的资源 uid）才真删。
     """

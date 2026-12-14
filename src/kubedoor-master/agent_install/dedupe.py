@@ -2,12 +2,15 @@
 
 范围（scope）：
 - kubedoor：删 kubedoor 命名空间里的那套（KubeDoor 安装器装的），留其他命名空间里已有的；
-- others：删其他命名空间里的，留 kubedoor 里的。
+- others：删其他命名空间里的，留 kubedoor 里的（只处理两边都有的重复组件）；
+- foreign：删所有非 kubedoor 命名空间里的采集组件（Prometheus、vmagent、kube-state-metrics、node-exporter），
+  不管 kubedoor 里有没有对应的；用于一键清理集群里原有的监控栈。
 
-只处理 vmagent、kube-state-metrics、node-exporter，而且两边都有才算重复，永远不删最后一套；kubedoor-agent 的重复、
-Prometheus 服务端只提示不处理。删一套 = 工作负载 + 只有它在用的 Service、ConfigMap（ConfigMap 先备份）；kubedoor 里
-安装器建的 ServiceAccount 一起删，其他命名空间的 ServiceAccount、RBAC、Secret、PVC 都不动。operator（ownerReferences）、
-集群插件管理器、Argo CD、Flux 管理的跳过（删了会被重建或同步回来）；Helm 装的照删，提示下次 helm upgrade 会装回来。
+kubedoor / others 只处理 vmagent、kube-state-metrics、node-exporter，而且两边都有才算重复，永远不删最后一套；
+kubedoor-agent 的重复、Prometheus 服务端只提示不处理。foreign 处理 Prometheus 服务端和三个采集组件。
+删一套 = 工作负载 + 只有它在用的 Service、ConfigMap（ConfigMap 先备份）；kubedoor 里安装器建的 ServiceAccount
+一起删，其他命名空间的 ServiceAccount、RBAC、Secret、PVC 都不动。operator（ownerReferences）、集群插件管理器、
+Argo CD、Flux 管理的跳过（删了会被重建或同步回来）；Helm 装的照删，提示下次 helm upgrade 会装回来。
 
 这里只放纯函数（输入是从集群列出来的对象）；连接集群、执行删除在 service.Service.dedupe_components。
 """
@@ -17,8 +20,10 @@ import yaml
 from . import health
 from .bundle import AGENT_NAMESPACE, KSM_PORT, pin_ksm_job
 
-SCOPES = ('kubedoor', 'others')
+SCOPES = ('kubedoor', 'others', 'foreign')
 COMPONENTS = ('vmagent', 'kube-state-metrics', 'node-exporter')
+# foreign 范围处理的采集组件：多一个 Prometheus 服务端（按名字认，exporter / operator / alertmanager 之类不算）
+FOREIGN_COMPONENTS = ('prometheus',) + COMPONENTS
 # 列工作负载：(apiVersion, kind, 复数)
 WORKLOADS = (('apps/v1', 'Deployment', 'deployments'), ('apps/v1', 'DaemonSet', 'daemonsets'),
              ('apps/v1', 'StatefulSet', 'statefulsets'))
@@ -195,6 +200,29 @@ def uncovered(daemonsets, pods, linux_nodes):
 
 def names_of(workloads):
     return '、'.join(where(workload) for workload in workloads)
+
+
+def foreign(found):
+    """非 kubedoor 命名空间里的采集组件（Prometheus / vmagent / kube-state-metrics / node-exporter）。
+
+    返回 (deletions, skipped, warnings)：operator / 集群插件 / Argo CD / Flux 管理的跳过并说明；
+    Helm 装的照删并提醒下次 helm upgrade 会装回来。kubedoor-agent 不在处理范围内。
+    """
+    deletions, skipped, warnings = [], [], []
+    helm_noted = set()
+    for component in FOREIGN_COMPONENTS:
+        for workload in sides(found, component)[1]:
+            manager, detail = managed_by(workload)
+            if manager in SKIP_MANAGERS:
+                skipped.append({'component': component, 'namespace': meta(workload).get('namespace', ''),
+                                'workload': ref(workload), 'reason': SKIP_MANAGERS[manager].format(detail)})
+                continue
+            deletions.append((component, workload))
+            if manager == 'helm' and (meta(workload).get('namespace'), detail) not in helm_noted:
+                helm_noted.add((meta(workload).get('namespace'), detail))
+                warnings.append(f'{where(workload)} 是 Helm release「{detail}」装的：下次 helm upgrade 会装回来，'
+                                f'建议用 helm uninstall 卸载')
+    return deletions, skipped, warnings
 
 
 def choose(scope, found, *, ksm_services=(), node_pods=(), linux_nodes=(), tag=''):
@@ -443,7 +471,8 @@ def result(env, scope, dry_run, plan, backups=(), stale=()):
     if dry_run:
         configs = sum(1 for entry in items if entry['backup'])
         summary = (f'将删除 {len(items)} 个资源' + (f'（其中 {configs} 个 ConfigMap 先备份）' if configs else '') + '。'
-                   if items else '没有需要清理的重复组件。')
+                   if items else ('没有需要清理的非 kubedoor 组件。' if scope == 'foreign'
+                                  else '没有需要清理的重复组件。'))
     else:
         count = {state: sum(1 for entry in items if entry['state'] == state) for state in ('deleted', 'failed', 'skipped')}
         summary = (f'已删除 {count["deleted"]} 个资源' + (f'，备份 {len(backups)} 个 ConfigMap' if backups else '')

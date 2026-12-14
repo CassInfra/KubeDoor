@@ -21,7 +21,9 @@ import {
   dedupeSkipReason,
   dedupeStaleText,
   dedupeStateType,
-  duplicateSummary
+  duplicateSummary,
+  foreignSkipReason,
+  foreignSummary
 } from "./component-utils";
 
 /**
@@ -67,8 +69,10 @@ const visible = defineModel<boolean>({ default: false });
 const props = defineProps<{
   /** 勾选的集群（打开时固定下来） */
   rows: Array<{ key: string; online: boolean }>;
-  /** 各集群「组件」列的检查结果：按它判断有没有重复组件，没有的不发请求 */
+  /** 各集群「组件」列的检查结果：按它判断有没有要清理的组件，没有的不发请求 */
   components: Record<string, AgentComponentSummary | undefined>;
+  /** 打开时默认选中的范围；「清理非 kubedoor 组件」入口传 foreign */
+  initialScope?: DedupeScope | "";
 }>();
 /** 清理过的集群（不管成功与否）：页面要重新检查它们的组件 */
 const emit = defineEmits<{ changed: [envs: string[]] }>();
@@ -87,10 +91,16 @@ const cleaned = new Set<string>();
 const busy = computed(() => checking.value || running.value);
 
 function skipReasonOf(env: string) {
-  return dedupeSkipReason(props.components[env]);
+  return scope.value === "foreign"
+    ? foreignSkipReason(props.components[env])
+    : dedupeSkipReason(props.components[env]);
 }
 
 function duplicateText(env: string) {
+  if (scope.value === "foreign") {
+    const text = foreignSummary(props.components[env]);
+    return text ? `非 kubedoor：${text}` : "";
+  }
   const text = duplicateSummary(props.components[env]);
   return text ? `重复：${text}` : "";
 }
@@ -166,7 +176,8 @@ const overview = computed(() => {
       (checking.value ? "（检查中）" : "")
     );
   }
-  return `共 ${total} 个集群：${total - skipped} 个有重复组件${skippedText}`;
+  const kind = scope.value === "foreign" ? "非 kubedoor 组件" : "重复组件";
+  return `共 ${total} 个集群：${total - skipped} 个有${kind}${skippedText}`;
 });
 
 function phaseTag(entry: DedupeEntry): { type: DedupeTagType; text: string } {
@@ -229,7 +240,7 @@ watch(
     // 关闭（或重新打开）前清理过的集群，让页面刷新组件列
     flushCleaned();
     if (!open) return;
-    scope.value = "";
+    scope.value = props.initialScope || "";
     entries.value = props.rows.map(row => ({
       env: row.key,
       phase: "idle",
@@ -270,7 +281,7 @@ async function runQueue(
   );
 }
 
-/** 检查：只对有重复组件的集群发 dry_run，列出要删的资源 */
+/** 检查：只对当前范围有要清理组件的集群发 dry_run，列出要删的资源 */
 async function check() {
   if (!scope.value || busy.value) return;
   const current = generation;
@@ -349,7 +360,7 @@ async function start() {
 <template>
   <el-dialog
     v-model="visible"
-    title="清理重复组件"
+    :title="scope === 'foreign' ? '清理非 kubedoor 组件' : '清理重复组件'"
     width="min(980px, 96vw)"
     top="5vh"
     append-to-body
@@ -382,15 +393,31 @@ async function start() {
           CD / Flux 管理的会跳过。
         </div>
       </el-radio>
+      <el-radio value="foreign">
+        <div class="dedupe-scope__title">
+          清理非 kubedoor 命名空间的全部采集组件
+        </div>
+        <div class="dedupe-scope__desc">
+          删除所有非 kubedoor 命名空间里的 Prometheus、vmagent、kube-state-metrics、node-exporter
+          （Deployment / DaemonSet / StatefulSet），以及只给它们用的 Service、ConfigMap；ConfigMap
+          删除前先备份。不要求 kubedoor 里有对应组件；Helm 装的也会删（下次 helm upgrade
+          会装回来），operator / 集群插件 / Argo CD / Flux 管理的会跳过。
+        </div>
+      </el-radio>
     </el-radio-group>
     <ul class="dedupe-rules">
-      <li>
+      <li v-if="scope === 'foreign'">
+        只处理 Prometheus、vmagent、kube-state-metrics、node-exporter；kubedoor-agent
+        不处理。
+      </li>
+      <li v-else>
         只处理 vmagent、kube-state-metrics、node-exporter；kubedoor-agent
         的重复和 Prometheus 只提示、不处理。
       </li>
       <li>
         删除工作负载和只给它用的 Service、ConfigMap；ConfigMap
         删除前先备份到同一命名空间（kubedoor-backup-configmap-&lt;名称&gt;-&lt;时间&gt;）。
+        ServiceAccount、RBAC、Secret、PVC 不动。
       </li>
     </ul>
 

@@ -186,16 +186,17 @@ export interface ComponentCleanupResult {
 }
 
 /**
- * 「清理重复组件」的范围：kubedoor 删除 KubeDoor 安装的那套（kubedoor 命名空间）、保留其他命名空间的；
- * others 删除其他命名空间里的、保留 KubeDoor 安装的
+ * 「清理组件」的范围：kubedoor 删除 KubeDoor 安装的那套（kubedoor 命名空间）、保留其他命名空间的；
+ * others 删除其他命名空间里的重复组件、保留 KubeDoor 安装的；
+ * foreign 删除所有非 kubedoor 命名空间里的采集组件（Prometheus / vmagent / ksm / node-exporter）
  */
-export type DedupeScope = "kubedoor" | "others";
+export type DedupeScope = "kubedoor" | "others" | "foreign";
 /** planned：检查列出的、待删除；deleted / failed / skipped：执行之后的结果 */
 export type DedupeState = "planned" | "deleted" | "failed" | "skipped";
 
 /** 「清理重复组件」要删 / 已删的一个资源 */
 export interface DedupeItem {
-  /** vmagent / kube-state-metrics / node-exporter */
+  /** vmagent / kube-state-metrics / node-exporter / prometheus */
   component: string;
   namespace: string;
   /** Deployment / DaemonSet / StatefulSet / Service / ConfigMap / ServiceAccount */
@@ -367,8 +368,9 @@ export const agentInstallApi = {
       dry_run: dryRun
     }),
   /**
-   * 清理重复组件：dryRun=true 只检查、列出要删的资源；dryRun=false 时 confirm 必填，
-   * 是检查结果里 state=planned 的 uid（服务端重新检查，只删 confirm 里的）
+   * 清理组件：dryRun=true 只检查、列出要删的资源；dryRun=false 时 confirm 必填，
+   * 是检查结果里 state=planned 的 uid（服务端重新检查，只删 confirm 里的）。
+   * scope=kubedoor / others 清理重复组件；scope=foreign 清理所有非 kubedoor 命名空间里的采集组件
    */
   dedupeComponents: (
     env: string,

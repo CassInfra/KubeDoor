@@ -22,8 +22,17 @@ export const COMPONENT_LABELS: Record<string, string> = {
   "kubedoor-agent": "agent",
   vmagent: "vmagent",
   "kube-state-metrics": "ksm",
-  "node-exporter": "node-exporter"
+  "node-exporter": "node-exporter",
+  prometheus: "prometheus"
 };
+
+/** 非 kubedoor 命名空间里要清理的采集组件；Prometheus 服务端并按 vmagent 那一行显示 */
+export const FOREIGN_COMPONENTS = [
+  "vmagent",
+  "kube-state-metrics",
+  "node-exporter",
+  "prometheus"
+];
 
 export function componentLabel(name: string): string {
   return COMPONENT_LABELS[name] || name;
@@ -101,6 +110,57 @@ export function duplicateSummary(summary?: AgentComponentSummary): string {
   return duplicateComponents(summary)
     .map(row => `${componentLabel(row.name)} ×${row.workloads}`)
     .join("、");
+}
+
+/** 这个集群在非 kubedoor 命名空间里有哪些采集组件（按命名空间去重、排序） */
+export function foreignNamespaces(
+  summary?: AgentComponentSummary
+): string[] {
+  if (!summary || !Array.isArray(summary.components)) return [];
+  const namespaces = new Set<string>();
+  for (const row of summary.components) {
+    if (!FOREIGN_COMPONENTS.includes(row.name)) continue;
+    for (const namespace of row.namespaces) {
+      if (namespace !== CLEANUP_NAMESPACE) namespaces.add(namespace);
+    }
+  }
+  return [...namespaces].sort();
+}
+
+export function hasForeignComponents(
+  summary?: AgentComponentSummary
+): boolean {
+  return foreignNamespaces(summary).length > 0;
+}
+
+/** 非 kubedoor 组件摘要，例如「vmagent（monitoring）、ksm（ops）」 */
+export function foreignSummary(summary?: AgentComponentSummary): string {
+  if (!summary || !Array.isArray(summary.components)) return "";
+  return summary.components
+    .filter(row => FOREIGN_COMPONENTS.includes(row.name))
+    .map(row => {
+      const namespaces = row.namespaces.filter(
+        namespace => namespace !== CLEANUP_NAMESPACE
+      );
+      return namespaces.length
+        ? `${componentLabel(row.name)}（${namespaces.join("、")}）`
+        : "";
+    })
+    .filter(Boolean)
+    .join("、");
+}
+
+/** 「清理非 kubedoor 组件」里这个集群为什么跳过（不发请求）；空串表示有要清理的组件，要检查 */
+export function foreignSkipReason(
+  summary?: AgentComponentSummary
+): string {
+  if (!summary) return "还没有组件检查结果，跳过（可先点「检查组件」）";
+  if (summary.status === "skipped") return "Agent 离线，跳过";
+  if (!Array.isArray(summary.components) || !summary.components.length)
+    return `组件检查没有结果（${summary.summary || "检查失败"}），跳过`;
+  return hasForeignComponents(summary)
+    ? ""
+    : "没有非 kubedoor 命名空间的采集组件，跳过";
 }
 
 /** 「清理重复组件」里这个集群为什么跳过（不发请求）；空串表示有重复组件，要检查 */

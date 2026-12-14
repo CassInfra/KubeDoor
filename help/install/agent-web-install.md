@@ -150,6 +150,14 @@ Agent 管理页版本号菜单里新增「删除安装记录」（仅系统管�
   - KubeDoor 的 vmagent 正在抓的那套 kube-state-metrics 被删时，改成抓留下的那套（vmagent-config 先备份），并重启 vmagent；
   - 删了 kubedoor 里的组件时，同步修改这个集群上次安装的采集选项（vmagent 改为不安装，kube-state-metrics、node-exporter 改为自动检测），以后修复不会再装回来。
 
+### 清理非 kubedoor 命名空间的采集组件
+
+组件列弹层里（单个集群）或勾选集群后的「清理非 kubedoor 组件」按钮：删除所有非 kubedoor 命名空间里的 Prometheus、vmagent、kube-state-metrics、node-exporter（Deployment / DaemonSet / StatefulSet），以及只给它们用的 Service、ConfigMap。不要求 kubedoor 里有对应组件；ConfigMap 先备份；ServiceAccount、RBAC、Secret、PVC 不动。operator / 集群插件 / Argo CD / Flux 管理的跳过，Helm 装的照删并提示。清理后 kubedoor 里没有 vmagent / Prometheus 时会提醒监控没有数据。
+
+「仅看非 kubedoor 组件」勾选项：只显示组件列里存在非 kubedoor 命名空间采集组件的集群。
+
+接口同 `POST /api/admin/agent-installations/components/dedupe`，`scope=foreign`；`dry_run` 默认只检查，执行时带 `confirm`（要删资源的 uid 列表）。连接集群用的是保存的 AI Kubeconfig，先核对连的确实是这个集群；记审计 `agent.components.foreign`。
+
 ## 2. 只填一个 master 地址
 
 **用户只配置一个 KubeDoor 连接地址，系统即可生成控制连接；vmagent 直连通用配置里的时序库。** VictoriaMetrics 在 `deploy/victoria-metrics/` 独立部署，或使用已有时序库。
