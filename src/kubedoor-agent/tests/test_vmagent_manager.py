@@ -108,12 +108,30 @@ def test_deployment_patch_is_none_when_already_configured():
     assert vm._deployment_patch(deployment(volume=True, mount=True, check_arg=True)) is None
 
 
-def test_deployment_patch_rejects_same_name_volume_with_other_source():
+def test_deployment_patch_overwrites_same_name_volume_with_other_source():
     deploy = deployment()
     deploy['spec']['template']['spec']['volumes'].append(
         {'name': 'vmagent-jobs', 'emptyDir': {}})
-    with pytest.raises(vm.JobsError, match='同名卷'):
-        vm._deployment_patch(deploy)
+    patch = vm._deployment_patch(deploy)
+    spec = patch['spec']['template']['spec']
+    volume = spec['volumes'][0]
+    assert volume['name'] == 'vmagent-jobs'
+    assert volume['configMap'] == {'name': 'vmagent-jobs', 'items': None, 'defaultMode': None,
+                                   'optional': None}
+    assert volume['emptyDir'] is None and volume['secret'] is None
+    assert spec['containers'][0]['volumeMounts'] == [
+        {'name': 'vmagent-jobs', 'mountPath': '/config/jobs', 'readOnly': True}]
+
+
+def test_deployment_patch_overwrites_conflicting_volume_and_clears_subpath():
+    deploy = deployment(mount=True)
+    deploy['spec']['template']['spec']['volumes'].append(
+        {'name': 'vmagent-jobs', 'emptyDir': {}})
+    deploy['spec']['template']['spec']['containers'][0]['volumeMounts'][-1]['subPath'] = 'jobs'
+    patch = vm._deployment_patch(deploy)
+    mount = patch['spec']['template']['spec']['containers'][0]['volumeMounts'][0]
+    assert mount == {'name': 'vmagent-jobs', 'mountPath': '/config/jobs', 'readOnly': True,
+                     'subPath': None}
 
 
 def test_deployment_patch_replaces_mount_at_same_path():
@@ -171,6 +189,24 @@ async def test_old_install_is_upgraded_and_restarted():
     deploy_patch = v1.patch_namespaced_deployment.await_args.kwargs['body']
     assert deploy_patch['spec']['template']['metadata']['annotations']['kubectl.kubernetes.io/restartedAt']
     assert deploy_patch['spec']['template']['spec']['volumes'][0]['name'] == 'vmagent-jobs'
+
+
+@pytest.mark.asyncio
+async def test_conflicting_volume_is_auto_fixed_and_restarted():
+    deploy = deployment()
+    deploy['spec']['template']['spec']['volumes'].append(
+        {'name': 'vmagent-jobs', 'emptyDir': {}})
+    v1, core = apis(deploy=deploy)
+    response = await vm.apply_jobs(v1, core, FakeRequest({'configmap': configmap()}))
+    assert response.status == 200, body(response)
+    data = body(response)['data']
+    assert data['restarted'] is True and '已覆盖同名卷 vmagent-jobs' in data['message']
+    patch = v1.patch_namespaced_deployment.await_args.kwargs['body']
+    volume = patch['spec']['template']['spec']['volumes'][0]
+    assert volume['name'] == 'vmagent-jobs' and volume['configMap']['name'] == 'vmagent-jobs'
+    assert volume['emptyDir'] is None
+    mount = patch['spec']['template']['spec']['containers'][0]['volumeMounts'][0]
+    assert mount['name'] == 'vmagent-jobs' and mount['mountPath'] == '/config/jobs'
 
 
 @pytest.mark.asyncio

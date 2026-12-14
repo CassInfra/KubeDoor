@@ -250,6 +250,7 @@ vmagent 统一安装在 `kubedoor` 命名空间。除安装清单里的 6 个内
 - 只管理 `scrape_configs`（抓取任务）：每项至少有 `job_name`，同一个集群里公共任务和独立任务的 `job_name` 不能重复，也不能和内置任务重名；不支持 `global`、`remote_write` 等其他配置。
 - 保存只写控制端（`auth_settings` 的 `vmagent_jobs`），点「下发」才经 Agent 更新目标集群的 `vmagent-jobs` ConfigMap。下发公共任务可以选择多个集群；离线的集群会报错，明确「不安装 vmagent」的集群会跳过。
 - 安装模板里 `scrape.yml` 通过 `scrape_config_files: [/config/jobs/*.yml]` 加载这两个文件，并给 vmagent 加了 `-promscrape.configCheckInterval=30s`，所以只更新 ConfigMap 时不用重启，约 1 分钟内自动加载。旧安装（模板里还没有这些）第一次下发时，Agent 会自动补上 `scrape_config_files`、挂载和参数，并重启一次 vmagent。
+- 如果 vmagent Deployment 里已有同名卷 `vmagent-jobs`，但来源不是 `vmagent-jobs` ConfigMap，Agent 会直接把该卷的来源覆盖为 `vmagent-jobs` ConfigMap（清掉原来的 emptyDir / secret / 其它 ConfigMap 等来源），改好 `/config/jobs` 挂载并重启 vmagent；下发结果里会说明已覆盖。这个卷如果还被别的容器使用，也会一起变成这个 ConfigMap。
 - 抓取任务里如果需要账号密码，建议用 `password_file` / `bearer_token_file` 引用集群里的 Secret，不要直接写明文口令；Agent 日志不记录下发的 ConfigMap 原文。
 - 「下发状态」按最近一次下发的内容摘要判断是否同步；在集群里直接改过 ConfigMap 时这里看不出来，重新下发即可覆盖。状态页支持勾选多个集群，批量下发内置 / 公共 / 独立任务；单集群的三个操作都是按钮。
 - 修复 / 重装 Agent 时会保留集群里已有的 `vmagent-jobs` 内容，不会被模板里的空配置覆盖；清理 vmagent 组件时会一起删除。

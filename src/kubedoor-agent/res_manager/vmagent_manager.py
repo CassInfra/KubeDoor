@@ -6,6 +6,8 @@ vmagent-jobs ConfigMap 经 Agent 传到这里：
 - 旧安装的 vmagent-config 里没有 scrape_config_files 时补上，vmagent 才会读 /config/jobs/*.yml；
 - 旧安装的 vmagent Deployment 没挂载 vmagent-jobs、没开 -promscrape.configCheckInterval 时补上并重启；
   新安装的模板已经带了这些，之后只更新 ConfigMap，vmagent 每 30 秒自动加载，不用重启。
+- 如果已有同名卷 vmagent-jobs 但不是 vmagent-jobs ConfigMap，直接把它的 source 覆盖为
+  vmagent-jobs ConfigMap（其它 source 字段清掉），并重启 vmagent。
 没有 vmagent Deployment（这个集群选的是不安装 vmagent）时返回 skipped，master 据此显示「已跳过」。
 """
 
@@ -23,6 +25,14 @@ CONFIGMAP = 'vmagent-jobs'
 VMAGENT_DEPLOYMENT = 'vmagent'
 VOLUME = 'vmagent-jobs'
 MOUNT_PATH = '/config/jobs'
+# 同名卷被别的来源占用时，覆盖为 vmagent-jobs ConfigMap 前需要清掉的其它 volume source
+VOLUME_SOURCE_FIELDS = (
+    'hostPath', 'emptyDir', 'gcePersistentDisk', 'awsElasticBlockStore', 'gitRepo', 'secret', 'nfs',
+    'iscsi', 'glusterfs', 'persistentVolumeClaim', 'rbd', 'flexVolume', 'cinder', 'cephfs',
+    'flocker', 'downwardAPI', 'fc', 'azureFile', 'configMap', 'vsphereVolume', 'quobyte',
+    'azureDisk', 'photonPersistentDisk', 'projected', 'portworxVolume', 'scaleIO', 'storageos',
+    'csi', 'ephemeral', 'image',
+)
 SCRAPE_FILE = '/config/jobs/*.yml'
 CHECK_INTERVAL = '30s'
 CHECK_ARG = f'-promscrape.configCheckInterval={CHECK_INTERVAL}'
@@ -152,6 +162,22 @@ def _scrape_patch(configmap):
     return {'data': {'scrape.yml': yaml.safe_dump(scrape, allow_unicode=True, sort_keys=False)}}
 
 
+def _jobs_configmap_volume(volume):
+    """这个卷是不是 KubeDoor 的 vmagent-jobs ConfigMap。"""
+    return (isinstance(volume, dict) and set(volume) - {'name'} == {'configMap'}
+            and (volume.get('configMap') or {}).get('name') == CONFIGMAP)
+
+
+def _jobs_volume_patch():
+    """把同名卷覆盖成 vmagent-jobs ConfigMap；其它 source 置 null 由 strategic merge 删除。"""
+    volume = {'name': VOLUME, 'configMap': {'name': CONFIGMAP, 'items': None, 'defaultMode': None,
+                                            'optional': None}}
+    for key in VOLUME_SOURCE_FIELDS:
+        if key != 'configMap':
+            volume[key] = None
+    return volume
+
+
 def _deployment_patch(deployment):
     """vmagent Deployment 缺挂载 / 自动加载参数时返回 strategic merge patch；不缺返回 None。"""
     spec = (((deployment or {}).get('spec') or {}).get('template') or {}).get('spec') or {}
@@ -161,19 +187,25 @@ def _deployment_patch(deployment):
     if container is None:
         raise JobsError(f'vmagent Deployment 里没有名为 {VMAGENT_DEPLOYMENT} 的容器')
     volume = next((item for item in volumes if item.get('name') == VOLUME), None)
-    if volume is not None and (set(volume) - {'name'} != {'configMap'}
-                               or (volume.get('configMap') or {}).get('name') != CONFIGMAP):
-        raise JobsError(f'vmagent Deployment 里已有同名卷 {VOLUME}，但不是 ConfigMap {CONFIGMAP}，请手动处理')
-    volume_patch = None if volume is not None else {
-        'name': VOLUME, 'configMap': {'name': CONFIGMAP}}
+    if volume is None:
+        volume_patch = {'name': VOLUME, 'configMap': {'name': CONFIGMAP}}
+    elif _jobs_configmap_volume(volume):
+        volume_patch = None
+    else:
+        # 用户要求直接覆盖同名卷：把其它 source 清掉，改成 vmagent-jobs ConfigMap
+        volume_patch = _jobs_volume_patch()
 
     mounts = container.get('volumeMounts') or []
     mount = next((item for item in mounts if item.get('mountPath') == MOUNT_PATH), None)
     mount_patch = None
     if mount is None:
         mount_patch = {'name': VOLUME, 'mountPath': MOUNT_PATH, 'readOnly': True}
-    elif mount.get('name') != VOLUME:
+    elif mount.get('name') != VOLUME or 'subPath' in mount or 'subPathExpr' in mount:
         mount_patch = {'name': VOLUME, 'mountPath': MOUNT_PATH, 'readOnly': True}
+        if 'subPath' in mount:
+            mount_patch['subPath'] = None
+        if 'subPathExpr' in mount:
+            mount_patch['subPathExpr'] = None
 
     args = list(container.get('args') or [])
     args_changed = False
@@ -238,6 +270,10 @@ async def apply_jobs(v1, core_v1, request: web.Request) -> web.Response:
         return web.json_response({'success': False,
                                   'error': f'读取 vmagent Deployment 失败（HTTP {exc.status}）'}, status=502)
     deployment = _to_dict(deployment)
+    deployment_spec = (((deployment or {}).get('spec') or {}).get('template') or {}).get('spec') or {}
+    jobs_volume = next((item for item in deployment_spec.get('volumes') or []
+                        if isinstance(item, dict) and item.get('name') == VOLUME), None)
+    volume_overwritten = bool(jobs_volume and not _jobs_configmap_volume(jobs_volume))
 
     try:
         config = await core_v1.read_namespaced_config_map(name='vmagent-config', namespace=namespace)
@@ -280,6 +316,8 @@ async def apply_jobs(v1, core_v1, request: web.Request) -> web.Response:
                                  status=502)
 
     message = '已写入集群，vmagent 会在约 1 分钟内自动加载' if not restarted else '已写入集群并重启 vmagent'
+    if volume_overwritten:
+        message += '（已覆盖同名卷 vmagent-jobs 的来源为 ConfigMap vmagent-jobs）'
     logger.info(f'vmagent 抓取任务已下发: {namespace}/{CONFIGMAP} {configmap}'
                 + ('，已更新 scrape.yml' if scrape_updated else '')
                 + ('，已重启 vmagent' if restarted else ''))
