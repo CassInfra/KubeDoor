@@ -97,7 +97,8 @@ def clean_url(value: str, *, credentials=False, base=False) -> str:
     return value
 
 
-def normalize_options(raw: dict, default: dict | None = None) -> dict:
+def normalize_options(raw: dict, default: dict | None = None, *, detected: bool = False) -> dict:
+    """校验安装参数。detected：raw 是预检检测过的计划，保留 node_exporter 的检测结果（见下面）。"""
     if not isinstance(raw, dict):
         raise ValueError("安装参数必须为对象")
     result = copy.deepcopy(default if default is not None else defaults())
@@ -132,7 +133,10 @@ def normalize_options(raw: dict, default: dict | None = None) -> dict:
     # 网页安装：KSM 跟随 vmagent，node-exporter 永远自动检测；旧脚本的 _legacy_components 保留独立开关
     if not result.get("_legacy_components"):
         result["ksm"] = "install" if result["vmagent"] == "install" else "reuse"
-        result["node_exporter"] = "auto"
+        # 页面提交的 node_exporter 不信任（用户填的 install / reuse 都不算），一律回到 auto，由预检检测。
+        # 预检检测过的计划（detected）里已经是 install / reuse：保留，否则检测出的「复用」会被冲回 auto、照装
+        if not detected or result["node_exporter"] not in ("install", "reuse"):
+            result["node_exporter"] = "auto"
     result["mode"] = "full" if result["vmagent"] == "install" else "agent"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", result["image_repo"]):
         raise ValueError("镜像仓库格式无效")
@@ -394,7 +398,8 @@ def installation_relabel(installation):
 
 
 def render_agent(options: dict, *, username: str, password: str) -> list[dict]:
-    options = normalize_options(options, default=options)
+    # 传进来的是预检检测过的计划：node-exporter 装不装按预检的结果，不再置回 auto
+    options = normalize_options(options, default=options, detected=True)
     if not options["env"] or not options["master_url"]:
         raise ValueError("集群标识和 KubeDoor 连接地址不能为空")
     if not username or not password:

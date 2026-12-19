@@ -140,6 +140,9 @@ class FakeCluster:
         self.endpoints = {}
         # 模拟字段由其它管理器拥有：不带 force 的服务端 apply 会 409
         self.field_manager_conflict = False
+        # 集群的节点和运行中的 Pod（node-exporter 自动检测用）；None 时用默认的一个节点 worker、没有 Pod
+        self.nodes = None
+        self.pods = None
 
     def __call__(self, parsed):
         assert parsed['config']['users'][0]['user']['token'] == 'private-kube-token'
@@ -182,7 +185,10 @@ class FakeCluster:
 
     async def list(self, path, params=None):
         if path == '/api/v1/nodes':
-            return [{'metadata': {'name': 'worker'}}]
+            return copy.deepcopy(self.nodes) if self.nodes is not None else [{'metadata': {'name': 'worker'}}]
+        if path == '/api/v1/pods':
+            assert params == {'fieldSelector': 'status.phase=Running'}
+            return copy.deepcopy(self.pods or [])
         if path == '/api/v1/services':
             assert params == {'labelSelector': 'app.kubernetes.io/name=kube-state-metrics'}
             return copy.deepcopy(self.services)
@@ -1323,6 +1329,187 @@ async def test_kube_state_metrics_follows_vmagent(environment):
     assert task['payload']['options']['ksm'] == 'reuse'
 
 
+# ---- node-exporter 自动检测：每个 Linux 节点上是不是已经有 node-exporter 在用主机网络监听 9100 ----
+
+def node(name, os='linux'):
+    return {'metadata': {'name': name, 'labels': {'kubernetes.io/os': os}}}
+
+
+def exporter_pod(name, node_name, *, host=True, ports=None, args=(), image='reg/node-exporter:v1.8.2',
+                 container='node-exporter', phase='Running'):
+    container_spec = {'name': container, 'image': image, 'args': list(args)}
+    if ports is not None:
+        container_spec['ports'] = [{'containerPort': port} for port in ports]
+    return {'metadata': {'name': name, 'namespace': 'monitoring'},
+            'spec': {'nodeName': node_name, 'hostNetwork': host, 'containers': [container_spec]},
+            'status': {'phase': phase}}
+
+
+@pytest.mark.parametrize('pod, expected', [
+    (exporter_pod('ne-abc', 'w1', ports=[9100]), 'declared'),
+    (exporter_pod('ne-abc', 'w1', ports=[80, 9100]), 'declared'),
+    # hostNetwork 下不写 ports 照样能监听，很多 chart 默认就不暴露 containerPort：按名字认
+    (exporter_pod('ne-abc', 'w1'), 'undeclared'),
+    (exporter_pod('my-pod-x7', 'w1', container='exporter', image='quay.io/prometheus/node-exporter:v1.8.2'), 'undeclared'),
+    (exporter_pod('p', 'w1', image='registry.local/team/node_exporter:1.7'), 'undeclared'),
+    (exporter_pod('p', 'w1', image='reg/node-exporter@sha256:abc'), 'undeclared'),
+    (exporter_pod('p', 'w1', container='NODE-EXPORTER', image='x'), 'undeclared'),
+    # 参数里指明了监听 9100：最可靠的那种
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--web.listen-address=:9100']), 'declared'),
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--web.listen-address=[::]:9100']), 'declared'),
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--path.procfs=/host/proc', '--web.listen-address=0.0.0.0:9100']), 'declared'),
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--web.listen-address :9100']), 'declared'),
+    # 监听的不是 9100：KubeDoor 的 vmagent 按「节点 IP:9100」抓，抓不到它，不算已有
+    (exporter_pod('ne-abc', 'w1', ports=[9101]), ''),
+    (exporter_pod('ne-abc', 'w1', ports=[80, 9101, 19000]), ''),
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--web.listen-address=:9101']), ''),
+    (exporter_pod('p', 'w1', container='c', image='x', args=['--web.listen-address=:91000']), ''),
+    # 不是主机网络：占用的是 Pod 自己的网络空间，和节点上的 9100 不冲突
+    (exporter_pod('ne-abc', 'w1', host=False, ports=[9100]), ''),
+    (exporter_pod('ne-abc', 'w1', host=False), ''),
+    # 名字、镜像都不像 node-exporter，也没声明 9100
+    (exporter_pod('my-app', 'w1', container='app', image='nginx:1'), ''),
+    # 声明了别的端口的 Pod 同时参数里写了 9100：按参数算
+    (exporter_pod('p', 'w1', container='c', image='x', ports=[8080], args=['--web.listen-address=:9100']), 'declared'),
+])
+def test_node_exporter_is_recognized_by_port_then_by_name(pod, expected):
+    assert module.node_exporter_kind(pod['spec'], module._node_exporter_named(pod)) == expected
+
+
+def test_node_exporter_coverage_counts_linux_nodes_only():
+    nodes = [node('w1'), node('w2'), node('w3'), node('win1', os='windows'), {'metadata': {'name': 'w4'}}]
+    pods = [
+        exporter_pod('declared', 'w1', ports=[9100]),
+        exporter_pod('by-name', 'w2'),
+        # w3 上声明了端口的 Pod 还没 Running；另一个是别的程序占着 9100
+        exporter_pod('not-running', 'w3', ports=[9100], phase='Pending'),
+        # w3 上是别的程序占着 9100：没声明端口、名字也不像 node-exporter，认不出来（装上去会和它冲突，预检看不到）
+        exporter_pod('other-thing', 'w3', container='sidecar', image='busybox'),
+        exporter_pod('windows', 'win1', ports=[9100]),
+        # 同一个节点上既有按名字认的、又有声明了端口的：按声明了的算
+        exporter_pod('by-name-2', 'w4'),
+        exporter_pod('declared-2', 'w4', ports=[9100]),
+    ]
+    assert module.node_exporter_coverage(nodes, pods) == {
+        'nodes': 4, 'covered': 3, 'undeclared': 1, 'missing': ['w3']}
+
+
+def test_node_exporter_coverage_with_no_linux_nodes():
+    assert module.node_exporter_coverage([node('win1', os='windows')], [exporter_pod('p', 'win1', ports=[9100])]) == {
+        'nodes': 0, 'covered': 0, 'undeclared': 0, 'missing': []}
+
+
+async def preflight_collectors(service, cluster, nodes, pods, **options):
+    service.clients.clear()
+    cluster.nodes, cluster.pods = nodes, pods
+    task = await service.inspect(CONFIG, 'admin')
+    task = await service.preflight(task['id'], 'production', {**task['payload']['options'], **PRESETS['full'], **options})
+    return task
+
+
+@pytest.mark.asyncio
+async def test_existing_node_exporter_without_declared_ports_is_reused(environment):
+    """原有的 node-exporter 没写 ports（hostNetwork 下照样监听 9100）：以前认不出来，装上去和它抢端口，
+    两套都起不来（线上 16 个节点 CrashLoop：listen tcp :9100: bind: address already in use）"""
+    service, cluster, _ = environment
+    nodes = [node('w1'), node('w2')]
+    pods = [exporter_pod('node-exporter-k2p9q', 'w1'), exporter_pod('node-exporter-8xj4m', 'w2')]
+    task = await preflight_collectors(service, cluster, nodes, pods)
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert workloads(task) == {'kubedoor-agent', 'vmagent', 'kube-state-metrics'}
+    assert module.unseal(task)['options']['node_exporter'] == 'reuse'
+    assert check(task, '采集组件')['message'] == (
+        'kube-state-metrics：安装；node-exporter：复用集群里已有的（2 个 Linux 节点上都发现了，'
+        '其中 2 个是按名字认的、没有声明端口）；vmagent：安装，写入通用配置里的远程写地址；抓取结果在安装后验证')
+
+
+@pytest.mark.asyncio
+async def test_mixed_node_exporters_are_all_reused(environment):
+    service, cluster, _ = environment
+    nodes = [node('w1'), node('w2'), node('w3')]
+    pods = [exporter_pod('helm-ne', 'w1', ports=[9100]), exporter_pod('ops-ne', 'w2'),
+            exporter_pod('custom', 'w3', container='exporter', image='harbor.local/mon/node-exporter:1.8')]
+    task = await preflight_collectors(service, cluster, nodes, pods)
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert 'node-exporter' not in workloads(task)
+    assert '2 个是按名字认的、没有声明端口' in check(task, '采集组件')['message']
+
+
+@pytest.mark.asyncio
+async def test_existing_node_exporter_on_declared_port_only_keeps_the_old_summary(environment):
+    """每个节点上的都声明了 9100：以前就能认出来，结果不变"""
+    service, cluster, _ = environment
+    task = await preflight_collectors(service, cluster, [node('w1')], [exporter_pod('ne', 'w1', ports=[9100])])
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert 'node-exporter' not in workloads(task)
+    assert '复用集群里已有的（1 个 Linux 节点上都发现了）' in check(task, '采集组件')['message']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pods', [
+    [],
+    # 只声明了 9101：vmagent 按 9100 抓不到它，不算已有
+    [exporter_pod('ne', 'w1', ports=[9101])],
+    # 不是主机网络
+    [exporter_pod('ne', 'w1', host=False, ports=[9100])],
+])
+async def test_node_exporter_is_installed_when_no_node_has_one(environment, pods):
+    service, cluster, _ = environment
+    task = await preflight_collectors(service, cluster, [node('w1')], pods)
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert 'node-exporter' in workloads(task)
+    assert module.unseal(task)['options']['node_exporter'] == 'install'
+    # 页面看到的还是「自动检测」，检测结果只在加密的计划里
+    assert task['payload']['options']['node_exporter'] == 'auto'
+    assert 'node-exporter：安装；' in check(task, '采集组件')['message']
+
+
+@pytest.mark.asyncio
+async def test_node_exporter_without_linux_nodes_is_installed(environment):
+    service, cluster, _ = environment
+    task = await preflight_collectors(service, cluster, [node('win1', os='windows')], [])
+    assert task['status'] == 'ready', task['payload']['checks']
+    assert 'node-exporter' in workloads(task)
+
+
+@pytest.mark.asyncio
+async def test_node_exporter_on_only_some_nodes_names_the_missing_ones(environment):
+    """只有部分节点有：装上去会和已有的抢 9100（两套都起不来），所以预检不通过，并说清是哪几个节点没有"""
+    service, cluster, _ = environment
+    nodes = [node('w1'), node('w2'), node('w3'), node('w4'), node('w5'), node('w6'), node('w7')]
+    pods = [exporter_pod('ne', 'w1', ports=[9100]), exporter_pod('ne', 'w2')]
+    task = await preflight_collectors(service, cluster, nodes, pods)
+    assert task['status'] == 'draft'
+    failed = check(task, '安装预检')
+    assert failed['status'] == 'error'
+    assert failed['message'] == ('只有部分节点上有 node-exporter（2/7 个 Linux 节点），w3、w4、w5、w6、w7 节点上没有发现，'
+                                 '自动安装会和已有的抢 9100 端口；请先把原有的 node-exporter 装到所有节点'
+                                 '（或在所有节点上去掉）后重新检测')
+    assert 'forceable' not in failed
+
+
+@pytest.mark.asyncio
+async def test_node_exporter_missing_on_few_nodes_lists_them_all(environment):
+    service, cluster, _ = environment
+    task = await preflight_collectors(service, cluster, [node('w1'), node('w2'), node('w3')],
+                                      [exporter_pod('ne', 'w1'), exporter_pod('ne', 'w2')])
+    failed = check(task, '安装预检')
+    assert '（2/3 个 Linux 节点），w3 节点上没有发现' in failed['message']
+    assert '等' not in failed['message']
+
+
+@pytest.mark.asyncio
+async def test_many_nodes_without_node_exporter_are_truncated_with_a_count(environment):
+    """没有的节点多于列出的上限：只列前几个，后面写一共多少个"""
+    service, cluster, _ = environment
+    nodes = [node(f'w{index}') for index in range(1, 9)]
+    task = await preflight_collectors(service, cluster, nodes, [exporter_pod('ne', 'w1')])
+    failed = check(task, '安装预检')
+    assert failed['status'] == 'error'
+    assert ('（1/8 个 Linux 节点），w2、w3、w4、w5、w6 等 7 个节点上没有发现' in failed['message'])
+    assert 'w7' not in failed['message'] and 'w8' not in failed['message']
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode, expected', [
     ('agent', {'kubedoor-agent', 'node-exporter'}),
@@ -1346,12 +1533,31 @@ def test_plans_saved_before_the_vmagent_option_render_the_same(mode, ksm, expect
     """本次改动前保存的安装计划没有 vmagent 这一项：按安装方式推，渲染结果和摘要都不变（不用重新检测）"""
     base = {**module.defaults({module.WRITE_KEY: WRITE_URL}), 'env': 'production',
             'master_url': 'https://kubedoor.example.test', 'installation_id': 'task-1'}
-    old = {key: value for key, value in base.items() if key != 'vmagent'} | {'mode': mode, 'ksm': ksm, 'node_exporter': ksm}
-    new = {**base, 'mode': mode, 'vmagent': expected, 'ksm': ksm if mode == 'full' else 'reuse',
-           'node_exporter': ksm if mode == 'full' else 'reuse'}
+    # node_exporter 两边都写 auto：没检测过的计划按安装处理（检测结果 install / reuse 见下一个用例）
+    old = {key: value for key, value in base.items() if key != 'vmagent'} | {'mode': mode, 'ksm': ksm, 'node_exporter': 'auto'}
+    new = {**base, 'mode': mode, 'vmagent': expected, 'ksm': ksm if mode == 'full' else 'reuse', 'node_exporter': 'auto'}
     assert module.installs_vmagent(old) is (expected == 'install')
     rendered = [module.render_agent(item, username='agent-1', password='secret-1') for item in (old, new)]
     assert rendered[0] == rendered[1]
+
+
+@pytest.mark.parametrize('node_exporter, installed', [('auto', True), ('install', True), ('reuse', False)])
+def test_render_keeps_the_detected_node_exporter_result(node_exporter, installed):
+    """预检检测出的 node-exporter 装不装，渲染时要认：以前 render_agent 重新规范化时把它置回 auto，
+    检测出「复用集群里已有的」也照样装，和原有的抢 9100 端口"""
+    options = {**module.defaults({module.WRITE_KEY: WRITE_URL}), 'env': 'production',
+               'master_url': 'https://kubedoor.example.test', 'vmagent': 'install', 'node_exporter': node_exporter}
+    names = {item['metadata']['name'] for item in module.render_agent(options, username='a', password='b')
+             if item['kind'] in ('Deployment', 'DaemonSet')}
+    assert ('node-exporter' in names) is installed
+    assert 'kube-state-metrics' in names and 'vmagent' in names
+
+
+def test_page_cannot_skip_node_exporter_by_sending_reuse():
+    """页面提交的 node_exporter 不信任：填 reuse / install 都回到 auto，由预检重新检测"""
+    base = module.defaults({module.WRITE_KEY: WRITE_URL})
+    for value in ('reuse', 'install', 'auto', 'anything'):
+        assert module.normalize_options({'env': 'x', 'node_exporter': value}, base)['node_exporter'] == 'auto'
 
 
 class LabelVM:

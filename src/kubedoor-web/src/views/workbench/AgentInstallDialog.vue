@@ -137,10 +137,13 @@ const missing = computed(() => missingSettings(settings.value));
 const labelPair = computed(() =>
   clusterLabelPair(settings.value?.prom_k8s_tag_key, options.env)
 );
+/** node-exporter 怎么认「节点上已经有」由控制端预检决定（规则见帮助文档「Agent 网页安装」），页面只说明结果 */
+const NODE_EXPORTER_HINT =
+  "node-exporter 自动检测：每个 Linux 节点上都有使用主机网络监听 9100 的就不安装，否则安装；只有部分节点有时检测不通过。";
 const collectorHint = computed(() =>
   options.vmagent === "install"
-    ? "安装 vmagent 时会一起安装 kube-state-metrics（固定在 kubedoor 命名空间，抓取任务也写死 kubedoor）；node-exporter 自动检测：每个 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就不安装，否则安装。"
-    : "不安装 vmagent 时不安装 kube-state-metrics，使用集群里已有的 Prometheus / vmagent 采集；node-exporter 自动检测：每个 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就不安装，否则安装。"
+    ? `安装 vmagent 时会一起安装 kube-state-metrics（固定在 kubedoor 命名空间，抓取任务也写死 kubedoor）；${NODE_EXPORTER_HINT}`
+    : `不安装 vmagent 时不安装 kube-state-metrics，使用集群里已有的 Prometheus / vmagent 采集；${NODE_EXPORTER_HINT}`
 );
 /** 这个集群在消息通知里已有的单独配置 */
 const existingChannel = computed(() => {

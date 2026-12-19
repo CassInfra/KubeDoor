@@ -21,7 +21,7 @@
 | --- | --- |
 | 集群唯一标识 | 根据 context 提供符合规则的建议值，允许修改，检查唯一性。对应现有 `K8S_NAME`，也是集群指标标签的值：安装的 vmagent 在 external_labels 里配置 `<集群指标标签 key>: <集群唯一标识>`，使用已有的 Prometheus / vmagent 时它们的 external_labels 下也要有这个键值对。对话框按通用配置的标签 key 和填写的标识显示实际的键值对，例如 `origin_prometheus: tx-flink-prod` |
 | vmagent | 「安装 / 不安装」。安装时把指标写入通用配置里的远程写地址，并一起安装 kube-state-metrics；不安装时用已有的 Prometheus / vmagent 采集。通用配置里没有远程写地址时不能安装 |
-| node-exporter | 只有自动检测：每个 Linux 节点都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；不单独选 |
+| node-exporter | 只有自动检测：每个 Linux 节点上都已经有 node-exporter（用主机网络监听 9100）就不安装，否则安装；不单独选 |
 | KubeDoor 连接地址 | 从通用配置的「KubeDoor 访问地址」自动带出，正常情况下不必修改，特殊网络可以直接改 |
 
 集群别名不在安装对话框里填写：装好后在 Agent 列表的「别名」列编辑（会和其它集群的名称、别名查重）。网页安装不会改动已有的别名，重装集群时保留。
@@ -30,8 +30,13 @@
 
 - kube-state-metrics 跟随 vmagent：装 vmagent 就一起装 `kubedoor/kube-state-metrics`；不装 vmagent 就不装 kube-state-metrics。页面不再单独选择 KSM。
 - vmagent 的 `kube-state-metrics` 抓取任务写死 `kubedoor` 命名空间和 `kube-state-metrics` Service，只抓 8080 端口（8081 是它自身的运行指标，不抓）；不再按集群里已有的 KSM 做检测或改抓。
-- node-exporter 永远自动检测：看每个 Linux 节点（`kubernetes.io/os=linux`，没有这个标签的也算）上有没有运行中、使用主机网络（`hostNetwork: true`）、容器声明了 9100 端口的 Pod。每个节点都有就复用；没有就安装（DaemonSet，主机网络 9100 端口）；只有部分节点有时检测不通过，提示先统一节点采集配置，因为再装一份会在这些节点上端口冲突。vmagent 都是按「节点 IP:9100」去抓。
-- 只看 Pod 声明的端口，不看名字：已有的 node-exporter 如果 Pod 里没声明 9100 端口，会被当成没有，给它的容器补上 `containerPort: 9100` 后再检测。
+- node-exporter 永远自动检测：看每个 Linux 节点（`kubernetes.io/os=linux`，没有这个标签的也算）上有没有运行中、使用主机网络（`hostNetwork: true`）的 node-exporter。每个节点都有就复用；都没有就安装（DaemonSet，主机网络 9100 端口）；只有部分节点有时检测不通过，并列出是哪几个节点上没有发现，因为再装一份会在这些节点上端口冲突（两套都起不来）。vmagent 都是按「节点 IP:9100」去抓。
+- 怎么认「节点上已经有 node-exporter」（只看 Pod 的 spec，预检是控制端经 API Server 做的，到不了节点的网络，没法直接探 9100 有没有人监听）。按顺序：
+  1. 使用主机网络，并且声明了 `containerPort: 9100`，或启动参数里 `--web.listen-address` 指向 9100：最可靠，一定是它。
+  2. 使用主机网络、什么端口都没声明，并且容器 / Pod / 镜像名里带 `node-exporter`：也认。`hostNetwork` 下不写 `ports` 照样能监听，prometheus-community 的 chart 默认就不暴露 containerPort；以前这种认不出来，会给每个节点再装一份，和原有的抢 9100 端口，两套都起不来（`listen tcp :9100: bind: address already in use`）。
+  3. 声明了端口但不是 9100（例如 9101）、或不使用主机网络：不算，照常安装。vmagent 按 9100 抓，认成「已有」会抓不到它。
+  预检的「采集组件」说明里会写认出来的节点数，其中几个是按第 2 条认的。按第 2 条认的有可能是别的端口：装了 vmagent 时，安装后会验证节点指标的抓取，抓不到时安装结果显示「指标采集验证未通过」并指出 `k8s-node-exporter`。这时按 [FAQ「节点上已经有 node-exporter（走 HTTPS 或端口不是 9100）」](../FAQ.md) 改 vmagent 的抓取端口。
+- 检测看不到节点上直接跑的 node-exporter 进程（不是 Pod，例如云厂商的主机监控）。这种情况下每个节点都没认出来，会照常安装并因为端口被占起不来；需要先处理掉节点上原有的进程，或者按上面的 FAQ 改 vmagent 的抓取端口后手动去掉 KubeDoor 的 node-exporter。
 - 「不安装 vmagent」时用已有的 Prometheus / vmagent 采集，不等待本次指标写入。检测会查时序库（通用配置的查询地址）最近一天有没有 `<集群指标标签 key>: <集群唯一标识>` 的数据。有就通过；没有时列出时序库里这个标签已有的值（方便发现拼写不一致），提醒在已有的 Prometheus / vmagent 的 external_labels 下配置这个键值对；没有查询地址、连不上、认证失败时也只是提醒。这几种情况都不挡安装：Agent 本身不依赖指标，可以装好以后再改采集配置。
 
 安装向导第 6 步（在本集群安装）的选项名称和这里一致（集群唯一标识；vmagent「安装 / 不安装」；node-exporter 自动检测）。装 vmagent 会一起安装 kube-state-metrics，不装 vmagent 时也不装 kube-state-metrics。

@@ -66,6 +66,8 @@ COLLECTOR_CHECK = '采集组件'
 METRICS_LABEL_CHECK = '时序库里的集群指标'
 # 预检说明里列出的时序库已有集群名个数
 SHOWN_CLUSTERS = 5
+# node-exporter 只在部分节点上有时，预检报错里最多列出的「没有的」节点名个数
+MISSING_NODES_SHOWN = 5
 # 修复：目标集群里现有 Agent 的配置（集群名在 PROM_K8S_TAG_VALUE），按它找 Agent 装在哪个命名空间
 AGENT_CONFIG = 'kubedoor-agent-config'
 REPAIR_CHECK = '现有 Agent'
@@ -163,14 +165,98 @@ def record_summary(record):
             'created_at': created.isoformat() if isinstance(created, datetime) else created}
 
 
-def collector_summary(options):
-    """预检「采集组件」的说明：KSM 跟随 vmagent；node-exporter 自动检测已换成安装或复用"""
+def collector_summary(options, coverage=None):
+    """预检「采集组件」的说明：KSM 跟随 vmagent；node-exporter 自动检测已换成安装或复用。
+
+    coverage：node_exporter_coverage 的结果，复用时用来说明每个节点都认出来了、是按什么认的。
+    """
     vmagent = installs_vmagent(options)
-    node_exporter = '复用集群里已有的' if options['node_exporter'] == 'reuse' else '安装'
+    node_text = '安装'
+    if options['node_exporter'] == 'reuse':
+        coverage = coverage or {}
+        node_text = f'复用集群里已有的（{coverage.get("nodes", 0)} 个 Linux 节点上都发现了'
+        if coverage.get('undeclared'):
+            node_text += f'，其中 {coverage["undeclared"]} 个是按名字认的、没有声明端口'
+        node_text += '）'
     parts = [f'kube-state-metrics：{"安装" if vmagent else "不安装（跟随 vmagent）"}',
-             f'node-exporter：{node_exporter}',
+             f'node-exporter：{node_text}',
              'vmagent：' + ('安装，写入通用配置里的远程写地址' if vmagent else '不安装，用已有的 Prometheus / vmagent 采集')]
     return '；'.join(parts) + ('；抓取结果在安装后验证' if vmagent else '')
+
+
+NODE_EXPORTER_PORT = 9100
+# node-exporter 的容器名、Pod 名、镜像名里都有这个词（kube-state-metrics / vmagent 等别的组件没有）
+NODE_EXPORTER_NAME = re.compile(r'node[-_]?exporter', re.I)
+# --web.listen-address=:9100 / [::]:9100 / 0.0.0.0:9100；不带 = 的写法（--web.listen-address :9100）由下一个参数给端口
+LISTEN_ADDRESS = re.compile(r'--web\.listen-address(?:=|\s+)(?:\[[^\]]*\]|[^:\s]+)?:' + str(NODE_EXPORTER_PORT) + r'(?:\s|$)')
+
+
+def _node_exporter_named(pod):
+    """Pod 名、容器名、镜像名里带 node-exporter（只用来认「没声明端口」的 Pod，所以要和端口规则分开）"""
+    meta = pod.get('metadata') or {}
+    if NODE_EXPORTER_NAME.search(meta.get('name') or ''):
+        return True
+    for container in (pod.get('spec') or {}).get('containers') or []:
+        if NODE_EXPORTER_NAME.search(container.get('name') or ''):
+            return True
+        # 镜像 registry/repo/node-exporter:v1.2.3，只看路径最后一段
+        image = container.get('image') or ''
+        if NODE_EXPORTER_NAME.search(image.rsplit('/', 1)[-1].split('@')[0]):
+            return True
+    return False
+
+
+def node_exporter_kind(spec, named):
+    """这个 Pod 算不算「节点上已有的 node-exporter」，按什么认的；不是返回空串。
+
+    KubeDoor 的 vmagent 按「节点 IP:9100」抓 node-exporter，所以要看的是它有没有用主机网络监听 9100：
+      declared        声明了 containerPort 9100，或参数里 --web.listen-address 指向 9100（最可靠）
+      undeclared      什么端口都没声明，但容器 / Pod / 镜像名叫 node-exporter。hostNetwork 下不写 ports
+                      照样能监听，prometheus-community 的 chart 默认就不暴露 containerPort：以前这种认不出来，
+                      装上去和已有的抢 9100，两个都起不来
+    只写了别的端口（9101 等）、或不是主机网络的，都不算：vmagent 按 9100 抓不到它。
+    named：调用方判断好的「是不是叫 node-exporter」（见 _node_exporter_named）
+    """
+    if not spec.get('hostNetwork'):
+        return ''
+    containers = spec.get('containers') or []
+    ports = [port.get('containerPort') for container in containers for port in container.get('ports') or []]
+    if NODE_EXPORTER_PORT in ports:
+        return 'declared'
+    args = [str(arg) for container in containers for arg in (container.get('args') or [])]
+    command = [str(arg) for container in containers for arg in (container.get('command') or [])]
+    if any(LISTEN_ADDRESS.search(arg) for arg in args + command):
+        return 'declared'
+    if not ports and named:
+        return 'undeclared'
+    return ''
+
+
+def node_exporter_coverage(nodes, pods):
+    """按 Pod 的 spec 判断每个 Linux 节点上是不是已经有 node-exporter。
+
+    返回 {'nodes': Linux 节点数, 'covered': 已有的节点数, 'undeclared': 按名字认出的节点数,
+          'missing': [没有的节点名, ...], 'partial': [部分节点已有时的提示, ...]}。
+    只读 Pod 的 spec 和 phase：预检是 master 经 API Server 做的，到不了节点的网络，
+    没法直接探 9100 有没有人监听；节点上直接跑的进程（不是 Pod）这里看不到，装上去会端口冲突。
+    """
+    linux = sorted(n['metadata']['name'] for n in nodes
+                   if (n['metadata'].get('labels') or {}).get('kubernetes.io/os', 'linux') == 'linux')
+    found = {}      # 节点名 -> 'declared' / 'undeclared'
+    for pod in pods:
+        if (pod.get('status') or {}).get('phase') != 'Running':
+            continue
+        spec = pod.get('spec') or {}
+        node = spec.get('nodeName')
+        if node not in linux:
+            continue
+        kind = node_exporter_kind(spec, _node_exporter_named(pod))
+        # 同一个节点上既有声明了端口的、又有没声明的，按声明了的算
+        if kind == 'declared' or (kind and node not in found):
+            found[node] = kind
+    missing = [node for node in linux if node not in found]
+    undeclared = sum(1 for kind in found.values() if kind == 'undeclared')
+    return {'nodes': len(linux), 'covered': len(found), 'undeclared': undeclared, 'missing': missing}
 
 
 async def metrics_label_check(options):
@@ -748,20 +834,28 @@ class Service:
 
     async def components(self, options, kube, checks):
         """采集组件：KSM 跟随 vmagent（装 vmagent 就装 KSM，不装就不装）；node-exporter 永远自动检测：
-        所有 Linux 节点都有使用主机网络、9100 端口的运行中 Pod 就复用，否则安装。"""
+        所有 Linux 节点都已经有 node-exporter 就复用，否则安装（怎么算「已有」见 node_exporter_kind）。"""
         vmagent = installs_vmagent(options)
         options['ksm'] = 'install' if vmagent else 'reuse'
         nodes = await kube.list('/api/v1/nodes')
         pods = await kube.list('/api/v1/pods', {'fieldSelector': 'status.phase=Running'})
-        covered = {p['spec'].get('nodeName') for p in pods if p['spec'].get('hostNetwork') and any(
-            port.get('containerPort') == 9100 for c in p['spec'].get('containers', []) for port in c.get('ports', []))}
-        needed = {n['metadata']['name'] for n in nodes
-                  if n['metadata'].get('labels', {}).get('kubernetes.io/os', 'linux') == 'linux'}
-        existing = bool(needed and needed <= covered)
-        if covered and not existing:
-            raise InstallError('部分节点已有 9100 采集器，自动安装可能冲突；请先统一节点采集配置')
+        coverage = node_exporter_coverage(nodes, pods)
+        # 没有 Linux 节点时按「没有」处理，和以前一样
+        existing = bool(coverage['nodes']) and not coverage['missing']
+        if coverage['covered'] and not existing:
+            # 装上去会和这些节点上已有的抢 9100，两个都起不来：说清是哪几个节点没有，让用户先把采集配置统一
+            shown = '、'.join(coverage['missing'][:MISSING_NODES_SHOWN])
+            if len(coverage['missing']) > MISSING_NODES_SHOWN:
+                # 「w2、w3、w4 等 7 个节点上没有发现」：后面是数量短语，不再加空格
+                shown = f'{shown} 等 {len(coverage["missing"])} 个节点上没有发现'
+            else:
+                shown = f'{shown} 节点上没有发现'
+            raise InstallError(f'只有部分节点上有 node-exporter（{coverage["covered"]}/{coverage["nodes"]} 个 Linux 节点），'
+                               f'{shown}，自动安装会和已有的抢 9100 端口；'
+                               '请先把原有的 node-exporter 装到所有节点（或在所有节点上去掉）后重新检测')
         options['node_exporter'] = 'reuse' if existing else 'install'
-        checks.append({'name': COLLECTOR_CHECK, 'status': 'success', 'message': collector_summary(options)})
+        checks.append({'name': COLLECTOR_CHECK, 'status': 'success',
+                       'message': collector_summary(options, coverage)})
 
     async def cleanup_components(self, env, username, components, dry_run=True):
         """清理 kubedoor 命名空间里安装器自己装的 vmagent / kube-state-metrics（Agent 管理页「组件」弹层里的清理）。

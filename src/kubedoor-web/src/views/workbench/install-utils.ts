@@ -66,11 +66,11 @@ export const COLLECTOR_CHOICES = {
 } as const;
 
 /**
- * node-exporter 自动检测：每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；
- * 只有部分节点有会检测不通过（再装会端口冲突）。
+ * node-exporter 自动检测：每个 Linux 节点上都有使用主机网络监听 9100 的就不安装，否则安装；
+ * 只有部分节点有会检测不通过并列出缺的节点（再装会端口冲突）。
  */
 export const AUTO_DETECT_HINT =
-  "node-exporter 自动检测：每个 Linux 节点上都有使用主机网络、声明 9100 端口的运行中 Pod 就不安装，否则安装；只有部分节点有会检测不通过（再装会端口冲突）。";
+  "node-exporter 自动检测：每个 Linux 节点上都有使用主机网络监听 9100 的就不安装，否则安装；只有部分节点有会检测不通过并列出缺的节点（再装会端口冲突）。";
 
 /** 集群唯一标识在 external_labels 里的键值对（key 是通用配置的集群指标标签 key），例如 origin_prometheus: prod-k8s */
 export function clusterLabelPair(
