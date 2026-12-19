@@ -1,9 +1,15 @@
 import asyncio
 import base64
 import copy
+import errno
 import json
+import re
+import ssl
 import struct
 import time
+from pathlib import Path
+from types import SimpleNamespace
+from yarl import URL
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -554,8 +560,12 @@ async def test_grafana_datasource_failure_shows_grafana_reason_without_passwords
 async def test_unreachable_time_series_is_reported():
     async with TestServer(web.Application()) as server:
         runner = metrics_runner(server)
-    with pytest.raises(SetupError, match='无法连接时序库远程写地址'):
+    with pytest.raises(SetupError) as caught:
         await runner.verify_metrics()
+    # 说清是什么原因连不上（连接超时 / 连接被拒绝，按平台而不同）；地址里的账号密码不能出现在报错里
+    message = caught.value.message
+    assert re.match(r'无法连接时序库远程(写|读)地址（.+），请检查集群到时序库的网络和证书$', message)
+    assert 'p@ss:w/rd' not in message and quote('p@ss:w/rd', safe='') not in message
 
 
 @pytest.mark.asyncio
@@ -666,6 +676,261 @@ async def test_external_url_ownership_checked_before_credentials_sent():
     assert 'json' not in runner.request.call_args.kwargs
 
 
+# ---------- 对外入口连不上：说清是哪一步、哪个地址、什么原因，并带上处理办法 ----------
+
+BASE = 'https://kd.example.com'
+CERT_DIR = Path(__file__).parent / 'fixtures' / 'tls'
+
+
+def unreachable(*, cause='连接超时：8 秒内没有连上', hints=('地址、端口写错了',), path='/setup-status.json'):
+    """模拟 request() 连不上：和真实代码一样带 cause / hints，probe 记下是哪一步。"""
+    async def failing(method, url, **kwargs):
+        if url.endswith(path):
+            raise ServiceCheckError(f'{cause}，请检查网络与服务状态', probe=f'{method} {url} → {cause}',
+                                    cause=cause, hints=list(hints))
+        return {'installation_id': ID} if url.endswith('/setup-status.json') else {'success': True, 'status': 'ok'}
+    return failing
+
+
+def connector_error(code, *, ssl=False, os_error=None):
+    """带指定 errno 的 aiohttp.ClientConnectorError。连接键只给异常对象会读的几个属性，不依赖 aiohttp 内部结构。"""
+    key = SimpleNamespace(host='kd.example.com', port=443, ssl=ssl)
+    return aiohttp.ClientConnectorError(key, os_error if os_error is not None else OSError(code, 'os error'))
+
+
+@pytest.mark.asyncio
+async def test_connect_failures_are_told_apart():
+    """用真实抛出来的异常逐类对：原因说得具体，办法照着原因给。"""
+
+    stalled = []
+    release = asyncio.Event()
+
+    async def stall(request):
+        # 连上了但一直不回，直到用例放行（TestServer 关闭时会取消 handler，不会拖住用例）
+        stalled.append(request.transport)
+        await release.wait()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get('/ok', lambda request: web.Response())
+    app.router.add_get('/stall', stall)
+
+    async def fails(session, url):
+        with pytest.raises((aiohttp.ClientError, asyncio.TimeoutError)) as caught:
+            async with session.get(url) as response:
+                await response.read()
+        return module.connect_failure(caught.value, connect_timeout=2, total_timeout=6)
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=2)) as session:
+        # 自签证书的 HTTPS：证书验证失败
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERT_DIR / 'cert.pem', CERT_DIR / 'key.pem')
+        tls = await asyncio.start_server(lambda reader, writer: writer.close(), '127.0.0.1', 0, ssl=context)
+        port = tls.sockets[0].getsockname()[1]
+        try:
+            cause, hints = await fails(session, f'https://127.0.0.1:{port}/ok')
+        finally:
+            tls.close()
+            await tls.wait_closed()
+        assert cause.startswith('证书验证失败：') and 'certificate verify failed' in cause
+        assert 'http:// 地址完成安装' in hints[0]
+
+        # 连上了但对方不回：响应超时，秒数用会话实际设的
+        async with TestServer(app) as server:
+            cause, hints = await fails(session, f'http://{server.host}:{server.port}/stall')
+            assert stalled, '对方应该已经收到连接'
+        assert cause == '响应超时：6 秒内没有返回' and '稍后重试' in hints[0]
+
+    # 对方是明文 HTTP、地址却写成了 https://：TLS 握手失败
+    # （抛的是普通 ClientConnectorError，不是 ClientSSLError，所以不能只认 SSL 异常类）
+    async with TestServer(app) as plain, aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=2)) as session:
+        cause, hints = await fails(session, f'https://{plain.host}:{plain.port}/ok')
+    assert cause == 'TLS 握手失败：对方不支持 HTTPS' and hints == module.TLS_HINTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error, cause, hint', [
+    # 连不上端口：Linux 报 ECONNREFUSED，Windows 报 WSAECONNREFUSED（同一个系统调用名）
+    (connector_error(errno.ECONNREFUSED), '连接被拒绝：kd.example.com:443 没有接受连接', '核对端口号'),
+    (connector_error(errno.ECONNREFUSED, os_error=ConnectionRefusedError(errno.ECONNREFUSED, 'refused')),
+     '连接被拒绝：kd.example.com:443 没有接受连接', '核对端口号'),
+    (connector_error(None, ssl=True, os_error=ConnectionResetError()), 'TLS 握手失败：对方不支持 HTTPS', 'http://'),
+    (connector_error(errno.EINVAL, ssl=True, os_error=ConnectionResetError(errno.EINVAL, 'reset')), 'TLS 握手失败：对方不支持 HTTPS', 'http://'),
+    # SSL 连接上的其他错误不是「对方不支持 HTTPS」，不能硬套
+    (connector_error(errno.EINVAL, ssl=True, os_error=OSError(errno.EINVAL, 'Invalid argument')),
+     '连接异常中断（Invalid argument）', '网络不稳定'),
+    (connector_error(errno.ECONNABORTED, ssl=True), '连接被重置：连 kd.example.com:443 时被断开', '防火墙'),
+    (connector_error(errno.EINVAL, ssl=False, os_error=ConnectionResetError(errno.ECONNRESET, 'reset')),
+     '连接被重置：连 kd.example.com:443 时被断开', '防火墙'),
+    (connector_error(errno.EHOSTUNREACH), '网络不可达：连不上 kd.example.com:443', '安全组'),
+    (connector_error(errno.ENETUNREACH), '网络不可达：连不上 kd.example.com:443', '安全组'),
+    (aiohttp.ClientSSLError(SimpleNamespace(host='kd.example.com', port=443, ssl=True), OSError('SSL handshake failed')),
+     'TLS 握手失败：SSL handshake failed', 'http://'),
+    # 对方是明文 Web 服务、地址填成了 https://：OpenSSL 报对方回的不是 TLS 报文
+    (aiohttp.ClientSSLError(SimpleNamespace(host='kd.example.com', port=443, ssl=True),
+                            ssl.SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1028)')),
+     'TLS 握手失败：对方不支持 HTTPS', 'https://'),
+    (aiohttp.ClientSSLError(SimpleNamespace(host='kd.example.com', port=443, ssl=True),
+                            ssl.SSLError(1, '[SSL: UNSUPPORTED_PROTOCOL] unsupported protocol')),
+     'TLS 握手失败：对方不支持 HTTPS', 'https://'),
+    (aiohttp.ConnectionTimeoutError(SimpleNamespace(host='kd.example.com', port=443, ssl=True), OSError('timed out')),
+     '连接超时：8 秒内没有连上', 'NodePort'),
+    (aiohttp.ClientConnectorDNSError(SimpleNamespace(host='kd.example.com', port=443, ssl=True), OSError('dns')),
+     '域名解析失败：集群里解析不了 kd.example.com', '换成 IP 地址'),
+    (aiohttp.ServerTimeoutError('Timeout'), '响应超时：20 秒内没有返回', '稍后重试'),
+    (asyncio.TimeoutError(), '响应超时：20 秒内没有返回', '稍后重试'),
+    (aiohttp.ServerDisconnectedError('Server disconnected'), '连接被对方断开：对方在响应前关闭了连接', '代理或负载均衡'),
+    (aiohttp.ClientPayloadError('Response payload is not completed'), '对方在返回响应内容时中断了连接', '稍后重试'),
+    # 对方的响应不是合法的 HTTP：aiohttp 在 message 里附一小段原始内容，要压成一行
+    (aiohttp.ClientResponseError(SimpleNamespace(real_url='http://x/'), (), status=400,
+                                 message="Expected HTTP/:\n\n  b'NOT-HTTP'\n    ^", headers=None),
+     "对方的响应不是合法的 HTTP（Expected HTTP/: b'NOT-HTTP' ^）", '代理 / 负载均衡'),
+    (aiohttp.ClientProxyConnectionError(SimpleNamespace(host='p', port=1, ssl=False), OSError('x')), '连接代理失败', '代理'),
+    # 其他连接错误：给人话的原因短语，没有短语时给系统调用名，不给裸的 errno 数字
+    (aiohttp.ClientOSError(errno.ECONNABORTED, 'Software caused connection abort'),
+     '连接异常中断（Software caused connection abort）', '网络不稳定'),
+    (aiohttp.ClientOSError(errno.ECONNABORTED, None), f'连接异常中断（{errno.errorcode[errno.ECONNABORTED]}）', '网络不稳定'),
+    (aiohttp.ClientOSError(None, None), '连接异常中断（网络错误）', '网络不稳定'),
+    (aiohttp.ClientConnectionError('boom'), '连接失败（ClientConnectionError）', None),
+])
+async def test_connect_failure_causes_and_hints(error, cause, hint):
+    got_cause, hints = module.connect_failure(error)
+    assert got_cause == cause
+    # 认识的原因给得出处理办法；不认识的只说原因
+    assert bool(hints) == (hint is not None)
+    if hint:
+        assert any(hint in text for text in hints)
+
+
+def endpoint_runner(request):
+    """对外入口验证用的执行器：request 换成给定的桩，verify_endpoints 用真实的（ObservedRunner 把它换成了桩）。"""
+    runner = ObservedRunner(MemoryRepo(), FakeKubernetes())
+    runner.config, runner.installation_id = runner.repo.private['config'], ID
+    runner.config['public_url'] = BASE
+    runner.config['admin'] = {'username': 'kubedoor', 'password': 'Admin@2026!x'}
+    runner.request = request
+    runner.verify_endpoints = lambda: InstallRunner.verify_endpoints(runner)
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_unreachable_access_address_names_the_address_and_says_how_to_change_it():
+    runner = endpoint_runner(unreachable())
+    with pytest.raises(SetupError) as caught:
+        await InstallRunner.check_endpoints(runner)
+    error = caught.value
+    assert error.message == ('安装服务在集群里访问不到 KubeDoor 访问地址 https://kd.example.com（连接超时：8 秒内没有连上）。'
+                             '可以点「修改连接设置」换一个集群里能访问的地址后重试，不用重装')
+    assert error.status == 502
+    details = error.details
+    # 第一行是到底哪一步没通，后面按「N. 」编号：按原因给的办法排最前，然后是在集群里确认、换地址、地址怎么选、兜底
+    assert details[0] == '失败的那一步：GET https://kd.example.com/setup-status.json → 连接超时：8 秒内没有连上'
+    assert details[1] == '1. 地址、端口写错了'
+    assert details[2].startswith('2. 这一步是安装服务（集群里的 Pod）去访问 KubeDoor 访问地址')
+    assert details[2].endswith('报错就是集群里访问不到：\n    kubectl -n <命名空间> run kd-probe --rm -it --restart=Never '
+                               '--image=curlimages/curl -- curl -sS -m 5 https://kd.example.com/setup-status.json')
+    assert '「修改连接设置」' in details[3] and '不用重装' in details[3]
+    assert 'http://<节点IP>:<NodePort>' in details[4] and 'kubedoor-web' in details[4]
+    assert 'kubedoor-web.<命名空间>.svc:80' in details[5] and '通用配置' in details[5]
+    assert len(details) == 6 and 'Admin@2026!x' not in json.dumps(details, ensure_ascii=False)
+    # 处理办法随失败原因一起记进检查行，页面展开显示
+    row = check_row(runner.repo, 'endpoints')
+    assert row['status'] == 'error' and row['message'] == error.message and row['details'] == details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('step, method, path', [
+    ('管理员登录', 'POST', '/api/auth/login'),
+    ('确认登录状态', 'GET', '/api/auth/me'),
+    ('检查 Grafana 数据源', 'GET', '/grafana/api/datasources/uid/KubeDoor-Prometheus/health'),
+])
+async def test_losing_the_entry_later_does_not_blame_the_address(step, method, path):
+    # 确认访问地址那一步已经通过：说明集群里访问得到这个地址，不能再说「访问不到」
+    runner = endpoint_runner(unreachable(path=path, cause='连接被对方断开', hints=('查看代理日志',)))
+    with pytest.raises(SetupError) as caught:
+        await InstallRunner.verify_endpoints(runner)
+    error = caught.value
+    assert error.message == (f'{step}时连不上对外入口 {BASE}（连接被对方断开）。这个地址前面的检查刚刚通过，'
+                             '请检查入口前面的代理 / 负载均衡后重试；也可以点「修改连接设置」换一个地址，不用重装')
+    details = error.details
+    assert details[0] == f'失败的那一步：{method} {BASE}{path} → 连接被对方断开'
+    assert details[1] == '1. 查看代理日志'
+    assert details[2].startswith('2. 这个地址前面的检查刚刚通过')
+    # 地址是通的，不再让用户去集群里确认地址
+    assert not any('run kd-probe' in text for text in details)
+    assert '「修改连接设置」' in details[3] and len(details) == 6
+
+
+@pytest.mark.asyncio
+async def test_losing_the_entry_while_saving_notification_is_reported():
+    runner = endpoint_runner(unreachable(path='/api/admin/notification', cause='响应超时：20 秒内没有返回'))
+    runner.config['notification'] = {'type': 'wecom', 'token': 'secret-webhook-token', 'at': ''}
+    with pytest.raises(SetupError) as caught:
+        await InstallRunner.verify_endpoints(runner)
+    error = caught.value
+    assert error.message.startswith(f'保存告警通知配置时连不上对外入口 {BASE}（响应超时：20 秒内没有返回）')
+    assert error.details[0] == f'失败的那一步：PUT {BASE}/api/admin/notification → 响应超时：20 秒内没有返回'
+    dumped = json.dumps(error.details, ensure_ascii=False)
+    assert 'secret-webhook-token' not in dumped and 'Admin@2026!x' not in dumped
+
+
+@pytest.mark.asyncio
+async def test_access_address_pointing_elsewhere_tells_how_to_change_it():
+    runner = endpoint_runner(AsyncMock(return_value={'installation_id': 'another-installation'}))
+    with pytest.raises(SetupError) as caught:
+        await InstallRunner.verify_endpoints(runner)
+    error = caught.value
+    assert error.status == 409
+    assert error.message == f'填写的 KubeDoor 访问地址 {BASE} 没有指向本次安装，请换一个地址后重试，不用重装'
+    # 地址连得上但不是本次安装：不用去集群里确认地址，只说清为什么不对、怎么换
+    assert error.details[0].startswith(f'访问 {BASE}/setup-status.json 返回的安装标识不是本次安装的')
+    assert error.details[1].startswith('1. 换一个地址重试')
+    assert error.details[3].startswith('3. 兜底用 http://kubedoor-web.<命名空间>.svc:80')
+    assert not any('run kd-probe' in text for text in error.details)
+    # 没确认归属就不发管理员密码
+    assert runner.request.await_count == 1 and 'json' not in runner.request.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_service_health_connection_failure_explains_the_cause():
+    # 各服务的健康检查连不上时走同一个 request()：原因说具体，不再是一句「连接失败或超时」；
+    # 用真实的 request() 配一个一调用就抛错的会话
+    class FailingSession:
+        timeout = aiohttp.ClientTimeout(total=20, connect=8)
+
+        def request(self, method, url, **options):
+            # 连接键按实际请求的地址，报错里才有正确的 host:port
+            target = URL(url)
+            raise aiohttp.ClientConnectorError(SimpleNamespace(host=target.host, port=target.port, ssl=False),
+                                               ConnectionRefusedError(errno.ECONNREFUSED, 'refused'))
+
+    runner = ObservedRunner(MemoryRepo(), FakeKubernetes())
+    runner.secrets, runner.installation_id, runner.http = runner.repo.private['secrets'], ID, FailingSession()
+    # ObservedRunner 把 service_health 换成了桩，这里要调真实的
+    with pytest.raises(ServiceCheckError) as caught:
+        await InstallRunner.service_health(runner, 'alarm')
+    error = caught.value
+    assert error.http_status is None
+    assert error.cause == '连接被拒绝：kubedoor-alarm.kubedoor:80 没有接受连接'
+    assert error.probe == ('GET http://kubedoor-alarm.kubedoor:80/internal/setup-health → '
+                           '连接被拒绝：kubedoor-alarm.kubedoor:80 没有接受连接')
+    assert error.message == ('无法连接 kubedoor-alarm（连接被拒绝：kubedoor-alarm.kubedoor:80 没有接受连接），'
+                             '请检查 Service、网络策略和 kubedoor-alarm 日志')
+    assert any('核对端口号' in text for text in error.hints)
+
+
+@pytest.mark.asyncio
+async def test_passed_endpoint_check_clears_the_previous_how_to():
+    # 上次失败留下的处理办法不能带过到这次：重试通过后检查行不再有 details
+    runner = endpoint_runner(unreachable(path='/never-requested'))
+    runner.repo.state['checks'] = [{'id': 'endpoints', 'name': 'endpoints', 'status': 'error', 'message': '旧的原因',
+                                    'details': ['失败的那一步：GET …'], 'updated_at': '2026-12-19T00:00:00Z'}]
+    await InstallRunner.check_endpoints(runner)
+    row = check_row(runner.repo, 'endpoints')
+    assert row['status'] == 'success' and row['message'] == '对外入口、管理员登录和 Grafana 数据源验证通过'
+    assert 'details' not in row
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sid', ['master', 'ai', 'alarm'])
 async def test_internal_health_requires_current_installation_identity(sid):
@@ -759,7 +1024,8 @@ async def test_health_404_names_the_image_without_setup_health_endpoint():
     ('ai', 503, 'kubedoor-ai 已启动，但数据库连接检查失败（健康接口返回 HTTP 503）'),
     ('ai', 500, 'kubedoor-ai 健康检查未通过（GET http://kubedoor-ai.kubedoor:8000/api/ai/internal/setup-health → HTTP 500）'),
     ('vmalert', 404, 'vmalert 健康检查未通过（GET http://vmalert.kubedoor:8080/health → HTTP 404）'),
-    ('alarm', None, '无法连接 kubedoor-alarm（GET http://kubedoor-alarm.kubedoor:80/internal/setup-health → 连接失败或超时）'),
+    # 连不上：只说原因，不再重复整条请求
+    ('alarm', None, '无法连接 kubedoor-alarm（连接超时：8 秒内没有连上），请检查 Service、网络策略和 kubedoor-alarm 日志'),
 ])
 async def test_health_failures_explain_service_and_cause(sid, status, expected):
     runner = ObservedRunner(MemoryRepo(), FakeKubernetes())
@@ -767,7 +1033,8 @@ async def test_health_failures_explain_service_and_cause(sid, status, expected):
 
     async def failing(method, url, **kwargs):
         if status is None:
-            raise ServiceCheckError('服务连接超时或证书验证失败，请检查网络与服务状态', probe=f'{method} {url} → 连接失败或超时')
+            raise ServiceCheckError('连接超时：8 秒内没有连上，请检查网络与服务状态', probe=f'{method} {url} → 连接超时：8 秒内没有连上',
+                                    cause='连接超时：8 秒内没有连上', hints=['核对端口号'])
         raise ServiceCheckError(f'服务连接或健康验证失败（HTTP {status}）', http_status=status, probe=f'{method} {url} → HTTP {status}')
     runner.request = failing
     with pytest.raises(ServiceCheckError) as caught:
@@ -981,5 +1248,7 @@ async def test_unreachable_master_settings_reason_has_no_credentials():
         runner.http, runner.objects = session, [deployment('kubedoor-master')]
         with pytest.raises(ServiceCheckError) as caught:
             await runner.save_general_settings()
-    assert caught.value.message == '无法连接 kubedoor-master 写入通用配置，请检查服务状态和 kubedoor-master 日志'
-    assert caught.value.probe == 'PUT http://127.0.0.1:9/api/admin/general-settings → 连接失败或超时'
+    # 原因说具体，秒数是这个会话实际设的（上面建会话时 total=2）
+    assert caught.value.message == ('无法连接 kubedoor-master 写入通用配置（响应超时：2 秒内没有返回），'
+                                   '请检查服务状态和 kubedoor-master 日志')
+    assert caught.value.probe == 'PUT http://127.0.0.1:9/api/admin/general-settings → 响应超时：2 秒内没有返回'

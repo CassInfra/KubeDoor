@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 import json
 import os
 import secrets
@@ -42,6 +43,9 @@ HEALTH_DEPENDS = {'master': '数据库或时序库', 'ai': '数据库', 'alarm':
 GENERAL_SETTINGS_PATH = '/api/admin/general-settings'
 # 失败详情里最多列出的 Pod 数
 DETAIL_PODS = 5
+# 安装服务发 HTTP 请求的总超时和连接超时（秒）
+REQUEST_TIMEOUT = 20
+CONNECT_TIMEOUT = 8
 # 时序库服务器和本集群的时间相差超过这么多秒，就判定为没同步（刚写入的数据按时序库的「现在」查不到）
 CLOCK_SKEW_LIMIT = 30
 
@@ -50,12 +54,99 @@ class ServiceCheckError(SetupError):
     """服务接口检查失败：http_status 是对方返回的 HTTP 状态（连不上时为空），probe 记下请求和结果，放进失败详情。
 
     status 为 422 表示对方明确拒绝了提交的内容，重试没有用，不再等到超时。
+    连不上时（http_status 为空）另有：
+      cause  一句话的原因（证书验证失败、连接超时、域名解析失败、连接被拒绝……）
+      hints  按这个原因给的处理办法（几行文字）
     """
 
-    def __init__(self, message, *, http_status=None, probe='', status=502, reason=''):
-        super().__init__(message, status)
+    def __init__(self, message, *, http_status=None, probe='', status=502, reason='', details=None,
+                 cause='', hints=None):
+        super().__init__(message, status, details=details)
         # reason：对方返回的原因（master 的 message、Grafana 的 message），没有就是空串
         self.http_status, self.probe, self.reason = http_status, probe, reason
+        self.cause, self.hints = cause, list(hints or [])
+
+
+# TLS 握手失败的处理办法：证书类错误和协议不匹配都适用
+TLS_HINTS = ['检查 KubeDoor 访问地址的协议：对方是 http:// 的入口却填成 https:// 时就会这样；'
+             '确实是 HTTPS 时，检查 TLS 版本和加密套件；临时可以先用 http:// 地址完成安装']
+# OpenSSL 在对方回的不是 TLS 报文（明文 HTTP 服务）时给的 SSLError.reason
+PLAINTEXT_SSL_REASONS = ('WRONG_VERSION_NUMBER', 'UNKNOWN_PROTOCOL', 'UNSUPPORTED_PROTOCOL', 'NO_START_LINE')
+
+
+def connect_failure(error, *, connect_timeout=None, total_timeout=None):
+    """请求没拿到 HTTP 响应就失败了：按异常类型分出原因，返回（一句话的原因，处理办法）。
+
+    以前统一报「服务连接超时或证书验证失败」，证书、超时、域名解析不了、连接被拒混在一起，用户没法照着处理。
+    各类异常的样子都是用 aiohttp 真实抛出来的结果对过的（见 tests/test_runner.py）。
+    errno 按系统调用名比较：连接被拒在 Linux 是 111，在 Windows（开发机跑测试）是 10061。
+    超时秒数取这次会话实际设的值，没给时用默认值。
+    """
+    connect_timeout = CONNECT_TIMEOUT if connect_timeout is None else connect_timeout
+    total_timeout = REQUEST_TIMEOUT if total_timeout is None else total_timeout
+    # 证书类异常同时是 ClientConnectorError，要先判断
+    if isinstance(error, aiohttp.ClientConnectorCertificateError):
+        return (f'证书验证失败：{error.certificate_error}',
+                ['对方返回的 HTTPS 证书不被信任（自签名、已过期，或者证书里没有这个域名）；'
+                 '临时可以先用 http:// 地址完成安装'])
+    if isinstance(error, aiohttp.ClientSSLError):
+        # 地址填成了 https://、对方却是明文 HTTP 服务时，Web 服务器（nginx 这类）回的不是 TLS，
+        # OpenSSL 报 WRONG_VERSION_NUMBER / UNKNOWN_PROTOCOL；其他才是真的 TLS 版本、加密套件协商不了。
+        # 标记同时看 SSLError.reason 和错误文字（形如「[SSL: WRONG_VERSION_NUMBER] …」；
+        # reason 只有 OpenSSL 真正抛出的错误才有）
+        reason = getattr(error.os_error, 'reason', None)
+        text = str(error.os_error)
+        if reason in PLAINTEXT_SSL_REASONS or any(f'[SSL: {name}]' in text for name in PLAINTEXT_SSL_REASONS):
+            return ('TLS 握手失败：对方不支持 HTTPS', TLS_HINTS)
+        return (f'TLS 握手失败：{error.os_error}', TLS_HINTS)
+    if isinstance(error, aiohttp.ConnectionTimeoutError):
+        return (f'连接超时：{connect_timeout:g} 秒内没有连上',
+                ['地址、端口写错了，或者中间有防火墙、安全组、网络策略拦截；'
+                 '经负载均衡 / Ingress 回到本集群时，从集群里访问常常不通（KubeDoor 自己就是这个入口的后端），换成节点 IP + NodePort 试试'])
+    if isinstance(error, (aiohttp.ServerTimeoutError, asyncio.TimeoutError)):
+        return (f'响应超时：{total_timeout:g} 秒内没有返回',
+                ['已经连上对方，但它迟迟不响应：查看它的日志，或者稍后重试'])
+    if isinstance(error, aiohttp.ClientConnectorDNSError):
+        return (f'域名解析失败：集群里解析不了 {error.host}',
+                ['在集群里确认这个域名能解析（CoreDNS、上游 DNS、hosts 解析）；解析不通时可以先换成 IP 地址'])
+    if isinstance(error, aiohttp.ClientProxyConnectionError):
+        return ('连接代理失败', ['访问这个地址要经过的代理连不上，请检查代理地址'])
+    if isinstance(error, aiohttp.ClientConnectorError):
+        # Windows 上系统调用名带 WSA 前缀（WSAECONNREFUSED），去掉后两边一致
+        code = errno.errorcode.get(error.errno, '').removeprefix('WSA')
+        target = f'{error.host}:{error.port}'
+        # 同样是「地址填成了 https://、对方却是明文服务」：对方在握手阶段直接重置连接时
+        # （不是回 TLS 报文），抛的是普通的 ClientConnectorError，连接键是 SSL 才算这一种。
+        # 只认实测到的两种：连接被重置，或者没有 errno 的 ConnectionResetError；别的 errno 不硬套这个结论
+        if error.ssl and (code == 'ECONNRESET' or (code == 'EINVAL' and isinstance(error.os_error, ConnectionResetError))
+                          or (error.errno is None and isinstance(error.os_error, ConnectionResetError))):
+            return ('TLS 握手失败：对方不支持 HTTPS', TLS_HINTS)
+        if code == 'ECONNREFUSED':
+            return (f'连接被拒绝：{target} 没有接受连接',
+                    ['这个地址和端口上没有服务在监听：核对端口号；地址是负载均衡 / Ingress 时，'
+                     '它可能还没把后端注册上，稍等后重试'])
+        if code in ('ECONNRESET', 'EPIPE', 'ECONNABORTED'):
+            return (f'连接被重置：连 {target} 时被断开', ['多半是中间的防火墙、安全策略或负载均衡断开了连接，检查它们是否放行这个地址和端口'])
+        if code in ('EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN'):
+            return (f'网络不可达：连不上 {target}',
+                    ['集群到这个地址之间没有路由，或者被防火墙、安全组、网络策略拦截；'
+                     '节点 IP + NodePort 的地址要在节点安全组里放行这个端口'])
+    if isinstance(error, aiohttp.ServerDisconnectedError):
+        return ('连接被对方断开：对方在响应前关闭了连接',
+                ['通常是中间的代理或负载均衡转发失败，查看它们的日志；'
+                 '对方是 HTTPS 服务而这个地址写成了 http:// 时也会这样'])
+    if isinstance(error, aiohttp.ClientPayloadError):
+        return ('对方在返回响应内容时中断了连接', ['服务可能正在重启，稍后重试；仍不行时查看它的日志'])
+    if isinstance(error, aiohttp.ClientResponseError):
+        # 对方的响应不是合法的 HTTP：message 里带着原因短语和一小段原始内容，压成一行并截短
+        reason = ' '.join(str(error.message or '').split())[:120]
+        return (f'对方的响应不是合法的 HTTP（{reason}）',
+                ['访问地址前面的代理 / 负载均衡返回了别的东西，检查它是不是把请求转给了 KubeDoor'])
+    if isinstance(error, aiohttp.ClientOSError):
+        # 优先用系统给的原因短语（人话），没有时才给 errno
+        return (f'连接异常中断（{error.strerror or errno.errorcode.get(error.errno, "") or error.errno or "网络错误"}）',
+                ['集群到这个地址的网络不稳定，或者被中间设备重置'])
+    return (f'连接失败（{type(error).__name__}）', [])
 
 
 def error_reason(raw):
@@ -99,6 +190,65 @@ def session_failure(error, base, target):
     if status:
         return f'访问 {target} 失败（{_with_reason(status, reason)}）'
     return error.message
+
+
+def readdress_how_to():
+    """换 KubeDoor 访问地址重试的办法（几行文字，页面按「N. 」渲染成有序列表）。"""
+    return [
+        '换一个地址重试：点本页底部的「修改连接设置」，再点左侧步骤栏的「4 基础设置」，在「KubeDoor 访问地址」右边点「修改」，'
+        '改完点「检查并继续」保存，再点「重试失败服务并复查」。数据库和时序库不用重新测试；已部署好的服务不会重装、不会重启，'
+        '只重跑最终检查，不用重装。',
+        '地址怎么选：优先 http://<节点IP>:<NodePort>（kubectl -n <命名空间> get svc kubedoor-web 查看，节点安全组放行这个端口）。'
+        '填的是 Ingress / 负载均衡地址时，从集群里访问它常常不通：KubeDoor 自己就是这个入口的后端，流量绕回本集群时连不上。',
+        '兜底用 http://kubedoor-web.<命名空间>.svc:80（集群内地址，一定能访问）。用它装完后，要到「系统管理 → 通用配置」'
+        '把 KubeDoor 访问地址改成真正的对外地址，否则其他集群的 Agent 连不上控制端。',
+    ]
+
+
+def probe_command(base):
+    """在集群里确认访问地址通不通的命令：返回带 installation_id 的 JSON 说明地址可用。"""
+    return ('kubectl -n <命名空间> run kd-probe --rm -it --restart=Never --image=curlimages/curl -- '
+            'curl -sS -m 5 ' + base.rstrip('/') + '/setup-status.json')
+
+
+def endpoint_how_to(base, *, reached):
+    """对外入口验证连不上时的处理办法。
+
+    reached：这个地址前面的步骤是否已经通过。通过说明集群里访问得到它，连不上多半是入口不稳定；
+    没通过说明集群里就访问不到，先在集群里确认，再换一个。
+    地址用第 4 步填的对外地址（配置校验已保证里面没有账号、密码、查询参数）。
+    """
+    steps = []
+    if reached:
+        steps.append('这个地址前面的检查刚刚通过，说明集群里访问得到它，现在连不上了多半是入口前面的代理 / 负载均衡不稳定'
+                     '（或者服务正在重启）：稍等后重试；反复失败就换一个地址。')
+    else:
+        steps.append('这一步是安装服务（集群里的 Pod）去访问 KubeDoor 访问地址，浏览器能打开不代表集群里能访问。'
+                     '先在集群里执行下面的命令确认（命名空间按实际的改），返回带 installation_id 的 JSON 说明地址可用，'
+                     '报错就是集群里访问不到：\n    ' + probe_command(base))
+    return steps + readdress_how_to()
+
+
+def numbered(steps):
+    """给每条办法编上号：页面按「N. 」开头的行渲染成有序列表，以空格开头的行是上一条的续行（命令）。"""
+    return [f'{index}. {text}' for index, text in enumerate(steps, 1)]
+
+
+def endpoint_failure(base, error, *, step, reached):
+    """对外入口验证的某一步连不上：说清是哪一步、访问的哪个地址、连不上的原因，并带上处理办法。
+
+    step 是这一步的名字（确认访问地址、管理员登录……）；reached 见 endpoint_how_to。
+    """
+    cause = error.cause or '连接失败'
+    if reached:
+        message = (f'{step}时连不上对外入口 {base}（{cause}）。这个地址前面的检查刚刚通过，'
+                   '请检查入口前面的代理 / 负载均衡后重试；也可以点「修改连接设置」换一个地址，不用重装')
+    else:
+        message = (f'安装服务在集群里访问不到 KubeDoor 访问地址 {base}（{cause}）。'
+                   '可以点「修改连接设置」换一个集群里能访问的地址后重试，不用重装')
+    # 第一行是到底哪一步没通，后面是按原因给的办法和换地址的办法
+    steps = [*(error.hints or []), *endpoint_how_to(base, reached=reached)]
+    return SetupError(message, 502, details=[f'失败的那一步：{error.probe}', *numbered(steps)])
 
 
 def grafana_failure(uid, error, base):
@@ -270,7 +420,7 @@ class InstallRunner:
         await self.update(services=rows, public_url=self.config['public_url'],
                           selected_services=[row['id'] for row in rows if row['status'] != 'skipped'],
                           metrics_write_required=bool(self.config['metrics'].get('write_url')))
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=8),
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT),
                                          cookie_jar=aiohttp.CookieJar(unsafe=True), trust_env=False) as session:
             self.http = session
             await self.update(check='postgres', status='running', message='复查数据库连接及所属安装')
@@ -360,7 +510,9 @@ class InstallRunner:
         try:
             await self.verify_endpoints()
         except SetupError as error:
-            await self.update(check='endpoints', status='error', message=error.message)
+            # 失败原因下面带处理办法（换访问地址、从集群里确认地址通不通），页面展开显示
+            await self.update(check='endpoints', status='error', message=error.message,
+                              details=list(error.details) or None)
             raise
         await self.update(check='endpoints', status='success', message='对外入口、管理员登录和 Grafana 数据源验证通过' +
                           ('，告警通知已保存为全局配置' if self.notification_configured() else ''))
@@ -530,6 +682,8 @@ class InstallRunner:
             return []
         if getattr(error, 'probe', ''):
             lines.append(f"{'写入通用配置' if error.probe.startswith('PUT ') else '健康检查'}：{error.probe}")
+        # 连不上时按原因给的处理办法
+        lines += [f'处理：{hint}' for hint in getattr(error, 'hints', ()) or ()]
         try:
             pods = await self.k8s.list('/api/v1/namespaces/' + quote(self.namespace, safe='') + '/pods', {'labelSelector': selector})
             lines += [pod_summary(pod) for pod in pods[:DETAIL_PODS]] or [f'Pod：没有找到（{selector}）']
@@ -581,9 +735,17 @@ class InstallRunner:
                     return json.loads(raw)
                 except ValueError:
                     return {'text': raw.decode(errors='replace')}
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            raise ServiceCheckError('服务连接超时或证书验证失败，请检查网络与服务状态',
-                                    probe=f'{probe} → 连接失败或超时') from None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            cause, hints = self.explain_connect_failure(error, self.http)
+            raise ServiceCheckError(f'{cause}，请检查网络与服务状态', probe=f'{probe} → {cause}',
+                                    cause=cause, hints=hints) from None
+
+    @staticmethod
+    def explain_connect_failure(error, session):
+        """请求没拿到响应就失败时，按异常类型分出原因和处理办法；报错里的秒数用这个会话实际设的超时。"""
+        timeout = getattr(session, 'timeout', None)
+        return connect_failure(error, connect_timeout=getattr(timeout, 'connect', None),
+                               total_timeout=getattr(timeout, 'total', None))
 
     def url(self, name, port=80):
         return f'http://{name}.{self.namespace}:{port}'
@@ -604,13 +766,16 @@ class InstallRunner:
                 return f'{name} 已启动，但{HEALTH_DEPENDS[sid]}连接检查失败（健康接口返回 HTTP 503），请查看 {name} 日志'
         if status:
             return f'{name} 健康检查未通过（{error.probe}），请查看 {name} 日志'
-        return f'无法连接 {name}（{error.probe}），请检查 Service、网络策略和 {name} 日志'
+        # 连不上：说具体原因（证书、超时、连接被拒……），不重复整条请求；按原因给的办法在「查看详情」里
+        return f'无法连接 {name}（{error.cause or "连接失败"}），请检查 Service、网络策略和 {name} 日志'
 
     async def service_health(self, sid):
         try:
             await self._service_health(sid)
         except ServiceCheckError as error:
-            raise ServiceCheckError(self.health_hint(sid, error), http_status=error.http_status, probe=error.probe) from None
+            # 连不上的原因和处理办法（cause / hints）要带过去：状态行用原因，详情里列处理办法
+            raise ServiceCheckError(self.health_hint(sid, error), http_status=error.http_status, probe=error.probe,
+                                    cause=error.cause, hints=error.hints) from None
 
     async def _service_health(self, sid):
         headers = {'X-Kubedoor-Token': self.secrets['internal_token'], 'X-User-Name': 'kubedoor', 'X-User-Permission': 'admin'}
@@ -669,9 +834,11 @@ class InstallRunner:
                                          allow_redirects=False) as response:
                 status = response.status
                 raw = await response.content.read(256 * 1024)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            raise ServiceCheckError('无法连接 kubedoor-master 写入通用配置，请检查服务状态和 kubedoor-master 日志',
-                                    probe=f'{probe} → 连接失败或超时') from None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            # 带上具体原因（证书、超时、连接被拒……）
+            cause, _ = self.explain_connect_failure(error, self.http)
+            raise ServiceCheckError(f'无法连接 kubedoor-master 写入通用配置（{cause}），请检查服务状态和 kubedoor-master 日志',
+                                    probe=f'{probe} → {cause}', cause=cause) from None
         try:
             data = json.loads(raw) if raw else {}
         except (ValueError, UnicodeError):
@@ -697,30 +864,43 @@ class InstallRunner:
     async def verify_endpoints(self):
         base = self.config['public_url']
         # Confirm ownership of the external URL before sending administrator credentials.
-        marker = await self.request('GET', base + '/setup-status.json')
+        # 连不上时也说清是访问地址的问题、怎么换地址：以前这一步直接把「服务连接超时或证书验证失败」原样抛出
+        try:
+            marker = await self.request('GET', base + '/setup-status.json')
+        except ServiceCheckError as error:
+            raise endpoint_failure(base, error, step='确认访问地址', reached=False) from None
         if marker.get('installation_id') != self.installation_id:
-            raise SetupError('填写的对外地址未指向本次 KubeDoor，请检查代理或 DNS 后重试', 409)
+            raise SetupError(f'填写的 KubeDoor 访问地址 {base} 没有指向本次安装，请换一个地址后重试，不用重装', 409,
+                             details=[f'访问 {base}/setup-status.json 返回的安装标识不是本次安装的：这个地址的前面可能是别的服务、'
+                                      '另一套 KubeDoor，或者代理 / 负载均衡还没有把后端指到本集群',
+                                      *numbered(readdress_how_to())])
         admin = self.config['admin']
-        # 每一步失败都说清楚是哪一步、对方给的原因，不再只有一句「服务连接或健康验证失败（HTTP 401）」
+        # 每一步失败都说清楚是哪一步、对方给的原因，不再只有一句「服务连接或健康验证失败（HTTP 401）」。
+        # 连不上（没有 HTTP 状态）的每一步都换成带访问地址和处理办法的说明：到这里访问地址已经确认过了，所以 reached=True
+        def explained(error, step, message):
+            if not error.http_status:
+                return endpoint_failure(base, error, step=step, reached=True)
+            return SetupError(self.scrub(message), 502)
+
         try:
             result = await self.request('POST', base + '/api/auth/login', json={
                 'username': admin['username'], 'password': admin['password'], 'remember': False})
         except ServiceCheckError as error:
-            raise SetupError(self.scrub(login_failure(error)), 502) from None
+            raise explained(error, '管理员登录', login_failure(error)) from None
         if result.get('success') is not True:
             raise SetupError('管理员登录验证失败', 502)
         try:
             try:
                 me = await self.request('GET', base + '/api/auth/me')
             except ServiceCheckError as error:
-                raise SetupError(self.scrub(session_failure(error, base, '/api/auth/me')), 502) from None
+                raise explained(error, '确认登录状态', session_failure(error, base, '/api/auth/me')) from None
             if me.get('success') is not True:
                 raise SetupError('管理员登录会话验证失败', 502)
             for uid in ('KubeDoor-Postgres', 'KubeDoor-Prometheus'):
                 try:
                     check = await self.request('GET', base + '/grafana/api/datasources/uid/' + uid + '/health')
                 except ServiceCheckError as error:
-                    raise SetupError(self.scrub(grafana_failure(uid, error, base)), 502) from None
+                    raise explained(error, '检查 Grafana 数据源', grafana_failure(uid, error, base)) from None
                 if str(check.get('status', '')).lower() != 'ok':
                     reason = ' '.join(str(check.get('message') or '').split())[:200]
                     raise SetupError(self.scrub(f'Grafana 数据源 {uid} 连接验证失败' + (f'：{reason}' if reason else '')), 502)
@@ -753,11 +933,13 @@ class InstallRunner:
             if error.http_status == 404:
                 reason = (f'kubedoor-master 镜像 {self.image_of("master")} 没有消息通知接口（HTTP 404），镜像版本过旧；'
                           '请换用新版镜像后重试，或回到第 4 步清除告警通知')
-            elif error.http_status:
-                reason = f'控制服务返回 HTTP {error.http_status}，请查看 kubedoor-master 日志后重试'
-            else:
-                reason = '连接控制服务超时或失败，请检查对外地址和网络后重试'
-            raise SetupError(f'保存告警通知配置失败：{reason}', 502) from None
+                raise SetupError(f'保存告警通知配置失败：{reason}', 502) from None
+            if error.http_status:
+                raise SetupError(f'保存告警通知配置失败：控制服务返回 HTTP {error.http_status}，'
+                                 '请查看 kubedoor-master 日志后重试', 502) from None
+            # 前面几步都通了、只有这一步连不上：多半是对外入口在检查过程中变得不可用，处理办法和前面一样
+            failed = endpoint_failure(base, error, step='保存告警通知配置', reached=True)
+            raise failed from None
         if result.get('success') is not True:
             reason = str(result.get('message') or result.get('error') or '控制服务没有给出原因，请查看 kubedoor-master 日志').strip()
             raise SetupError(f'保存告警通知配置失败：{redact_token(reason, channel["token"])}；'
@@ -793,8 +975,10 @@ class InstallRunner:
                     raise SetupError(f'时序库拒绝写入（HTTP {response.status}），请检查第 3 步远程写地址里的账号、密码和写入权限', 502)
                 if response.status not in (200, 204):
                     raise SetupError(f'时序库写入验证失败（HTTP {response.status}），请检查第 3 步的远程写地址', 502)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            raise SetupError('无法连接时序库远程写地址，请检查集群到时序库的网络和证书', 502) from None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            # 原因里只有主机和端口（来自连接键），不带地址里的账号密码
+            cause, _ = self.explain_connect_failure(error, session)
+            raise SetupError(f'无法连接时序库远程写地址（{cause}），请检查集群到时序库的网络和证书', 502) from None
 
     async def wait_probe(self, session, timestamp):
         query_base, auth = metrics_query_base(self.config['metrics'])
@@ -804,8 +988,10 @@ class InstallRunner:
             try:
                 # nocache=1：不等 VictoriaMetrics 默认隐藏的最近 30 秒，写入后几秒内就能查到
                 data = await query_metrics(session, query_base, auth, query, {'nocache': '1'})
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                raise SetupError('无法连接时序库远程读地址，请检查集群到时序库的网络和证书', 502) from None
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                # 原因里只有主机和端口（来自连接键），不带地址里的账号密码
+                cause, _ = self.explain_connect_failure(error, session)
+                raise SetupError(f'无法连接时序库远程读地址（{cause}），请检查集群到时序库的网络和证书', 502) from None
             if probe_visible(data, timestamp):
                 return
             if time.monotonic() >= deadline:

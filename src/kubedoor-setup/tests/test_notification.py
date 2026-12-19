@@ -477,12 +477,20 @@ async def test_unreachable_master_while_saving_notification_is_reported():
 
     async def request(method, url, **kwargs):
         if method == 'PUT':
-            raise ServiceCheckError('服务连接超时或证书验证失败，请检查网络与服务状态', probe=f'PUT {url} → 连接失败或超时')
+            raise ServiceCheckError('连接超时：8 秒内没有连上，请检查网络与服务状态', probe=f'PUT {url} → 连接超时：8 秒内没有连上',
+                                    cause='连接超时：8 秒内没有连上', hints=['核对端口号'])
         return {'installation_id': ID} if url.endswith('/setup-status.json') else {'success': True, 'status': 'ok'}
     runner.request = request
-    with pytest.raises(SetupError, match='保存告警通知配置失败：连接控制服务超时或失败') as error:
+    base = runner.config['public_url']
+    # 前面几步都通了、只有保存通知时连不上：如实说是这一步连不上，带上处理办法，不带 token
+    with pytest.raises(SetupError) as error:
         await InstallRunner.verify_endpoints(runner)
-    assert WECOM not in error.value.message
+    message = error.value.message
+    assert message.startswith(f'保存告警通知配置时连不上对外入口 {base}（连接超时：8 秒内没有连上）')
+    assert '「修改连接设置」' in message and '不用重装' in message
+    assert error.value.details[0] == f'失败的那一步：PUT {base}/api/admin/notification → 连接超时：8 秒内没有连上'
+    assert error.value.details[1] == '1. 核对端口号'
+    assert WECOM not in message + json.dumps(error.value.details, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,8 @@ import {
   connectionPassed,
   deadlineText,
   hasInstallation,
+  howto,
+  failureStep,
   isInstalling,
   metricsEndpoints,
   metricsPayload,
@@ -765,6 +767,11 @@ function details(check: SetupCheck): string {
   return Array.isArray(check.details)
     ? check.details.join("\n")
     : check.details || "";
+}
+
+async function copyCommand(command: string) {
+  if (await copyText(command)) ElMessage.success("命令已复制");
+  else ElMessage.error("复制失败，请选中命令手动复制");
 }
 
 function checkName(check: SetupCheck): string {
@@ -1949,6 +1956,33 @@ onBeforeUnmount(() => {
                       check.message
                     }}</small></span
                   ><b>{{ serviceStatus[check.status] || check.status }}</b>
+                  <!-- 失败原因下面的处理办法：后端给几条带编号的文字，命令可复制 -->
+                  <details v-if="howto(check).length" class="check-details">
+                    <summary>查看处理办法</summary>
+                    <ol class="howto">
+                      <li v-for="(item, index) in howto(check)" :key="index">
+                        <span>{{ item.text }}</span>
+                        <div
+                          v-for="(command, ci) in item.commands"
+                          :key="ci"
+                          class="command"
+                        >
+                          <code>{{ command }}</code>
+                          <button
+                            class="copy-command"
+                            type="button"
+                            @click="copyCommand(command)"
+                          >
+                            复制
+                          </button>
+                        </div>
+                      </li>
+                    </ol>
+                    <!-- 到底是哪个请求没通：排查用，放在办法后面 -->
+                    <code v-if="failureStep(check)" class="failed-step">{{
+                      failureStep(check)
+                    }}</code>
+                  </details>
                 </li>
               </ul>
               <div
@@ -3162,6 +3196,90 @@ code {
 }
 .checks-list li.error > b {
   color: #d03050;
+}
+/* 失败的检查项：原因下面可以展开处理办法（换地址重试、从集群里确认地址），单独占一行 */
+.checks-list li:has(.check-details) {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.check-details {
+  flex-basis: 100%;
+  min-width: 0;
+  margin-top: 4px;
+}
+.check-details summary {
+  cursor: pointer;
+  color: #b44533;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.check-details ol {
+  margin: 10px 0 2px;
+  padding-left: 22px;
+  /* 全局 reset 把所有列表的编号去掉了，这里要回来：编号说明这是可以照着做的步骤 */
+  list-style-type: decimal;
+  color: #5a708c;
+  font-size: 12px;
+  line-height: 1.7;
+}
+/* 抵消外层 .checks-list li 的 flex 排版和内边距，恢复成普通列表项 */
+.check-details li {
+  display: list-item;
+  align-items: initial;
+  gap: 0;
+  padding: 0;
+  font-size: inherit;
+}
+.check-details li::marker {
+  color: #b44533;
+  font-weight: 700;
+}
+.check-details li + li {
+  margin-top: 10px;
+  border-top: 0;
+}
+/* 到底是哪个请求没通：排查用的技术细节，放在办法后面 */
+.check-details .failed-step {
+  display: block;
+  margin-top: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #8a99ad;
+  overflow-wrap: anywhere;
+}
+/* 处理办法里的命令：等宽字体、可换行，右边一个复制按钮 */
+.check-details .command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0 2px;
+}
+.check-details .command code {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #3e5574;
+  background: #f6f8fc;
+  border: 1px solid #e6ecf5;
+  border-radius: 7px;
+  padding: 7px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.copy-command {
+  flex: none;
+  margin-top: 3px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: #6e8097;
+  background: #fff;
+  border: 1px solid #dfe5ef;
+  border-radius: 7px;
+}
+.copy-command:hover {
+  color: var(--blue);
+  border-color: #c7d2fb;
 }
 .check-dot {
   display: grid;

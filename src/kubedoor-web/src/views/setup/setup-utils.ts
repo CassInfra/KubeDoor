@@ -736,3 +736,44 @@ export function notifyErrorView(reason: unknown): NotifyTestView {
     return { tone: "warning", label: "请稍后", message };
   return { tone: "error", label: "未发送", message };
 }
+
+/** 失败项展开后的一条处理办法：一段说明，后面可以跟几条命令 */
+export interface HowtoItem {
+  text: string;
+  commands: string[];
+}
+
+/**
+ * 检查项的 details 是安装服务给的几条文字（安装失败时的处理办法）：
+ *   第一条「失败的那一步：…」是到底哪一步没通；
+ *   「N. 」开头的是一条办法，一条里可以带换行，换行后以空格开头的续行是命令。
+ * 这里取「失败的那一步」的内容，没有就返回空串
+ */
+export function failureStep(check: SetupCheck): string {
+  const details: unknown = check.details;
+  const first =
+    Array.isArray(details) && typeof details[0] === "string" ? details[0] : "";
+  const marker = "失败的那一步：";
+  return first.startsWith(marker) ? first.slice(marker.length) : "";
+}
+
+/** 把 details 解析成有序的处理办法；不是这个格式（服务行的 Pod 详情等）时返回空数组，页面不显示 */
+export function howto(check: SetupCheck): HowtoItem[] {
+  const details: unknown = check.details;
+  const items: HowtoItem[] = [];
+  if (!Array.isArray(details)) return items;
+  const lines = details.flatMap((item: unknown) =>
+    typeof item === "string" ? item.split("\n") : []
+  );
+  // 第一条是「失败的那一步」，不算办法
+  if (lines[0]?.startsWith("失败的那一步：")) lines.shift();
+  for (const line of lines) {
+    const step = /^(\d+)\.\s+(.*)$/.exec(line);
+    if (step) {
+      items.push({ text: step[2], commands: [] });
+    } else if (/^\s+\S/.test(line) && items.length) {
+      items[items.length - 1].commands.push(line.trim());
+    }
+  }
+  return items;
+}

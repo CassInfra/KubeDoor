@@ -2222,3 +2222,68 @@ test("预检报本集群已有 Agent 资源时，确认后强制覆盖安装", a
     [[7, true]]
   );
 });
+
+test("最终检查失败时把安装服务给的处理办法解析成有序列表，命令作为续行单独取出", () => {
+  const check = {
+    id: "endpoints",
+    name: "endpoints",
+    status: "error",
+    details: [
+      "失败的那一步：GET https://kd.example.com/setup-status.json → 连接超时：8 秒内没有连上",
+      "1. 地址、端口写错了",
+      // 一条办法里可以带换行：换行后以空格开头的续行是命令
+      "2. 这一步是安装服务（集群里的 Pod）去访问 KubeDoor 访问地址。先在集群里执行，报错就是访问不到：\n    kubectl -n <命名空间> run kd-probe --rm -it --restart=Never --image=curlimages/curl -- curl -sS -m 5 https://kd.example.com/setup-status.json",
+      "3. 换一个地址重试：点「修改连接设置」回到第 4 步。",
+      "4. 地址怎么选：优先 http://<节点IP>:<NodePort>。",
+      "5. 兜底用 http://kubedoor-web.<命名空间>.svc:80（集群内地址，一定能访问）。"
+    ]
+  };
+  assert.equal(
+    utils.failureStep(check),
+    "GET https://kd.example.com/setup-status.json → 连接超时：8 秒内没有连上"
+  );
+  const items = utils.howto(check);
+  assert.equal(items.length, 5);
+  assert.equal(items[0].text, "地址、端口写错了");
+  assert.deepEqual(items[0].commands, []);
+  assert.match(
+    items[1].text,
+    /^这一步是安装服务（集群里的 Pod）去访问 KubeDoor 访问地址。先在集群里执行，报错就是访问不到：$/
+  );
+  assert.deepEqual(items[1].commands, [
+    "kubectl -n <命名空间> run kd-probe --rm -it --restart=Never --image=curlimages/curl -- curl -sS -m 5 https://kd.example.com/setup-status.json"
+  ]);
+  assert.deepEqual(items[2].commands, []);
+  assert.equal(
+    items[4].text,
+    "兜底用 http://kubedoor-web.<命名空间>.svc:80（集群内地址，一定能访问）。"
+  );
+});
+
+test("服务行的 Pod 详情和空内容不当成处理办法", () => {
+  // 服务失败时的详情是 Deployment、镜像、Pod 状态：没有编号，页面用原来的「查看详情」显示
+  const podDetails = {
+    name: "master",
+    details: [
+      "Deployment：kubedoor/kubedoor-master",
+      "期望镜像：example/image:version",
+      "健康检查：GET http://kubedoor-master.kubedoor:80/api/internal/setup-health → 连接被拒绝",
+      "处理：核对端口号"
+    ]
+  };
+  assert.deepEqual(utils.howto(podDetails), []);
+  assert.equal(utils.failureStep(podDetails), "");
+  for (const details of [undefined, "", [], "失败的那一步：x", 42]) {
+    assert.deepEqual(utils.howto({ name: "x", details }), []);
+  }
+  // 只有「失败的那一步」、没有带编号的办法时不显示
+  assert.deepEqual(
+    utils.howto({ name: "x", details: ["失败的那一步：GET …"] }),
+    []
+  );
+  assert.equal(
+    utils.failureStep({ name: "x", details: ["失败的那一步：GET …"] }),
+    "GET …"
+  );
+});
+
